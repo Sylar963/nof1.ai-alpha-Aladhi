@@ -1,0 +1,16 @@
+{
+  "band_bps": 1,
+  "dedup_capacity": 8192,
+  "encounter_timeout_s": 120,
+  "history_seconds": 3600,
+  "max_age_s": 3,
+  "min_baseline_samples": 30,
+  "min_dwell_s": 5,
+  "min_encounter_samples": 3,
+  "min_outside_fraction": 0.7,
+  "or_max_gap_s": 30,
+  "range_minutes": 15,
+  "range_start": "20:00",
+  "recent_encounters": 128,
+  "session_timezone": "America/Tijuana"
+}

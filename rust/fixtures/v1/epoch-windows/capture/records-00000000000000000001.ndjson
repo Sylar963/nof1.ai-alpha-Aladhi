@@ -1,0 +1,2 @@
+{"source":"binance_spot","kind":"trade","payload":{"p":"101","q":"1.5","m":false,"a":11000},"session_id":"a","market":"BTCUSDT","received_monotonic_ns":1000000000,"received_at_ns":1000000000,"source_transaction_time_ns":1000000000,"capture_schema_version":1,"capture_sequence":1}
+{"source":"binance_spot","kind":"trade","payload":{"p":"102","q":"1.5","m":false,"a":12000},"session_id":"a","market":"BTCUSDT","received_monotonic_ns":2000000000,"received_at_ns":2000000000,"source_transaction_time_ns":2000000000,"capture_schema_version":1,"capture_sequence":2}

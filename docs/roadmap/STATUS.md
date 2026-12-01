@@ -1,15 +1,15 @@
 # Trading roadmap status
 
-Updated: 2026-11-26, America/Los_Angeles.
+Updated: 2026-11-30, America/Los_Angeles.
 
 ## Current authorization
 
 - Active phase: **1, AI Trading**.
-- Current stage: **planning complete; implementation not started by this request**.
+- Current stage: **Phase 1 feature work pending; Rust foundation M0–M1 ready for user review**.
 - The user requested the nine-phase roadmap and reusable phase prompts.
 - The user explicitly requires one phase at a time, with no advancement until
   they say the current phase is done.
-- Next action: load [the Phase 1 prompt](prompts/phase-01-ai-trading.md).
+- Next action: review the Rust foundation evidence; the [Phase 1 prompt](prompts/phase-01-ai-trading.md) remains the entry point for its product features.
 - No phase has been accepted. Future phase prompts are prepared but locked.
 - The [extended roadmap](extended/README.md) and its prompts are prepared. Its
   integrated review waits for acceptance of all nine phases; Phases 10–18 wait
@@ -28,6 +28,26 @@ Updated: 2026-11-26, America/Los_Angeles.
 | 7 | Copy trading | Locked | Not requested |
 | 8 | Additional trader tools | Locked | Not requested |
 | 9 | Notifications and reports | Locked | Not requested |
+
+## Architecture decision: new Paradex backend
+
+On 2026-11-30 the user requested Rust migration and selected this scope verbatim:
+**"Entire new Paradex backend in Rust; keep the browser UI (Recommended)"**.
+
+This supersedes the Python implementation baseline for the new Paradex backend.
+The legacy Hyperliquid/Thalex application is outside the rewrite. The
+[Rust migration design](../superpowers/specs/2026-11-30-paradex-rust-backend-design.md)
+has been approved for execution by the user's request to execute code with
+sub-agents, inline tests and clean architecture. M0–M1 is implemented and
+**READY FOR USER REVIEW**, with [validation evidence](../superpowers/reports/2026-11-30-paradex-rust-m0-m1-validation.md).
+The full backend migration is not complete. M2–M5 remain future work.
+Existing captures, behavioral tests and local uncommitted work must be preserved.
+Performance gains require profiling and parity evidence.
+
+No numbered phase is accepted or unlocked by this decision. The current active
+phase and all later product-phase acceptance gates remain unchanged. Migration
+milestones must not be used to activate locked product features or production
+orders.
 
 ## How to maintain this file
 

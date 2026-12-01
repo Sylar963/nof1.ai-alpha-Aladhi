@@ -40,9 +40,12 @@ runtime permission system. Every future session must read the status record.
 
 - Inspect current code before deciding what needs implementation. Preserve
   working behavior; distinguish existing code, partial paths, simulations and gaps.
-- Follow `AGENTS.md`, relevant skills, `requirements.txt` and the repository's
-  stack/testing conventions. Python remains the implementation baseline. A Rust
-  rewrite requires a separate user decision supported by profiling.
+- Follow `AGENTS.md`, relevant skills and the repository's stack/testing
+  conventions. Python and `requirements.txt` remain the legacy baseline. On
+  2026-11-30 the user selected the complete new Paradex backend for Rust migration,
+  retaining the browser UI; see the [migration design](../superpowers/specs/2026-11-30-paradex-rust-backend-design.md).
+  Establish profiling evidence before claiming a performance improvement or
+  replacing an implementation. This decision does not unlock later phases.
 - Stay on the branch checked out when the phase starts. Do not create another
   branch, worktree or switch branches unless the user explicitly requests it.
   Commit, push and PR actions require a request in the active task; these planning
