@@ -17,8 +17,9 @@ from uuid import uuid4
 
 import aiohttp
 
-from src.backend.market_data.feeds import SOURCE_NAMES, SourceSpec, build_sources
+from src.backend.market_data.feeds import EXECUTION_SOURCES, PARADEX_DELTAS, SOURCE_NAMES, SourceSpec, build_sources
 from src.backend.market_data.protocol import BinanceDepthSequence, ProtocolError, SequenceGap, decode_frame
+from src.backend.market_data.replay_batches import publish_replay_batches
 from src.backend.market_data.storage import CaptureStorageError, CaptureWriter
 
 
@@ -31,6 +32,8 @@ class CaptureConfig:
     symbol: str = "BTCUSDT"
     paradex_market: str = "BTC-USD-PERP"
     sources: tuple[str, ...] = SOURCE_NAMES
+    replay_training_only: bool = False
+    execution_study: bool = False
     duration: float | None = None
     max_queue_bytes: int = 8 * 1024 * 1024
     max_file_bytes: int = 128 * 1024 * 1024
@@ -46,8 +49,13 @@ class CaptureConfig:
             raise ValueError("symbol must be an uppercase Binance symbol")
         if not re.fullmatch(r"[A-Z0-9-]{3,80}", self.paradex_market):
             raise ValueError("paradex_market must be an uppercase native market")
-        if not self.sources or len(set(self.sources)) != len(self.sources) or set(self.sources) - set(SOURCE_NAMES):
+        if not self.sources or len(set(self.sources)) != len(self.sources) or set(self.sources) - set((*SOURCE_NAMES, PARADEX_DELTAS)):
             raise ValueError("sources must be a nonempty unique subset of public capture sources")
+        if self.execution_study and (self.replay_training_only or set(self.sources) != set(EXECUTION_SOURCES)):
+            raise ValueError("execution study requires Binance spot and perp feeds and separate Paradex snapshot and delta feeds")
+        if self.replay_training_only and (set(self.sources) != {"binance_perp_market", "paradex"}
+                                         or (self.symbol, self.paradex_market) != ("BTCUSDT", "BTC-USD-PERP")):
+            raise ValueError("training replay requires BTCUSDT perpetual trades and BTC-USD-PERP depth")
         for field in ("max_queue_bytes", "max_file_bytes", "max_total_bytes", "max_frame_bytes"):
             value = getattr(self, field)
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -235,10 +243,13 @@ def _capture_frame(source, writer, session_id, ordinal, raw, received_at, receiv
                        raw=base64.b64encode(raw).decode("ascii") if isinstance(raw, bytes) else raw,
                        encoding="sbe-base64" if isinstance(raw, bytes) else "json")
     try:
-        decoded = decode_frame(source.name, raw)
+        decoded = decode_frame('paradex' if source.name == PARADEX_DELTAS else source.name, raw)
         if decoded["kind"] != "control" and decoded["market"] != source.market:
             raise ProtocolError("frame belongs to an unexpected market")
-        if source.name != "paradex" and decoded["kind"] != "control" and decoded["channel"] not in source.channels:
+        channel = decoded["channel"]
+        if source.name in {"paradex", PARADEX_DELTAS} and decoded["kind"] == "depth":
+            channel += ".deltas" if source.name == PARADEX_DELTAS else ".snapshot@15@50ms"
+        if decoded["kind"] != "control" and channel not in source.channels:
             raise ProtocolError("frame belongs to an unexpected channel")
         record.update(decoded)
         record["raw_encoding"] = "base64" if isinstance(raw, bytes) else "utf-8"
@@ -400,6 +411,9 @@ async def record_market_data(config: CaptureConfig, *, stop: asyncio.Event | Non
                            max_total_bytes=config.max_total_bytes, flush_interval=config.flush_interval)
     await writer.start(manifest)
     logger.info("Recording public market data to %s", run_dir)
+    batch_stop = asyncio.Event()
+    batch_task = (asyncio.create_task(publish_replay_batches(run_dir, stop=batch_stop))
+                  if config.replay_training_only else None)
     timer = asyncio.get_running_loop().call_later(config.duration, stop.set) if config.duration else None
     activity = {source.name: 0 for source in sources}
     tasks = []
@@ -436,6 +450,13 @@ async def record_market_data(config: CaptureConfig, *, stop: asyncio.Event | Non
             await writer.close()
         except BaseException as exc:
             error = error or exc
+        finally:
+            batch_stop.set()
+            if batch_task is not None:
+                try:
+                    await batch_task
+                except Exception as exc:
+                    logger.error("Could not publish replay batches for %s: %s", run_dir, exc)
     if error:
         raise error
     return run_dir

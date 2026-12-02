@@ -18,12 +18,15 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from src.backend.market_data.storage import CaptureStorageError, iter_capture_records
-from src.backend.market_data.trades import trade_print
+from src.backend.market_data.trades import binance_trade_print, trade_print
 
 
 ZERO = Decimal("0")
 NS = 1_000_000_000
 REPLAY_VERSION = 2
+BINANCE_REFERENCE = 'binance_perp'
+BINANCE_REFERENCE_MAX_AGE_NS = 3 * NS
+BINANCE_REFERENCE_MAX_GAP_NS = 30 * NS
 
 
 def decimal(value, name: str, *, positive: bool = True) -> Decimal:
@@ -108,9 +111,19 @@ def book_levels(record: dict) -> tuple[list, list]:
     return bids, asks
 
 
-def replay_records(path: Path, market: str):
+def replay_records(path: Path, market: str, *, binance_reference=False):
     """Preserve capture order; never sort by exchange timestamps."""
+    available = 0
     for record in iter_capture_records(path):
+        if binance_reference:
+            available = max(available, record['received_monotonic_ns'])
+            record['received_monotonic_ns'] = available
+            if record['source'] == 'binance_perp_market':
+                if record['kind'] == 'trade' and record.get('market') == 'BTCUSDT':
+                    yield {**record, 'kind': 'reference_trade'}
+                elif record['kind'] in {'gap', 'connection_end', 'quarantine'}:
+                    yield {**record, 'kind': 'reference_gap'}
+                continue
         if record.get("source") != "paradex":
             continue
         if record["kind"] in {"depth", "bbo", "trade"}:
@@ -215,7 +228,11 @@ class ParadexReplay:
         self.path = Path(path).resolve()
         self.config = config or ReplayConfig()
         self.capture = source.inspect(self.config.market) if source else inspect_capture(self.path, self.config.market)
-        self.price_source = ('trades' if self.capture.get('trade_count') else 'midpoint') if self.config.price_source == 'auto' else self.config.price_source
+        if self.config.price_source == 'auto':
+            self.price_source = (BINANCE_REFERENCE if self.capture.get('reference_trade_count') else
+                                 'trades' if self.capture.get('trade_count') else 'midpoint')
+        else:
+            self.price_source = self.config.price_source
         self.last_trade = None
         self.last_trade_time_ns = None
         self.last_trade_size = ZERO
@@ -240,13 +257,27 @@ class ParadexReplay:
         self.baseline_enabled = True
         self.last_kind = None
         self.range: dict = {}
+        batch = json.loads((self.path / 'manifest.json').read_text()).get('replay_batch') or {}
+        self.uses_prior_range = batch.get('session_label') == 'New York open'
+        if self.uses_prior_range:
+            prior = batch.get('reference_range')
+            self.range = {'inherited': True, 'complete': False}
+            if prior:
+                low, high = decimal(prior['low'], 'opening range low'), decimal(prior['high'], 'opening range high')
+                if low < high and prior['start_ns'] < prior['end_ns'] <= batch['start_ns']:
+                    self.range.update(**{**prior, 'low': low, 'high': high, 'complete': True})
         self._first_depth_wall: int | None = None
         self._previous_depth_wall: int | None = None
         self._last_gap_wall: int | None = None
         self._bot_traded_session = None
         self._bot_stop: Decimal | None = None
         self._bot_target: Decimal | None = None
+        self._last_reference_clock = None
+        self._reference_start_ns = None
+        self._paradex_mark = None
+        self._paradex_mark_wall = None
         self.journal_path = None
+        self.portfolio_context = None
         if journal_dir is not None:
             directory = Path(journal_dir) / self.attempt_id
             directory.mkdir(parents=True, exist_ok=False)
@@ -258,7 +289,12 @@ class ParadexReplay:
             self.wall_ns = self._next["received_at_ns"]
         self._coverage_start_ns = self.capture.get('chart_history_start_ns') or self.wall_ns
         self._log("system", "attempt", config=asdict(self.config), capture=self.capture,
-                  capture_path=str(self.path), rule_version=self.config.rule_version)
+                  capture_path=str(self.path), rule_version=self.rule_version)
+
+    @property
+    def rule_version(self):
+        version = self.config.rule_version
+        return f'orb-binance-perp-v1-{version.rsplit("-", 1)[-1]}' if self.price_source == BINANCE_REFERENCE else version
 
     @property
     def midpoint(self) -> Decimal | None:
@@ -266,11 +302,18 @@ class ParadexReplay:
 
     @property
     def signal_price(self):
-        return self.last_trade if self.price_source == 'trades' else self.midpoint
+        return self.midpoint if self.price_source == 'midpoint' else self.last_trade
 
     @property
     def mark_price(self):
+        if self.price_source == BINANCE_REFERENCE:
+            return self._paradex_mark
         return self.last_trade if self.price_source == 'trades' else self.history[-1][1] if self.history else None
+
+    @property
+    def fresh_reference(self):
+        return (self._last_reference_clock is not None
+                and self.clock_ns - self._last_reference_clock <= BINANCE_REFERENCE_MAX_AGE_NS)
 
     @property
     def book_valid(self) -> bool:
@@ -280,6 +323,19 @@ class ParadexReplay:
     def _log(self, actor: str, action: str, **fields):
         entry = {"actor": actor, "action": action, "sequence": self.sequence,
                  "replay_time_ns": self.clock_ns, "utc": utc(self.wall_ns).isoformat(), **fields}
+        if actor == 'human' and action in {'order', 'wait', 'skip', 'note', 'move_level', 'cancel'}:
+            entry['market_context'] = {
+                'capture_sequence': getattr(self, 'last_original_sequence', None),
+                'chart_source': self.price_source, 'chart_price': self.signal_price,
+                'last_trade_time_ns': self.last_trade_time_ns,
+                'opening_range': dict(self.range),
+                'paradex_book_valid': self.book_valid,
+                'paradex_book_age_ns': self.clock_ns - self.book_ns if self.book_ns is not None else None,
+                'paradex_bids': [list(level) for level in self.bids],
+                'paradex_asks': [list(level) for level in self.asks],
+            }
+            if self.portfolio_context is not None:
+                entry['portfolio'] = self.portfolio_context(self.wall_ns, self.accounts['human'].position)
         if self.journal_path:
             with self.journal_path.open("a", encoding="utf-8") as file:
                 file.write(json.dumps(entry, default=str, allow_nan=False) + "\n")
@@ -288,7 +344,7 @@ class ParadexReplay:
         self.events.append(entry)
 
     def submit(self, actor: str, side: str, quantity, *, order_type="market", price=None,
-               rationale="", reduce_only=False) -> Order:
+               rationale="", reduce_only=False, planned_protection=None, intent=None) -> Order:
         if actor not in self.accounts or side not in {"buy", "sell"}:
             raise ValueError("invalid actor or order side")
         if self.finished or self.failure:
@@ -311,8 +367,11 @@ class ParadexReplay:
         order = Order(sum(o.actor == actor for o in self.orders) + 1, actor, side, qty, qty, order_type, limit,
                       self.sequence, self.clock_ns + self.config.order_latency_ms * 1_000_000,
                       reduce_only=reduce_only)
+        context = {'planned_protection': planned_protection} if planned_protection is not None else {}
+        if intent is not None:
+            context['intent'] = intent
         self._log(actor, "order", order=asdict(order), rationale=rationale,
-                  midpoint=self.midpoint, opening_range=dict(self.range))
+                  midpoint=self.midpoint, opening_range=dict(self.range), **context)
         self.orders.append(order)
         return order
 
@@ -356,6 +415,8 @@ class ParadexReplay:
                 self._log(order.actor, "cancel", order_id=order.id, rationale=reason)
 
     def _update_range(self, *, now_ns=None, observe=True, observed_price=None):
+        if self.uses_prior_range:
+            return
         range_now = self.wall_ns if now_ns is None else now_ns
         now = utc(range_now)
         local = now.astimezone(ZoneInfo(self.config.session_timezone))
@@ -369,9 +430,9 @@ class ParadexReplay:
                           "complete": False, "coverage_ok": True}
         state = self.range
         state['observed_ns'] = max(state.get('observed_ns', range_now), range_now)
-        if self._last_gap_wall is not None and start_ns <= self._last_gap_wall < end_ns:
+        if self.price_source != BINANCE_REFERENCE and self._last_gap_wall is not None and start_ns <= self._last_gap_wall < end_ns:
             state["coverage_ok"] = False
-        if (self._last_gap_wall is not None and self._previous_depth_wall is not None
+        if (self.price_source != BINANCE_REFERENCE and self._last_gap_wall is not None and self._previous_depth_wall is not None
                 and self._previous_depth_wall <= self._last_gap_wall < start_ns < self.wall_ns):
             state["coverage_ok"] = False
         if self._previous_depth_wall is not None and self.price_source == 'midpoint':
@@ -384,7 +445,10 @@ class ParadexReplay:
             state["low"] = min(state["low"], reference) if state["low"] is not None else reference
         elif observe and start_ns <= range_now < end_ns:
             state["coverage_ok"] = False
-        coverage_start = self._coverage_start_ns if self.price_source == 'trades' else self._first_depth_wall
+        coverage_start = {
+            BINANCE_REFERENCE: self._reference_start_ns, 'trades': self._coverage_start_ns,
+            'midpoint': self._first_depth_wall,
+        }[self.price_source]
         state["complete"] = bool(state['observed_ns'] >= end_ns and state["coverage_ok"]
                                  and coverage_start is not None and coverage_start <= start_ns
                                  and state["high"] is not None and state["high"] > state["low"])
@@ -438,7 +502,8 @@ class ParadexReplay:
 
     def _baseline(self):
         """Transparent teaching baseline: one breakout per range; range stop/target."""
-        if not self.baseline_enabled or not self.book_valid:
+        reference = self.price_source == BINANCE_REFERENCE
+        if not self.baseline_enabled or not self.book_valid or (reference and not self.fresh_reference):
             return
         account = self.accounts["bot"]
         active = any(o.actor == "bot" and o.status in {"pending", "resting", "partial"} for o in self.orders)
@@ -447,7 +512,7 @@ class ParadexReplay:
         if account.position:
             if self._bot_stop is None or self._bot_target is None:
                 return
-            exit_price = self.bids[0][0] if account.position > 0 else self.asks[0][0]
+            exit_price = self.signal_price if reference else self.bids[0][0] if account.position > 0 else self.asks[0][0]
             stop = exit_price <= self._bot_stop if account.position > 0 else exit_price >= self._bot_stop
             target = exit_price >= self._bot_target if account.position > 0 else exit_price <= self._bot_target
             if stop or target:
@@ -486,23 +551,30 @@ class ParadexReplay:
                 self.last_original_sequence = original_sequence
             kind = record["kind"]
             self.last_kind = kind
-            if self.session_id is not None and self.session_id != record["session_id"]:
-                self._invalidate_book("Paradex connection changed")
-            self.session_id = record["session_id"]
-            if kind in {"gap", "connection_end", "quarantine"}:
+            if kind not in {'reference_trade', 'reference_gap'}:
+                if self.session_id is not None and self.session_id != record["session_id"]:
+                    self._invalidate_book("Paradex connection changed")
+                self.session_id = record["session_id"]
+            if kind == 'reference_gap' and self.price_source == BINANCE_REFERENCE:
+                self._break_reference()
+                self._log('system', 'reference_gap', source=BINANCE_REFERENCE)
+            elif kind in {"gap", "connection_end", "quarantine"}:
                 self._invalidate_book(f"recorded {kind}; book invalid until next snapshot")
                 self._log("system", kind)
             elif kind == "depth":
                 if self.book_ns is not None and self.clock_ns - self.book_ns > self.config.stale_book_ms * 1_000_000:
                     self._invalidate_book("stale interval; pending fills are unknown")
                 self.bids, self.asks = book_levels(record)
+                if self.midpoint is not None:
+                    self._paradex_mark, self._paradex_mark_wall = self.midpoint, self.wall_ns
                 self.book_ns = self.clock_ns
                 self._liquidity = {actor: ([row[:] for row in self.bids], [row[:] for row in self.asks])
                                    for actor in self.accounts}
                 if self.midpoint is not None and self._first_depth_wall is None:
                     self._first_depth_wall = self.wall_ns
-                self._update_range(now_ns=record.get('source_event_time_ns') if self.price_source == 'trades' else None,
-                                   observe=self.price_source == 'midpoint')
+                if self.price_source != BINANCE_REFERENCE:
+                    self._update_range(now_ns=record.get('source_event_time_ns') if self.price_source == 'trades' else None,
+                                       observe=self.price_source == 'midpoint')
                 self._previous_depth_wall = self.wall_ns
                 if self.midpoint is not None and self.price_source == 'midpoint':
                     self.history.append((self.wall_ns, self.midpoint))
@@ -512,8 +584,9 @@ class ParadexReplay:
                 if self.book_valid:
                     self._match()
                     self._baseline()
-            elif kind == 'trade' and self.price_source == 'trades':
-                parsed = trade_print(record['payload'])
+            elif (kind, self.price_source) in {('trade', 'trades'), ('reference_trade', BINANCE_REFERENCE)}:
+                is_reference = kind == 'reference_trade'
+                parsed = (binance_trade_print if is_reference else trade_print)(record['payload'])
                 if parsed is not None:
                     trade_ns, price, size, identity = parsed
                     if identity not in self._trade_ids:
@@ -521,6 +594,13 @@ class ParadexReplay:
                         self._trade_id_order.append(identity)
                         if len(self._trade_id_order) > 30000:
                             self._trade_ids.remove(self._trade_id_order.popleft())
+                        if is_reference:
+                            if (self._last_reference_clock is not None
+                                    and self.clock_ns - self._last_reference_clock > BINANCE_REFERENCE_MAX_GAP_NS):
+                                self._break_reference()
+                            self._last_reference_clock = self.clock_ns
+                            if self._reference_start_ns is None:
+                                self._reference_start_ns = trade_ns
                         if self.last_trade_time_ns is None or trade_ns >= self.last_trade_time_ns:
                             self.last_trade, self.last_trade_time_ns = price, trade_ns
                         self.last_trade_size = size
@@ -528,7 +608,7 @@ class ParadexReplay:
                         if len(self.history) > 5000:
                             del self.history[:1000]
                         self.price_updated = True
-                        if not self.range or trade_ns >= self.range['start_ns']:
+                        if not self.range or trade_ns >= self.range.get('start_ns', 0):
                             self._update_range(now_ns=trade_ns, observed_price=price)
                         self._baseline()
             self._next = next(self._iterator, None)
@@ -544,6 +624,11 @@ class ParadexReplay:
             self.failure = str(exc)
             self._invalidate_book("replay failed")
             raise
+
+    def _break_reference(self):
+        self._reference_start_ns = self._last_reference_clock = None
+        if self.range and not self.range['complete']:
+            self.range['coverage_ok'] = False
 
     def advance_to(self, target_ns: int, *, max_events: int = 1000):
         """Bound processing per UI tick without jumping over unread events."""
@@ -575,13 +660,17 @@ class ParadexReplay:
     def report(self) -> dict:
         if not self.finished or self.failure:
             raise ValueError("finish replay before revealing the bot comparison")
+        mark_time = (self._paradex_mark_wall if self.price_source == BINANCE_REFERENCE else
+                     self.last_trade_time_ns if self.price_source == 'trades' else
+                     self.history[-1][0] if self.history else None)
+        mark_source = 'Paradex book midpoint' if self.price_source in {BINANCE_REFERENCE, 'midpoint'} else 'Paradex last trade'
         return {"replay_version": REPLAY_VERSION, "attempt_id": self.attempt_id,
                 "capture": self.capture, "capture_path": str(self.path), "config": asdict(self.config),
-                "rule_version": self.config.rule_version, "opening_range": self.range,
+                "rule_version": self.rule_version, "opening_range": self.range,
                 "price_source": self.price_source,
                 "trade_history_provenance": self.capture.get('trade_history_provenance'),
                 "mark": {"midpoint": self.mark_price, "price": self.mark_price,
-                         "utc": utc(self.last_trade_time_ns if self.price_source == 'trades' else self.history[-1][0]).isoformat() if self.history else None,
+                         "source": mark_source, "utc": utc(mark_time).isoformat() if mark_time is not None else None,
                          "book_valid_at_end": self.book_valid},
                 "accounts": {actor: account.summary(self.mark_price,
                                                      self.config.starting_equity)
@@ -595,7 +684,7 @@ class ParadexReplay:
                                 "human and bot have independent copies of available depth",
                                 "cancels are immediate; gaps cancel pending orders; open positions remain",
                                 "fees are user assumptions; funding, liquidation and margin are not modeled",
-                                f"end positions marked at last observed {self.price_source} price, not forcibly liquidated"]}
+                                f"end positions marked at last observed {mark_source}; open positions remain"]}
 
     def save_report(self, directory: Path = Path("data/replay_sessions"), *, extra: dict | None = None) -> Path:
         report = self.report()

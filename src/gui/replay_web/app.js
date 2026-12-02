@@ -8,6 +8,46 @@ const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, char => ({'&
 let state = null, candles = [], events = [], timeframe = 60, orderType = 'market', tab = 'positions';
 let playing = false, generation = 0, queue = Promise.resolve(), currentCapture = null, showRange = true;
 let toastTimer, lastResponseMs = 0;
+let recordingTitle = '';
+let openingLatest = false;
+
+const recordingTime = new Intl.DateTimeFormat(undefined, {month:'short', day:'numeric', year:'numeric', hour:'numeric', minute:'2-digit'});
+const tijuanaRecordingTime = new Intl.DateTimeFormat(undefined, {month:'short', day:'numeric', year:'numeric', hour:'numeric', minute:'2-digit', timeZone:'America/Tijuana'});
+const checkpointTime = new Intl.DateTimeFormat(undefined, {month:'short', day:'numeric', hour:'numeric', minute:'2-digit', second:'2-digit'});
+const rebuiltBook = item => item.book_source === 'paradex_deltas' ||
+  (item.book_source === undefined && /-(15|30)m-rebuilt$/.test(item.name || ''));
+
+function preferredRecordings(captures) {
+  return [...captures].sort((a,b) => (b.started_at || '').localeCompare(a.started_at || '') ||
+    Number(Boolean(rebuiltBook(b))) - Number(Boolean(rebuiltBook(a))));
+}
+function recordingName(item) {
+  if (item.batch) {
+    const format = item.session_label ? tijuanaRecordingTime : recordingTime;
+    const span = format.formatRange(new Date(item.started_at), new Date(item.ended_at));
+    return item.session_label ? `${item.session_label} · ${span} Tijuana` : span;
+  }
+  const market = item.price_source === 'binance perp' ? 'BTCUSDT Perp · Binance + Paradex' : `Paradex ${item.market || 'BTC-USD-PERP'}`;
+  return item.started_at ? `${market} · ${recordingTime.format(new Date(item.started_at))}` : market;
+}
+
+function recordingDetail(item) {
+  if (item.batch) {
+    const gaps = item.batch_gaps ? ` · ${item.batch_gaps} recorded ${item.batch_gaps === 1 ? 'gap' : 'gaps'}` : '';
+    const book = rebuiltBook(item) ? 'Rebuilt Paradex book' : 'Paradex snapshots';
+    return `${item.duration_minutes || 15} min · BTCUSDT perp · Binance prices · ${book}${gaps}`;
+  }
+  const status = item.checkpoint ? (item.ended_at ? `Saved through ${checkpointTime.format(new Date(item.ended_at))}` : 'Saved checkpoint') :
+    item.closed ? 'Completed' : item.recording ? 'Recording now' : 'Interrupted recording';
+  let coverage;
+  if (item.has_depth === false) coverage = 'No Paradex book data';
+  else if (item.price_source === 'binance perp') coverage = item.trade_count === 0 ? 'Waiting for Binance trades' : 'Binance prices · Paradex fills';
+  else if (item.price_source === 'recovered trades') coverage = 'Recovered trade prices + saved book';
+  else if (item.trade_count === 0) coverage = 'Book only · no recorded trades';
+  else if (item.trade_count != null) coverage = `${item.trade_count.toLocaleString()} recorded ${item.trade_count === 1 ? 'trade' : 'trades'} + book`;
+  else coverage = 'Trade coverage checked when opened';
+  return `${item.synthetic ? 'Synthetic · ' : ''}${status} · ${coverage}`;
+}
 
 function toast(message, error = false) {
   $('toast').textContent = message; $('toast').classList.toggle('error', error); $('toast').style.display = 'block';
@@ -46,14 +86,18 @@ function applyState(next, reset = false) {
   if (next.timeframe !== timeframe) return;
   const timeframeChanged = state && state.timeframe !== next.timeframe;
   state = next;
-  $('price-source').textContent = next.price_source === 'trades' ?
+  const binanceReference = next.price_source === 'binance_perp';
+  $('chart-market').textContent = binanceReference ? 'Binance BTCUSDT Perp' : `Paradex ${next.market || 'BTC-USD-PERP'}`;
+  $('price-source').textContent = binanceReference ? (next.opening_range?.inherited ?
+    (next.opening_range.complete ? 'Prior Tijuana range' : 'Prior Tijuana range unavailable') : 'Last traded price') : next.price_source === 'trades' ?
     (next.trade_history_provenance ? 'Last traded price · recovered tape' : 'Last traded price · recorded tape') :
-    'Legacy book midpoint · no trade tape';
+    'Book midpoint · no recorded trades';
   if (reset || timeframeChanged) { candles = []; chart.offset = 0; }
   if (reset) events = [];
   if (reset && next.calibration) {
-    const observed=Object.entries(next.calibration.sources).find(([,view])=>view.quote.price!=null||view.trade.price!=null);
-    if(observed){$('calibration-source').value=observed[0];$('calibration-stream').value=observed[1].quote.price!=null?'quote':'trade';}
+    const observed=binanceReference ? ['binance_perp_market',next.calibration.sources.binance_perp_market] :
+      Object.entries(next.calibration.sources).find(([,view])=>view.quote.price!=null||view.trade.price!=null);
+    if(observed?.[1]){$('calibration-source').value=observed[0];$('calibration-stream').value=observed[1].quote.price!=null?'quote':'trade';}
   }
   const merged = new Map(candles.map(bar => [bar.time, bar]));
   for (const bar of next.candles || []) merged.set(bar.time, bar);
@@ -61,6 +105,13 @@ function applyState(next, reset = false) {
   if(next.finished)events=[];
   events.push(...(next.events || []));
   $('empty-chart').style.display = candles.length ? 'none' : 'flex';
+  $('first-trade').hidden = !next.awaiting_first_trade;
+  $('play-latest').hidden = true;
+  $('empty-load').classList.toggle('secondary', Boolean(next.awaiting_first_trade));
+  $('empty-title').textContent = next.awaiting_first_trade ? 'Waiting for the first trade' : 'No candles at this point';
+  $('empty-message').textContent = next.awaiting_first_trade ?
+    'The first recorded trade comes after the current replay time.' :
+    (next.finished ? 'Choose another recording to continue.' : 'Play or step forward to reach recorded prices, or choose another recording.');
   $('bid-price').textContent = price(next.bid); $('ask-price').textContent = price(next.ask);
   $('spread').textContent = next.bid && next.ask ? price(Number(next.ask) - Number(next.bid)) : '—';
   $('equity').textContent = money(next.account.equity); $('open-pnl').textContent = money(next.account.unrealized_pnl);
@@ -71,9 +122,9 @@ function applyState(next, reset = false) {
   $('position-count').textContent = Number(next.account.position) ? '1' : '0';
   $('replay-clock').textContent = new Date(next.utc).toISOString().replace('T', ' ').slice(0, 19);
   $('progress-fill').style.width = `${next.progress * 100}%`; $('progress-text').textContent = `${(next.progress * 100).toFixed(1)}%`;
-  $('capture-name').textContent = next.capture;
-  $('capture-name').title = next.trade_history_provenance ? 'Production trade history; original trade receipt times are unavailable. Execution uses recorded API depth.' : next.price_source === 'trades' ? 'Recorded production transaction prices; execution uses recorded API depth.' : 'Legacy diagnostic recording: book midpoint is not the last traded price.';
-  $('feed-health').textContent = next.finished ? 'Attempt complete' : next.book_valid ? 'Recorded API book available' : 'Waiting for fresh depth';
+  $('capture-name').textContent = recordingTitle || `Paradex ${next.market || 'BTC-USD-PERP'}`;
+  $('capture-name').title = binanceReference ? 'Binance chart and opening range. Paradex fills and account valuation.' : next.trade_history_provenance ? 'Recovered trade prices; original trade receipt times are unavailable. Execution uses recorded API depth.' : next.price_source === 'trades' ? 'Recorded trade prices; execution uses recorded API depth.' : 'Chart prices are the midpoint of the recorded bid and ask.';
+  $('feed-health').textContent = next.finished ? 'Attempt complete' : next.book_valid ? 'Paradex book ready for fills' : 'Waiting for fresh Paradex depth';
   $('feed-health').classList.toggle('fresh', next.book_valid && !next.finished);
   $('latency-label').textContent = `${lastResponseMs.toFixed(0)} ms round trip · ${next.server_ms?.toFixed(0) || '—'} ms engine`;
   $('export').disabled = !next.finished; $('finish').disabled = next.finished;
@@ -86,7 +137,24 @@ function applyState(next, reset = false) {
     const risk = Math.abs(entry - Number(plan.stop)), reward = Math.abs(Number(plan.target) - entry);
     $('risk-reward').textContent = `${risk ? (reward / risk).toFixed(2) : '—'} R · ${money(risk * Math.abs(Number(next.account.position) || Number($('quantity').value)))}`;
   } else $('risk-reward').textContent = '—';
-  renderCalibration(); chart.draw(); renderJournal();
+  renderPortfolio(next.portfolio); renderCalibration(); chart.draw(); renderJournal();
+}
+
+function renderPortfolio(portfolio) {
+  const panel = $('portfolio-values');
+  if (!portfolio || ['no_positions','positions_not_reached'].includes(portfolio.status)) {
+    panel.textContent = portfolio?.status === 'positions_not_reached' ? 'Waiting for the saved starting positions.' :
+      `${portfolio?.public_marks_recorded ? 'Option marks recorded. ' : ''}No starting portfolio saved for this session.`;
+    return;
+  }
+  const btc = value => value == null ? 'Unavailable' : Number(value).toFixed(4);
+  panel.innerHTML = `<div class="metric"><span>Option delta (BTC)</span><b>${btc(portfolio.options_delta_btc)}</b></div>` +
+    `<div class="metric"><span>Starting perp</span><b>${btc(portfolio.starting_perp_btc)}</b></div>` +
+    `<div class="metric"><span>Simulated perp change</span><b>${btc(portfolio.simulated_perp_btc)}</b></div>` +
+    `<div class="metric"><span>Net BTC delta</span><b>${btc(portfolio.net_btc_delta)}</b></div>` +
+    (portfolio.missing_delta_markets.length ? '<small>Some option marks are missing or stale.</small>' : '') +
+    (portfolio.excluded_markets.length ? '<small>Some positions are outside the BTC replay scope.</small>' : '') +
+    portfolio.dated_btc_option_positions.map(leg => `<div class="metric"><span>${escapeHTML(leg.market)}</span><b>${btc(leg.size_btc)} BTC</b></div>`).join('');
 }
 
 function renderCalibration() {
@@ -123,12 +191,19 @@ async function advance(seconds, jump = {}) {
 
 function togglePlay() {
   if (playing) { pause(); return; }
-  if (!state || state.finished) { toast('Load a recording to practise', true); return; }
+  if (!state) { playLatestBatch().catch(error => toast(error.message, true)); return; }
+  if (state.finished) { recordings().catch(error => toast(error.message, true)); return; }
   playing = true; $('play').textContent = 'Ⅱ';
+  const playbackGeneration = generation;
+  const stillPlaying = () => playing && generation === playbackGeneration;
   async function tick() {
-    if (!playing) return;
-    await enqueue(() => advance(Number($('timestep').value)));
-    if (playing) setTimeout(tick, 1000 / Number($('speed').value));
+    if (!stillPlaying()) return;
+    const started = performance.now();
+    await enqueue(() => { if (stillPlaying()) return advance(1); });
+    if (stillPlaying()) {
+      const interval = 1000 / Number($('speed').value);
+      setTimeout(tick, Math.max(0, interval - (performance.now() - started)));
+    }
   }
   tick();
 }
@@ -146,11 +221,12 @@ function defaultLevels(side, reference) {
 
 function place(side, overridePrice = null) {
   if (!state) { toast('Open a recording first', true); return; }
-  const kind = overridePrice != null ? 'limit' : orderType;
+  const intent = $('trade-intent').value || 'scalp';
+  const kind = intent === 'hedge' ? 'market' : overridePrice != null ? 'limit' : orderType;
   const reference = kind === 'limit' ? Number(overridePrice ?? $('entry').value) : Number(side === 'buy' ? state.ask : state.bid);
   if (!reference) { toast('No executable quote yet. Step forward.', true); return; }
-  const levels = defaultLevels(side, reference);
-  const body = {side, quantity: $('quantity').value, order_type: kind, price: kind === 'limit' ? reference : null,
+  const levels = intent === 'scalp' ? defaultLevels(side, reference) : {};
+  const body = {side, intent, quantity: $('quantity').value, order_type: kind, price: kind === 'limit' ? reference : null,
                 ...levels, reason: $('note').value.trim() || `Chart ${side} entry`};
   action('order', body).then(() => { $('note').value = ''; chart.offset = 0; });
 }
@@ -264,7 +340,8 @@ class CandleChart {
     if (showRange && range?.high != null && range?.low != null) {
       const y1=this.y(range.high),y2=this.y(range.low);
       c.fillStyle='#789cff08';c.fillRect(0,y1,right,y2-y1);
-      this.line(range.high,'#637dad','OR HIGH',right,false,true);this.line(range.low,'#637dad','OR LOW',right,false,true);
+      const prefix = range.inherited ? 'PRIOR OR' : 'OR';
+      this.line(range.high,'#637dad',`${prefix} HIGH`,right,false,true);this.line(range.low,'#637dad',`${prefix} LOW`,right,false,true);
     }
     const featureRange = state?.calibration?.sources?.[$('calibration-source').value]?.opening_range;
     if (showRange && featureRange?.status === 'complete') {
@@ -287,7 +364,7 @@ class CandleChart {
     }
     c.restore();
     if(rows.length) this.line(rows.at(-1).close,rows.at(-1).close>=rows.at(-1).open?'#55c9a9':'#df748a',price(rows.at(-1).close),right,true,true);
-    for(const level of levels) this.line(level.price,level.key==='stop'?'#dc8298':level.key==='target'?'#68ccad':'#8eaaff',`${level.draggable?'↕ ':''}${level.label}  ${price(level.price)}`,right,true,false);
+    for(const level of levels) this.line(level.price,level.key==='stop'?'#dc8298':level.key==='target'?'#68ccad':'#8eaaff',`${level.draggable?'↕ ':''}${state?.price_source === 'binance_perp' ? 'Paradex ' : ''}${level.label}  ${price(level.price)}`,right,true,false);
     if(this.cross && this.cross.x<right && this.cross.y<h-29) {
       c.setLineDash([3,4]);c.strokeStyle='#65799088';c.beginPath();c.moveTo(this.cross.x,0);c.lineTo(this.cross.x,h-29);c.moveTo(0,this.cross.y);c.lineTo(right,this.cross.y);c.stroke();c.setLineDash([]);
       c.fillStyle='#34455d';c.fillRect(right,this.cross.y-10,83,20);c.fillStyle='#d7e4f7';c.fillText(price(this.unprice(this.cross.y)),right+7,this.cross.y);
@@ -338,36 +415,97 @@ class CandleChart {
     if(!state||!this.visible.length)return;pause();const at=this.coordinate(this.point(e));
     document.getElementById('context-menu')?.remove();const menu=document.createElement('div');menu.id='context-menu';
     Object.assign(menu.style,{position:'fixed',left:`${Math.min(e.clientX,window.innerWidth-200)}px`,top:`${Math.min(e.clientY,window.innerHeight-130)}px`,background:'#192334',border:'1px solid #3b4c67',padding:'6px',borderRadius:'7px',zIndex:50,boxShadow:'0 8px 35px #0008'});
-    for(const side of ['buy','sell']){const button=document.createElement('button');button.textContent=`${side==='buy'?'Buy':'Sell'} limit @ ${price(at.price)}`;button.style.display='block';button.onclick=()=>{menu.remove();place(side,Number(at.price.toFixed(1)));};menu.append(button);}
+    for(const side of ['buy','sell']){const button=document.createElement('button');button.textContent=`${side==='buy'?'Buy':'Sell'} Paradex limit @ ${price(at.price)}`;button.style.display='block';button.onclick=()=>{menu.remove();place(side,Number(at.price.toFixed(1)));};menu.append(button);}
     const line=document.createElement('button');line.textContent='Draw horizontal level';line.onclick=()=>{state.drawings.push({kind:'horizontal',price:at.price});menu.remove();this.persistDrawings();};menu.append(line);document.body.append(menu);
     setTimeout(()=>document.addEventListener('pointerdown',event=>{if(!menu.contains(event.target))menu.remove();},{once:true}),0);
   }
 }
 
 const chart = new CandleChart($('chart'));
+let recordingOptions = [];
+
+async function playLatestBatch() {
+  if (openingLatest || !$('loading').hidden) return;
+  openingLatest = true;
+  try {
+    const result = await api('/api/captures');
+    const playable = preferredRecordings(result.captures).filter(item => item.batch && item.has_depth && item.trade_count > 0);
+    const latest = playable.find(item => item.session_label) || playable[0];
+    if (!latest) {
+      await recordings();
+      return;
+    }
+    await openRecording(latest);
+    if (state && !state.finished) togglePlay();
+  } finally {
+    openingLatest = false;
+  }
+}
+
+function recordingOption(item, recommended) {
+  const requireTrade = item.price_source === 'binance perp' && item.trade_count === 0;
+  return `<button type="button" class="recording-option" data-capture="${escapeHTML(item.id)}" ${item.id === currentCapture ? 'aria-current="true"' : ''} ${item.has_depth === false || requireTrade ? 'disabled' : ''}><div><span>${escapeHTML(recordingName(item))}${item.id === recommended ? ' <b class="recording-recommended">Recommended</b>' : ''}</span><small>${escapeHTML(recordingDetail(item))}</small></div><span class="recording-open" aria-hidden="true">›</span></button>`;
+}
 
 async function recordings() {
-  pause();const result=await api('/api/captures');
-  const options=result.captures;
-  currentCapture=currentCapture || result.default || options[0]?.id;
-  $('recording-list').innerHTML=options.length?options.map(item=>`<label class="recording-option"><input type="radio" name="capture" value="${escapeHTML(item.id)}" ${item.id===currentCapture?'checked':''}><div><span>${escapeHTML(item.name)}</span><small>${escapeHTML(item.price_source || 'legacy quotes').toUpperCase()} · ${item.closed?(item.checkpoint?'CHECKPOINT':'CLOSED'):'RECORDING NOW'} · ${(item.bytes/1048576).toFixed(1)} MB</small></div></label>`).join(''):'<p>No capture yet. Start the public Paradex recorder first.</p>';
+  pause();
+  const result = await api('/api/captures');
+  recordingOptions = preferredRecordings(result.captures);
+  const available = recordingOptions.filter(item => item.has_depth !== false);
+  const newestBatch = available.find(item => item.session_label) || available.find(item => item.batch);
+  const dual = item => item.price_source === 'binance perp' && item.trade_count !== 0;
+  const hasTape = item => !item.synthetic && (item.trade_count > 0 || item.price_source === 'recovered trades');
+  const recommended = newestBatch || available.find(item => item.id === result.default && dual(item)) ||
+    available.find(item => item.closed && !item.checkpoint && dual(item)) || available.find(dual) ||
+    available.find(item => item.id === result.default && hasTape(item)) ||
+    available.find(item => item.closed && !item.checkpoint && hasTape(item)) ||
+    available.find(hasTape);
+  const windowKey = item => `${item.started_at}/${item.ended_at}`;
+  const rebuiltWindows = new Set(available.filter(rebuiltBook).map(windowKey));
+  const checkpoints = recordingOptions.filter(item => {
+    if (item.id === recommended?.id || item.id === currentCapture) return false;
+    if (item.batch) return !rebuiltBook(item) && rebuiltWindows.has(windowKey(item));
+    return newestBatch || item.checkpoint || (recommended && dual(recommended) && item.price_source !== 'binance perp');
+  });
+  const visible = recordingOptions.filter(item => !checkpoints.includes(item));
+  const main = recommended ? [recommended, ...visible.filter(item => item !== recommended)] : visible;
+  const row = item => recordingOption(item, recommended?.id);
+  $('recording-list').innerHTML = main.length ? main.map(row).join('') +
+    (checkpoints.length ? `<details class="recording-checkpoints"><summary>Full recordings and checkpoints (${checkpoints.length})</summary>${checkpoints.map(row).join('')}</details>` : '') :
+    '<p>No Paradex recording is available yet.</p>';
   $('recording-dialog').showModal();
 }
 
-async function loadRecording() {
-  const selected=document.querySelector('input[name="capture"]:checked');if(!selected){toast('Choose a recording',true);return;}
-  currentCapture=selected.value;pause();$('recording-dialog').close();$('loading').hidden=false;
+async function loadRecording(event) {
+  const button = event.target.closest('button[data-capture]');
+  if (!button || button.disabled || !$('loading').hidden || openingLatest) return;
+  const choice = recordingOptions.find(item => item.id === button.dataset.capture);
+  if (!choice) return;
+  $('recording-dialog').close();
+  try { await openRecording(choice); }
+  catch { $('recording-dialog').showModal(); }
+}
+
+async function openRecording(choice) {
+  pause();$('loading').hidden=false;
   try {
     await enqueue(async()=>{
-      if(state&&!state.finished)await api(`/api/sessions/${state.id}/close`,{});
-      const body={capture:currentCapture,timeframe,warmup_seconds:Number($('warmup').value),config:{session_timezone:$('session-zone').value,range_start:$('session-start').value,range_minutes:Number($('range-minutes').value),order_latency_ms:Number($('order-latency').value),fee_bps:$('fee-bps').value,starting_equity:$('starting-equity').value}};
-      const next=await api('/api/sessions',body);currentCapture=next.capture_path;chart.count=Math.min(120,Math.max(35,next.candles.length+5));applyState(next,true);toast(`Practice ready · ${(next.load_ms/1000).toFixed(2)}s load${next.index_built?' · index built':' · cached index'}`);
+      const previous = state;
+      const body={capture:choice.id,timeframe,warmup_seconds:Number($('warmup').value),config:{session_timezone:$('session-zone').value,range_start:$('session-start').value,range_minutes:Number($('range-minutes').value),order_latency_ms:Number($('order-latency').value),fee_bps:$('fee-bps').value,starting_equity:$('starting-equity').value}};
+      const next = await api('/api/sessions', body);
+      currentCapture = next.capture_path;
+      recordingTitle = choice ? recordingName(choice) : '';
+      chart.count = Math.min(120, Math.max(35, next.candles.length + 5));
+      applyState(next, true);
+      if (previous && !previous.finished) await api(`/api/sessions/${previous.id}/close`, {});
     });
   } finally {$('loading').hidden=true;}
 }
 
 $('open-recording').onclick=()=>recordings().catch(e=>toast(e.message,true));$('empty-load').onclick=$('open-recording').onclick;
-$('load-recording').onclick=loadRecording;$('settings-button').onclick=()=>{$('settings-dialog').showModal();pause();};$('settings-done').onclick=()=>$('settings-dialog').close();
+$('play-latest').onclick=()=>playLatestBatch().catch(error=>toast(error.message,true));
+$('first-trade').onclick=()=>{pause();enqueue(()=>advance(0,{jump:'first_trade'}));};
+$('recording-list').onclick=loadRecording;$('settings-button').onclick=()=>{$('settings-dialog').showModal();pause();};$('settings-done').onclick=()=>$('settings-dialog').close();
 $('help-button').onclick=()=>$('help-dialog').showModal();$('play').onclick=togglePlay;
 $('step').onclick=()=>{pause();enqueue(()=>advance(Number($('timestep').value)));};
 $('buy').onclick=()=>place('buy');$('sell').onclick=()=>place('sell');$('close-position').onclick=()=>action('flatten');$('cancel-orders').onclick=()=>action('cancel');
@@ -406,7 +544,7 @@ document.querySelectorAll('[data-tf]').forEach(button=>button.onclick=()=>{
     }
   });
 });
-document.querySelectorAll('[data-order]').forEach(button=>button.onclick=()=>{orderType=button.dataset.order;document.querySelectorAll('[data-order]').forEach(b=>b.classList.toggle('selected',b===button));$('entry-label').hidden=orderType!=='limit';if(orderType==='limit'&&state)$('entry').value=Number(state.last_price).toFixed(1);});
+document.querySelectorAll('[data-order]').forEach(button=>button.onclick=()=>{orderType=button.dataset.order;document.querySelectorAll('[data-order]').forEach(b=>b.classList.toggle('selected',b===button));$('entry-label').hidden=orderType!=='limit';if(orderType==='limit'&&state)$('entry').value=state.midpoint == null ? '' : Number(state.midpoint).toFixed(1);});
 document.querySelectorAll('[data-tab]').forEach(button=>button.onclick=()=>{tab=button.dataset.tab;document.querySelectorAll('[data-tab]').forEach(b=>b.classList.toggle('selected',b===button));renderJournal();});
 function selectTool(tool){chart.tool=tool;chart.trendStart=null;document.querySelectorAll('[data-tool]').forEach(b=>b.classList.toggle('active',b.dataset.tool===tool));chart.draw();}
 document.querySelectorAll('[data-tool]').forEach(button=>button.onclick=()=>selectTool(button.dataset.tool));
@@ -417,4 +555,3 @@ document.addEventListener('keydown',event=>{
   else if(key==='b')place('buy');else if(key==='s')place('sell');else if(key==='x')action('flatten');else if(key==='h')selectTool('horizontal');else if(key==='t')selectTool('trend');else if(key==='escape')selectTool('cursor');else if(key==='f')$('fit-chart').click();else if(key==='n'){$('note').focus();pause();}
 });
 window.addEventListener('unhandledrejection',event=>{event.preventDefault();toast(event.reason?.message||'Replay request failed',true);});
-api('/api/captures').then(result=>{currentCapture=result.default;if(result.captures.length){$('capture-name').textContent=`${result.captures.length} recordings available · open one to start`;$('empty-chart').querySelector('p').textContent='Your recorded Paradex market is ready. Choose a session and take control.';}}).catch(e=>toast(e.message,true));

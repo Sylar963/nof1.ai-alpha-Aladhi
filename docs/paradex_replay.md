@@ -12,7 +12,9 @@ adapter, LLM, CDN, frontend framework or build tool.
 venv/bin/python scripts/replay_paradex.py
 ```
 
-Open `http://127.0.0.1:8081`, choose a recording and click **Start practice**.
+Open `http://127.0.0.1:8081`. Choose a warm-up from 1 second to 1 minute and
+click a recording to open it paused. **Play latest batch** opens the most recent
+completed batch and starts playback.
 To preselect a capture:
 
 ```bash
@@ -38,7 +40,8 @@ full-screen view. Start the replay service separately using the command above.
 ## Chart workflow
 
 - Replay real observations with Play/Pause, step forward and adjustable speed.
-  Chart timeframe and replay timestep are independent. Available chart intervals
+  Playback defaults to 1×. The step control defaults to one recorded second.
+  Chart timeframe, step size and playback speed are independent. Chart intervals
   include 1s, 5s, 1m, 5m, 6m, 15m and 1h.
 - Warm-up reveals a short initial history before practice begins. The bot also
   starts trading only after warm-up. Short samples cap warm-up at one fifth of
@@ -100,6 +103,10 @@ through future data. Open inventory remains marked at the last observed price.
 Decision/fill logs are appended and fsynced to
 `data/replay_sessions/ATTEMPT_ID/journal.ndjson`. Export writes
 `comparison.json` with settings, rule version, accounts, drawings and both traces.
+Manual decisions include the chart price, reached Paradex book, quote age,
+opening range and capture sequence at the cursor. Entry decisions retain their
+planned stop and target. Use notes, waits and skips to record why the same
+market observation led to different decisions.
 The journal contains the bot's trace and is not an access-control boundary.
 Interrupted attempts retain their notes; restoring an unfinished UI session is
 not yet implemented. Use the examples to agree and implement the next rule
@@ -159,9 +166,59 @@ liquidation are not modeled. A configurable inventory cap applies to both actors
 
 ```bash
 venv/bin/python scripts/record_market_data.py \
-  --sources paradex --paradex-market BTC-USD-PERP \
+  --training-replay --symbol BTCUSDT --paradex-market BTC-USD-PERP \
   --duration 259200 --max-total-bytes 34359738368
 ```
+
+The training profile records Binance BTCUSDT perpetual aggregate trades and
+Paradex BTC-USD-PERP book snapshots. Replay uses the Binance trades for candles,
+the opening range and the baseline's signal levels. Simulated orders match only
+against reached Paradex depth. Position valuation uses the last available Paradex
+book midpoint, and manual order levels use Paradex prices. The two markets can
+trade at different prices. The baseline requires a fresh Binance trade and fresh
+Paradex depth to act. A break in Binance coverage during the opening range
+invalidates that range. Older Paradex-only recordings retain their original price
+source, and existing jointly recorded BTC data can use the Binance reference.
+
+Training captures publish a replay file at each quarter-hour boundary. Pick a
+15-minute block by its local start and end times. The first and last partial
+blocks stay in the full recording, which remains available for opening-range
+practice across more than one block. The recorder keeps its live connections
+across boundaries. Batches include only the two training feeds and their session
+markers. Each row retains its sequence in the continuous capture.
+
+To batch a joint capture made before this rule was introduced, run
+`venv/bin/python scripts/batch_replay_recording.py --capture YOUR_CAPTURE`.
+Add `--follow` to publish new batches from a recorder that is still running.
+
+### Full public execution study
+
+The separate `--execution-study` recorder keeps Binance BTCUSDT spot and
+perpetual trades, quotes and depth updates with their REST snapshot seeds.
+It also records perpetual funding, mark and liquidation messages, plus Paradex
+BTC-USD-PERP trades, quotes, replacement snapshots and the full incremental book
+on a separate connection. Start before the desired 15-minute window so the
+local books can be initialized from observed data. The recorder uses public
+feeds and preserves raw transport frames and receive clocks.
+
+```bash
+venv/bin/python scripts/record_market_data.py --execution-study \
+  --output data/execution_studies --duration 1200
+venv/bin/python scripts/reconstruct_market_books.py --capture PATH_TO_CAPTURE \
+  --start 2026-11-28T04:00:00Z --end 2026-11-28T04:15:00Z \
+  --include-raw-window --output data/execution_studies/reconstruction
+```
+
+The reconstruction includes all raw records received inside the selected window,
+full book seeds from before it opened, a compact book state timeline, and a
+coverage report. It verifies Binance snapshot alignment and checks Paradex delta
+sequence continuity before applying updates. A gap makes execution depth unknown
+until the corresponding book is initialized again. Use
+`scripts/audit_paradex_execution_feed.py` to check reconstructed Paradex depth
+against independent replacement snapshots at the same sequence. Then
+`scripts/publish_reconstructed_replay.py` can publish a verified 15-minute window
+for Arena Replay. The simulator uses displayed depth and cannot recover private
+queue position or fills that were never observed.
 
 This requests 72 hours with a 32 GiB record cap and rotating files. Coverage
 depends on activity, disk space, connectivity and machine uptime. The cap can

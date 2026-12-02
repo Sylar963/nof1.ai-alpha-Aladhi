@@ -12,6 +12,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.backend.config_loader import CONFIG
+from src.backend.market_data.feeds import EXECUTION_SOURCES
 from src.backend.market_data.recorder import CaptureConfig, record_market_data
 
 
@@ -38,6 +39,11 @@ def main():
     parser.add_argument("--output", type=Path, help="Parent directory for a new capture run")
     parser.add_argument("--duration", type=float, help="Stop after this many seconds; otherwise run until Ctrl-C")
     parser.add_argument("--sources", help="Comma-separated public source names; defaults to all four groups")
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument("--training-replay", action="store_true",
+                        help="Record only Binance BTCUSDT perp trades and Paradex BTC-USD-PERP execution depth")
+    profile.add_argument("--execution-study", action="store_true",
+                         help="Record public Binance spot/perp feeds and Paradex trades, BBO, snapshots and separate deltas")
     parser.add_argument("--symbol", help="Binance spot/perpetual symbol, default BTCUSDT")
     parser.add_argument("--paradex-market", help="Paradex native market, default BTC-USD-PERP")
     parser.add_argument("--max-total-bytes", type=int, help="Capture record cap for this run; stop rather than delete")
@@ -53,6 +59,14 @@ def main():
         }.items() if value is not None}
         if args.sources is not None:
             changes["sources"] = tuple(s.strip() for s in args.sources.split(","))
+        if args.training_replay:
+            if args.sources is not None:
+                parser.error("--training-replay selects its own sources")
+            changes.update(sources=("binance_perp_market", "paradex"), replay_training_only=True)
+        if args.execution_study:
+            if args.sources is not None:
+                parser.error("--execution-study selects its own sources")
+            changes.update(sources=EXECUTION_SOURCES, execution_study=True)
         config = replace(config, **changes)
     except (ValueError, TypeError) as exc:
         parser.error(str(exc))

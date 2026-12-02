@@ -3,11 +3,13 @@ import json
 from decimal import Decimal
 
 import pytest
+from aiohttp.test_utils import TestClient, TestServer
 
 from src.backtest.paradex_replay import ParadexReplay, ReplayConfig
 from src.backtest.replay_dataset import IndexedCapture
 from src.backtest.replay_workbench import Candles, Workbench
 from src.backtest.trade_history import recover_trade_history
+from src.gui.replay_server import create_server
 
 
 BASE = 1795632780000000000
@@ -69,11 +71,84 @@ def test_trade_chart_does_not_replace_executable_depth_prices(tmp_path):
     desk = Workbench(IndexedCapture(source, cache_dir=tmp_path / 'cache'), ReplayConfig(fee_bps='0'),
                      journal_dir=None, warmup_seconds=0)
     desk.advance(10 * NS + 200000000)
-    desk.place({'side': 'buy', 'quantity': '.01'})
+    desk.place({'side': 'buy', 'quantity': '.01', 'stop': '90', 'target': '650'})
+    decision = next(event for event in desk.engine.events if event['actor'] == 'human' and event['action'] == 'order')
+    assert decision['planned_protection'] == {'stop': Decimal('90'), 'target': Decimal('650')}
+    assert decision['market_context']['chart_price'] == Decimal('101')
+    assert decision['market_context']['paradex_book_valid']
+    assert decision['market_context']['paradex_asks'][0][0] == Decimal('600')
     desk.advance(10 * NS + 400000000)
     assert desk.engine.accounts['human'].average_entry >= 400
     assert desk.engine.mark_price == 101
     desk.engine.close()
+
+
+@pytest.mark.parametrize('interrupted', [False, True])
+def test_binance_training_uses_causal_range_and_paradex_fills(tmp_path, interrupted):
+    def reference(second, price, trade_id):
+        row = book(second)
+        return {**row, 'source': 'binance_perp_market', 'market': 'BTCUSDT', 'session_id': 'binance',
+                'kind': 'trade', 'payload': {'a': trade_id, 'p': str(price), 'q': '.03', 'T': row['received_at_ns'] // 1_000_000}}
+
+    ref = [reference(t, p, i) for i, (t, p) in enumerate([
+        (-.15, 100), (.15, 101), (20.15, 102), (40.15, 101), (60.15, 101), (61.15, 103), (61.25, 104),
+    ])]
+    if interrupted:
+        ref.append({**reference(30, 0, 7), 'kind': 'gap'})
+    source = write_capture(tmp_path / 'capture', [book(i) for i in range(65)] + ref)
+    manifest = source / 'manifest.json'
+    manifest.write_text(json.dumps({**json.loads(manifest.read_text()),
+                                    'sources': [{'name': 'binance_perp_market', 'market': 'BTCUSDT'}],
+                                    'settings': {'replay_training_only': True}}))
+    config = ReplayConfig(session_timezone='UTC', range_start='18:53', range_minutes=1)
+    desk = Workbench(IndexedCapture(source, cache_dir=tmp_path / 'cache'), config, journal_dir=None, warmup_seconds=0)
+    desk.advance(int(71.1 * NS))
+    assert desk.engine.price_source == 'binance_perp'
+    assert desk.state(60)['candles'][-1]['close'] == 101
+    assert desk.engine.range['complete'] is not interrupted
+    assert not desk.engine.orders
+    desk.advance(int(71.3 * NS))
+    assert desk.state(60)['candles'][-1]['close'] == 104
+    assert not desk.engine.accounts['bot'].position
+    desk.advance(72 * NS)
+    if not interrupted:
+        assert desk.engine.accounts['bot'].average_entry == Decimal('600')
+        assert desk.engine.mark_price == Decimal('350')
+    else:
+        assert not desk.engine.orders
+    desk.close()
+
+
+@pytest.mark.asyncio
+async def test_picker_counts_durable_trades_and_replay_can_reach_a_late_first_trade(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / 'data' / 'market_capture'
+    root.mkdir(parents=True)
+    delayed = write_capture(root / 'sparse', [book(i) for i in range(20)] + [trade(10.5, 10.5, '123', '1')])
+    quotes = write_capture(root / 'quotes', [book(i) for i in range(20)])
+    manifest = quotes / 'manifest.json'
+    manifest.write_text(json.dumps({**json.loads(manifest.read_text()), 'sources': [{
+        'name': 'paradex', 'market': 'BTC-USD-PERP', 'channels': ['trades.BTC-USD-PERP'],
+    }]}))
+    async with TestClient(TestServer(create_server(delayed))) as client:
+        result = await (await client.get('/api/captures')).json()
+        items = {item['name']: item for item in result['captures']}
+        assert items['quotes']['trade_count'] == 0
+        assert items['quotes']['price_source'] == 'book midpoint'
+        assert items['sparse']['trade_count'] == 1
+        assert items['sparse']['started_at']
+
+        loaded = await client.post('/api/sessions', json={'capture': str(delayed), 'timeframe': 60, 'warmup_seconds': 300})
+        assert loaded.status == 200
+        state = await loaded.json()
+        assert state['awaiting_first_trade'] and not state['candles']
+        assert state['last_price'] is None
+        advanced = await client.post(f"/api/sessions/{state['id']}/advance", json={'timeframe': 60, 'jump': 'first_trade'})
+        assert advanced.status == 200
+        state = await advanced.json()
+        assert not state['awaiting_first_trade']
+        assert state['candles'][0]['close'] == 123
+        assert state['clock_ns'] == 20_500_000_000
 
 
 def test_opening_range_and_breakout_use_trade_prices_instead_of_book_midpoint(tmp_path):

@@ -1,13 +1,15 @@
 """Chart-first replay controller. The browser receives only revealed candles."""
 
 import time
+import json
 from collections import deque
 from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path
 
-from src.backtest.paradex_replay import NS, ParadexReplay, ReplayConfig, decimal, utc
+from src.backtest.paradex_replay import BINANCE_REFERENCE, NS, ParadexReplay, ReplayConfig, decimal, utc
 from src.backtest.replay_dataset import IndexedCapture
+from src.backtest.replay_portfolio import ReplayPortfolio
 from src.backtest.calibration_replay import CalibrationReplay, LABELS
 from src.backend.market_data.calibration import CalibrationConfig
 
@@ -55,6 +57,11 @@ class Workbench:
                  warmup_seconds=60):
         self.engine = ParadexReplay(dataset.source, config, source=dataset, journal_dir=journal_dir)
         self.dataset = dataset
+        self.portfolio = ReplayPortfolio(dataset.source)
+        self.engine.portfolio_context = self.portfolio.state
+        self.first_trade_clock = None
+        if self.engine.price_source != 'midpoint':
+            self.first_trade_clock = dataset.first_trade_clock(binance_reference=self.engine.price_source == BINANCE_REFERENCE)
         self.calibration = CalibrationReplay(dataset.source, CalibrationConfig(), cache_dir=dataset.path.parent)
         self.candles = Candles()
         self.plan = None
@@ -64,7 +71,12 @@ class Workbench:
         self._calibration_pending = False
         self.engine.baseline_enabled = False
         available = max(0, dataset.summary['last_replay_ns'] - self.engine.clock_ns)
-        target = self.engine.clock_ns + min(max(0, min(int(warmup_seconds), 3600)) * NS, available // 5)
+        offset = min(max(0, min(int(warmup_seconds), 3600)) * NS, available // 5)
+        batch = json.loads((dataset.source / 'manifest.json').read_text()).get('replay_batch') or {}
+        if batch.get('session_label'):
+            target = max(self.engine.clock_ns, dataset.clock_before_wall_cutoff(batch['start_ns'] + offset))
+        else:
+            target = self.engine.clock_ns + offset
         self.advance(target, max_events=200000)
         self.engine.baseline_enabled = True
         self.engine._log('system', 'practice_start', warmup_seconds=warmup_seconds)
@@ -95,7 +107,7 @@ class Workbench:
                 self._protect()
             if engine.price_updated:
                 self.candles.observe(engine.history[-1][0], engine.history[-1][1],
-                                     engine.last_trade_size if engine.price_source == 'trades' else 0)
+                                     engine.last_trade_size if engine.price_source != 'midpoint' else 0)
         if (not self._calibration_pending and not engine.finished
                 and (engine.next_event_ns is None or engine.next_event_ns > target_ns)):
             delta = max(0, target_ns - engine.clock_ns)
@@ -139,6 +151,15 @@ class Workbench:
 
     def place(self, body):
         engine = self.engine
+        if body.get('intent') == 'hedge':
+            if self._active() or self.plan and engine.accounts['human'].position:
+                raise ValueError('Close any working scalp or order before changing the simulated hedge')
+            if body.get('order_type', 'market') != 'market':
+                raise ValueError('Hedge adjustments use simulated market orders')
+            order = engine.submit('human', body.get('side'), body.get('quantity'),
+                                  rationale=body.get('reason') or 'Manual hedge adjustment', intent='hedge')
+            self.plan = None
+            return order
         if engine.accounts['human'].position or self._active():
             raise ValueError('Close or cancel the current trade before opening another')
         side = body.get('side')
@@ -154,7 +175,8 @@ class Workbench:
         self._validate_levels(side, reference, stop, target)
         order = engine.submit('human', side, body.get('quantity'), order_type=kind,
                               price=reference if kind == 'limit' else None,
-                              rationale=body.get('reason') or 'Chart ' + side + ' entry')
+                              rationale=body.get('reason') or 'Chart ' + side + ' entry',
+                              planned_protection={'stop': stop, 'target': target}, intent='scalp')
         self.plan = {'entry_id': order.id, 'side': side, 'stop': stop, 'target': target}
         return order
 
@@ -204,6 +226,11 @@ class Workbench:
             self.engine.cancel('human', order.id, 'Cancelled chart orders')
         self.plan = None
 
+    @property
+    def awaiting_first_trade(self):
+        return (self.first_trade_clock is not None and self.engine.last_trade is None
+                and not self.engine.finished)
+
     def state(self, frame=5, since=0, event_offset=0):
         engine = self.engine
         finished = engine.finished and not self._calibration_pending
@@ -229,18 +256,20 @@ class Workbench:
         return {'id': engine.attempt_id, 'market': engine.config.market, 'clock_ns': engine.clock_ns,
                 'utc': utc(engine.wall_ns).isoformat(), 'finished': finished, 'failure': engine.failure,
                 'progress': min(1, max(0, (engine.clock_ns - start) / max(1, end - start))),
-                'book_valid': engine.book_valid, 'midpoint': engine.midpoint, 'last_price': mark,
+                'book_valid': engine.book_valid, 'midpoint': engine.midpoint,
+                'last_price': engine.last_trade if engine.price_source == BINANCE_REFERENCE else mark,
                 'bid': engine.bids[0][0] if engine.bids else None, 'ask': engine.asks[0][0] if engine.asks else None,
                 'opening_range': engine.range, 'candles': self.candles.visible(frame, since), 'timeframe': frame,
                 'layers': layers, 'account': account,
                 'orders': [asdict(o) for o in engine.orders if o.actor == 'human' or finished][-100:],
                 'events': visible_events[0 if finished else max(0, event_offset):], 'event_count': len(visible_events),
-                'drawings': self.drawings, 'rule_version': engine.config.rule_version,
+                'drawings': self.drawings, 'rule_version': engine.rule_version,
                 'comparison': engine.report()['accounts'] if finished and not engine.failure else None,
                 'capture': engine.capture['run_id'], 'capture_path': str(self.dataset.source), 'plan': self.plan,
-                'price_source': engine.price_source,
+                'price_source': engine.price_source, 'awaiting_first_trade': self.awaiting_first_trade,
                 'trade_history_provenance': engine.capture.get('trade_history_provenance'),
                 'calibration': calibration, 'calibration_cursor': self._calibration_cursor(calibration),
+                'portfolio': self.portfolio.state(engine.wall_ns, engine.accounts['human'].position),
                 'processed_events': self.processed}
 
     def _calibration_cursor(self, features):
@@ -284,4 +313,5 @@ class Workbench:
 
     def save(self):
         return self.engine.save_report(extra={'drawings': self.drawings, 'chart_kind': self.engine.price_source + ' candles',
+                                              'portfolio': self.portfolio.state(self.engine.wall_ns, self.engine.accounts['human'].position),
                                               'calibration': self.calibration.snapshot(self.engine.clock_ns)})

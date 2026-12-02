@@ -5,14 +5,37 @@ import json
 import shutil
 import sqlite3
 from pathlib import Path
+from contextlib import closing
 from uuid import uuid4
 
 from src.backend.market_data.storage import iter_capture_records
 from src.backtest.paradex_replay import inspect_capture, replay_records
-from src.backend.market_data.trades import trade_print
+from src.backend.market_data.trades import binance_trade_print, trade_print
 
 
-INDEX_VERSION = 2
+INDEX_VERSION = 3
+
+
+def has_binance_reference(manifest, market):
+    return market == 'BTC-USD-PERP' and any(
+        source.get('name') == 'binance_perp_market' and source.get('market') == 'BTCUSDT'
+        for source in manifest.get('sources', [])
+    )
+
+
+def replay_index_path(source: Path, market: str, status: dict, manifest: bytes, cache_dir: Path) -> Path:
+    segments = sorted(source.glob('records-*.ndjson'))
+    tape = source / 'chart-trades.ndjson'
+    files = segments + ([tape] if tape.exists() else [])
+    signature = json.dumps([INDEX_VERSION, str(source), market, status, hashlib.sha256(manifest).hexdigest(),
+                            [(p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in files]])
+    key = hashlib.sha256(signature.encode()).hexdigest()[:24]
+    return (cache_dir / f'{key}.sqlite').resolve()
+
+
+def read_index_summary(path: Path) -> dict:
+    with closing(sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True)) as db:
+        return json.loads(db.execute('SELECT value FROM metadata').fetchone()[0])
 
 
 def _validate_checkpoint(path, manifest, status):
@@ -86,32 +109,37 @@ class IndexedCapture:
         status = json.loads((self.source / 'status.json').read_text())
         if status.get('closed') is not True or status.get('failed'):
             raise ValueError('use a completed capture or a frozen checkpoint')
-        segments = sorted(self.source.glob('records-*.ndjson'))
-        manifest = (self.source / 'manifest.json').read_bytes()
-        tape = self.source / 'chart-trades.ndjson'
-        signature = json.dumps([INDEX_VERSION, str(self.source), market, status,
-                                hashlib.sha256(manifest).hexdigest(),
-                                [(p.name, p.stat().st_size, p.stat().st_mtime_ns) for p in segments + ([tape] if tape.exists() else [])]])
-        key = hashlib.sha256(signature.encode()).hexdigest()[:24]
         directory = Path(cache_dir)
         directory.mkdir(parents=True, exist_ok=True)
-        self.path = (directory / f'{key}.sqlite').resolve()
+        self.path = replay_index_path(self.source, market, status, (self.source / 'manifest.json').read_bytes(), directory)
         self.market = market
         self.built = not self.path.exists()
         if self.built:
             self._build()
-        db = sqlite3.connect(self.path)
-        try:
-            self.summary = json.loads(db.execute('SELECT value FROM metadata').fetchone()[0])
-        finally:
-            db.close()
+        self.summary = read_index_summary(self.path)
+
+    def first_trade_clock(self, *, binance_reference=False) -> int | None:
+        count = 'reference_trade_count' if binance_reference else 'trade_count'
+        if not self.summary[count]:
+            return None
+        kind = 'reference_trade' if binance_reference else 'trade'
+        with closing(sqlite3.connect(f'{self.path.as_uri()}?mode=ro', uri=True)) as db:
+            row = db.execute('SELECT replay_ns FROM events WHERE kind = ? ORDER BY sequence LIMIT 1', (kind,)).fetchone()
+        return row[0] if row else None
+
+    def clock_before_wall_cutoff(self, wall_ns: int) -> int:
+        """Stop before the first event received after the requested wall time."""
+        with closing(sqlite3.connect(f'{self.path.as_uri()}?mode=ro', uri=True)) as db:
+            row = db.execute('SELECT replay_ns FROM events WHERE wall_ns > ? ORDER BY sequence LIMIT 1',
+                             (wall_ns,)).fetchone()
+        return row[0] - 1 if row else self.summary['last_replay_ns']
 
     def _build(self):
         summary = inspect_capture(self.source, self.market)
         temporary = self.path.with_name(self.path.name + '-' + uuid4().hex + '.tmp')
         db = sqlite3.connect(temporary)
         first = last = None
-        count = trades = recovered_count = 0
+        count = trades = recovered_count = reference_trades = 0
         try:
             db.executescript('''
                 PRAGMA journal_mode=OFF;
@@ -124,6 +152,7 @@ class IndexedCapture:
             ''')
             batch = []
             manifest = json.loads((self.source / 'manifest.json').read_text())
+            binance_reference = has_binance_reference(manifest, self.market)
             provenance = manifest.get('trade_history')
             tape = self.source / 'chart-trades.ndjson'
             if provenance:
@@ -142,14 +171,16 @@ class IndexedCapture:
             upcoming = next(recovery, None)
 
             def append(record, *, original=None):
-                nonlocal count, first, last, trades
-                if record['kind'] == 'trade':
-                    parsed = trade_print(record['payload'])
+                nonlocal count, first, last, trades, reference_trades
+                if record['kind'] in {'trade', 'reference_trade'}:
+                    is_reference = record['kind'] == 'reference_trade'
+                    parsed = (binance_trade_print if is_reference else trade_print)(record['payload'])
                     if parsed is None:
                         return False
                     if not db.execute('INSERT OR IGNORE INTO seen_trades VALUES (?)', (parsed[3],)).rowcount:
                         return False
-                    trades += 1
+                    reference_trades += is_reference
+                    trades += not is_reference
                 count += 1
                 replay_ns = record['received_monotonic_ns']
                 batch.append((count, replay_ns, record['received_at_ns'], record['session_id'], record['kind'],
@@ -162,7 +193,7 @@ class IndexedCapture:
                     batch.clear()
                 return True
 
-            for record in replay_records(self.source, self.market):
+            for record in replay_records(self.source, self.market, binance_reference=binance_reference):
                 if record['kind'] == 'bbo':
                     continue
                 append(record, original=record['capture_sequence'])
@@ -177,10 +208,13 @@ class IndexedCapture:
                                                    'source_transaction_time_ns': upcoming[0]})
                         upcoming = next(recovery, None)
             db.executemany('INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?)', batch)
+            if manifest.get('settings', {}).get('replay_training_only') and not reference_trades:
+                raise ValueError('This recording has no Binance BTCUSDT trades yet. Choose another recording or try again later.')
             summary.update(index_version=INDEX_VERSION, indexed_events=count,
                            first_replay_ns=first, last_replay_ns=last, market=self.market,
                            trade_count=trades, recovered_trade_count=recovered_count,
-                           price_basis='trades' if trades else 'legacy_midpoint',
+                           reference_trade_count=reference_trades,
+                           price_basis='binance_perp' if reference_trades else 'trades' if trades else 'legacy_midpoint',
                            trade_history_provenance=provenance,
                            chart_history_start_ns=provenance['start_at_ms'] * 1000000 if provenance else None)
             db.execute('INSERT INTO metadata VALUES (?)', (json.dumps(summary),))

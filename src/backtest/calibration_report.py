@@ -267,6 +267,9 @@ def _export(db, directory, horizon_seconds, capture_end, max_age_ns):
 def _coverage(db, snapshot, summary, speed, counts):
     warnings = []
     coverage = {}
+    training = summary['capture_manifest'].get('settings', {}).get('replay_training_only', False)
+    expected_streams = {'binance_perp_market': ('trade',), 'paradex': ('quote',)} if training else STREAMS
+    range_sources = ('binance_perp_market',) if training else TRADE_SOURCES
     for name, view in snapshot['sources'].items():
         raw = summary['sources'].get(name)
         quote_samples = view['quote']['samples']
@@ -282,22 +285,25 @@ def _coverage(db, snapshot, summary, speed, counts):
             'counters': view['counters'], 'accepted_quotes': quote_samples, 'accepted_trades': trade_samples,
             'opening_range': view['opening_range'], 'range_status_counts': range_counts,
         }
+        if name not in expected_streams:
+            continue
         if raw is None:
             warnings.append(dict(code='missing_source', source=name))
             continue
-        for stream in STREAMS[name]:
+        for stream in expected_streams[name]:
             if not view[stream]['samples']:
                 warnings.append(dict(code='missing_observations', source=name, stream=stream))
             elif not speed[name][stream]['horizons']['120']['ranked_samples']:
                 warnings.append(dict(code='limited_speed_samples', source=name, stream=stream))
-        if name in TRADE_SOURCES and (range_counts.get('incomplete') or not range_counts.get('complete')):
+        if name in range_sources and (range_counts.get('incomplete') or not range_counts.get('complete')):
             warnings.append(dict(code='incomplete_opening_range_coverage', source=name))
-    overlap, first, last = db.execute('''
+    placeholders = ', '.join('?' for _ in range_sources)
+    overlap, first, last = db.execute(f'''
         SELECT count(*), min(session_date), max(session_date) FROM (
-            SELECT session_date FROM opening_ranges WHERE status = 'complete'
+            SELECT session_date FROM opening_ranges WHERE status = 'complete' AND source IN ({placeholders})
             GROUP BY session_date HAVING count(*) = ?
         )
-    ''', (len(TRADE_SOURCES),)).fetchone()
+    ''', (*range_sources, len(range_sources))).fetchone()
     if overlap < 2:
         warnings.append(dict(code='short_sample', detail='Fewer than two dates with complete ranges across the trade sources.'))
     if not counts['encounters']:
@@ -307,6 +313,7 @@ def _coverage(db, snapshot, summary, speed, counts):
     split = {
         'status': 'guidance_only',
         'session_timezone': snapshot['range_timezone'],
+        'required_trade_sources': range_sources,
         'dates_with_complete_ranges_across_trade_sources': overlap,
         'first_candidate_date': first,
         'last_candidate_date': last,
