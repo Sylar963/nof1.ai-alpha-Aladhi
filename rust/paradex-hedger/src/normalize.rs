@@ -77,6 +77,13 @@ fn market_payload<'a>(
     source_transaction_time_ns: Option<u64>,
     trade_time_ns: Option<u64>,
 ) -> (Option<&'a str>, Payload) {
+    // Binance depth continuity is independent of BBO and trade evidence.
+    if matches!(source, Source::BinanceSpot | Source::BinancePerpBook)
+        && matches!(kind, "depth" | "depth_snapshot" | "depth_alignment" | "gap")
+        && string(record, "measurement_scope") == Some("depth")
+    {
+        return (None, Payload::Ignore);
+    }
     if matches!(kind, "gap" | "quarantine" | "connection_end")
         || string(record, "depth_sequence_status") == Some("gap")
         || (kind == "depth_alignment" && string(record, "state") == Some("gap"))
@@ -408,6 +415,15 @@ fn api_side(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn depth_only_reseeding_preserves_independent_quote_and_trade_streams() {
+        let mut row = observation("binance_spot", "gap", json!({}));
+        row["measurement_scope"] = json!("depth");
+        assert!(matches!(decode(&row).payload, Payload::Ignore));
+        row.as_object_mut().unwrap().remove("measurement_scope");
+        assert!(matches!(decode(&row).payload, Payload::Break));
+    }
 
     fn observation(source: &str, kind: &str, payload: Value) -> Value {
         json!({

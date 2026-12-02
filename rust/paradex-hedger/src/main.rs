@@ -1,7 +1,18 @@
 //! Offline replay and measurement benchmarks for closed public market-data captures.
 
+mod binance_alignment;
+mod binance_public;
+mod binance_rest;
+mod binance_shadow;
 mod capture;
+mod capture_writer;
+mod frame_cli;
+mod live_capture;
 mod normalize;
+mod paradex_public;
+mod paradex_shadow;
+mod public_transport;
+mod shadow_capture;
 
 use capture::{Capture, read_input};
 use hedger_core::{Config, Engine, Snapshot};
@@ -18,6 +29,9 @@ const USAGE: &str = "\
 Usage:
   paradex-hedger replay --capture DIR [--config FILE] [--checkpoints FILE] --output FILE
   paradex-hedger bench --capture DIR [--config FILE] --iterations N --output FILE
+  paradex-hedger decode-frame --source SOURCE --input FILE [--format text|binary]
+  paradex-hedger capture-public --source SOURCE|paradex_deltas --market MARKET --seconds N --output NEW_DIR [--with-book]
+  paradex-hedger shadow-public --seconds N --output NEW_DIR [--with-books]
 
 Replay writes NDJSON snapshots for a closed capture.
 Checkpoints are JSON objects in an array, ordered by sequence, with an optional now_ns.
@@ -54,14 +68,24 @@ struct ReplayRow {
 }
 
 fn main() -> ExitCode {
-    match parse_args(std::env::args_os().skip(1)).and_then(|options| {
-        if let Some(options) = options {
-            run(options)?;
-        } else {
-            println!("{USAGE}");
-        }
-        Ok(())
-    }) {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let command = if args.first().is_some_and(|arg| arg == "shadow-public") {
+        shadow_capture::run(args.into_iter().skip(1))
+    } else if args.first().is_some_and(|arg| arg == "capture-public") {
+        live_capture::run(args.into_iter().skip(1))
+    } else if args.first().is_some_and(|arg| arg == "decode-frame") {
+        frame_cli::run(args.into_iter().skip(1))
+    } else {
+        parse_args(args.into_iter()).and_then(|options| {
+            if let Some(options) = options {
+                run(options)?;
+            } else {
+                println!("{USAGE}");
+            }
+            Ok(())
+        })
+    };
+    match command {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("paradex-hedger: {error}");

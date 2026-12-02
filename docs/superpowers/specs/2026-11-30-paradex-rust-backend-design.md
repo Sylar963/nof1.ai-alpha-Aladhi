@@ -1,13 +1,68 @@
-# Paradex Rust backend migration design
+# Rust multi-venue backend migration design
 
-Date: 2026-11-30, America/Los_Angeles.
+Created 2026-11-30. Updated 2026-12-02, America/Los_Angeles.
 
-Status: architecture approved for execution; M0–M1 delivered for user review.
-The full design remains a target. See the
-[M0–M1 evidence](../reports/2026-11-30-paradex-rust-m0-m1-validation.md)
-for the implemented boundary; M2–M5 remain future work.
+Status: **M0–M1 implemented and committed as `9d432aa`. M2 partially implemented
+in the working tree. M3–M5 pending.** User acceptance remains separate from
+implementation status. The architecture below describes the target backend.
+
+## Implementation position on 2026-12-02
+
+| Milestone | Current implementation | Remaining work |
+| --- | --- | --- |
+| M0 | Pinned toolchain, locked workspace, typed event boundary, frozen Python reference cases and baseline profiles | Maintain provenance as the reference changes |
+| M1 | Offline capture reader, OR, speed, acceptance, source lifecycle and basis measurements, replay CLI and benchmarks | Preserve parity during integration |
+| M2 | Public Binance/Paradex adapters, bounded merger, shared live OR/speed/acceptance/basis engine, independent journal worker, exact-unit books, snapshot alignment evidence and automatic reseeding | Sustained freshness/reconnect validation, full baseline warmup, and policy-facing aggregation of venue books |
+| M3 | Pending | Paradex read-only account synchronization and portfolio replay |
+| M4 | Pending | Reviewed hedge rules, risk policy and execution simulation |
+| M5 | Pending | Execution adapter, browser API/report replacement and deployment validation |
+
+`shadow-public` merges the four existing sources into one measurement owner
+using the same engine as offline `replay`. `--with-books` enables live Binance
+book alignment. `capture-public` remains the focused single-source entry point,
+including a separate Paradex delta socket. Current book reconstruction is owned
+by each feed adapter. Shared policy-facing aggregation of those books remains
+an integration step before hedge decisions consume them.
+
+```mermaid
+flowchart LR
+    WS["Public WebSocket adapters"] --> DEC["Decode and per-feed book update"]
+    REST["Binance metadata and depth snapshot"] --> DEC
+    DEC --> Q["Bounded event and wire-byte queue"]
+    Q --> LIVE["Shared live measurement owner"]
+    LIVE --> JOURNAL["Independent journal worker"]
+    LIVE --> OUT["OR, speed, acceptance and basis snapshots"]
+    JOURNAL --> TAPE["Closed capture"]
+    TAPE --> REPLAY["Offline Rust measurement core"]
+    REPLAY --> OUT
+```
+
+Recorded release observations include concurrent 20-second BTCUSDT Spot and
+USD-M captures with synchronized books and zero gaps. Python reconstructed
+all 354 depth projections from their archived raw payloads. Earlier debug
+captures recorded queue overflows. These observations cover short runs.
+See the [M0–M1 evidence](../reports/2026-11-30-paradex-rust-m0-m1-validation.md)
+and [M2 capture evidence](../reports/2026-11-30-paradex-rust-m2-protocol-slice.md).
+The [2026-12-01 code review](../reports/2026-12-01-paradex-rust-migration-review.md)
+records corrected journal, transport and snapshot-coverage bugs. New captures
+emit the alignment evidence required by Python reconstruction and automatically
+reseed exhausted depth coverage. The [shared live validation](../reports/2026-12-02-shared-public-shadow.md)
+records the merged-source implementation and its live/replay checks.
 
 ## Approved scope and current evidence
+
+On 2026-12-02 the user clarified the venue scope with "use both" and
+"we are multi venue", while asking to continue the current implementation
+and add Thalex ingestion afterward. Binance/Paradex remains the current
+integration slice. Thalex testnet will enter through an additional venue
+adapter after the shared backend is established.
+
+The measurement, portfolio and risk domain belongs to the shared core. Venue
+adapters own authentication, native instrument identifiers, subscription formats,
+margin semantics and order translation. Each future account event and execution
+intent must identify its venue and account. A new venue uses the shared state,
+policy and replay pipeline. Native fields and unavailable data retain their
+provenance so risk calculations can distinguish venue-specific semantics.
 
 The user selected: "Entire new Paradex backend in Rust; keep the browser UI
 (Recommended)". Rust will own capture, normalization, market state, portfolio
@@ -23,15 +78,15 @@ below are foundations, not acceptance or activation of later roadmap phases.
 At the design baseline the repository had no Cargo workspace and neither `cargo`
 nor `rustc` was available on PATH. M0 now supplies `rust/` and an ignored local
 toolchain; [build instructions](../../../rust/README.md) describe its use.
-The latest checks passed 284 selected Python
+The baseline checks passed 284 selected Python
 capture/replay/research tests and six browser tests. Several reconstruction,
 scheduled capture and portfolio additions exist as uncommitted local work.
 Preserve that work and identify its exact revision in reference fixtures.
 
-The current benchmark measures Python replay throughput and startup, not live
-market-event-to-order latency. No measurement currently proves that Python
-violates the requested 350 ms budget. Rust is the selected implementation
-direction; latency improvement must be demonstrated by measurement.
+M0–M1 release benchmarks measure the Rust typed measurement core and archive
+processing separately. The Python reference includes normalization. Their
+timing scopes differ. Live event-to-order latency remains unmeasured, and the
+350 ms budget still requires validation once the execution path exists.
 
 ## Deployment and code boundaries
 

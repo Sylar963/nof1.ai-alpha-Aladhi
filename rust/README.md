@@ -1,12 +1,16 @@
-# Paradex Rust backend: M0–M1
+# Paradex Rust backend: M0–M1 and M2 in progress
 
-This workspace implements the offline measurement slice of the Rust migration.
-It has no credentials, live exchange connection, order submission, Python FFI or
-LLM dependency. The existing browser UI and running Python collectors are unchanged.
+This workspace implements offline measurement and the first read-only public
+feed capture slice of the Rust migration.
+It has no credentials, order submission, Python FFI or LLM dependency. The
+existing browser UI and running Python collectors are unchanged.
 
 ## Architecture
 
 ```text
+public WebSocket -> bounded decoder -> durable capture journal
+                                       |
+                                       v
 closed capture NDJSON
         |
         v
@@ -80,6 +84,69 @@ Sequence restricts observed records. Optional `now_ns` projects an elapsed quiet
 interval without applying another event or training the committed estimator.
 A projection cannot precede the observed prefix. Repeated polls do not mutate it.
 
+Inspect one recorded public WebSocket frame directly with:
+
+```bash
+rust/target/debug/paradex-hedger decode-frame \
+  --source paradex --input /tmp/paradex-frame.sbe --format binary
+```
+
+Binance combined-stream frames use `--format text` (the default) and one of
+`binance_spot`, `binance_perp_book`, or `binance_perp_market`. The command reads
+at most 2 MiB and prints a decoded observation. The caller must attach receipt
+time, session identity and frame ordinal before normalization. The core also
+provides a bounded Binance spot/USD-M depth book using exact tick and lot units;
+its caller must install a REST snapshot and bridge buffered diffs before the
+book is available.
+
+Capture one live public feed into a new directory:
+
+```bash
+rust/target/debug/paradex-hedger capture-public \
+  --source paradex_deltas --market BTC-USD-PERP --seconds 60 \
+  --output data/market_capture/rust-deltas-example
+```
+
+Supported sources are `binance_spot`, `binance_perp_book`,
+`binance_perp_market`, `paradex` and `paradex_deltas`. Paradex's snapshot
+feed and delta feed run on separate sockets because the venue rejects both
+book channels on one SBE session. The journal preserves raw wire frames,
+decoded payloads, independent exchange clocks, local receipt clocks,
+connection identity, ordinals and explicit gaps. It closes only after at least
+one market frame; a gap-only run is marked failed. A dedicated worker batches
+records into the existing closed-capture format. The transport bounds queued
+wire bytes to 4 MiB and queued events to 4,096 per source, retaining a slot for
+an explicit gap if either limit is exceeded. The delta source also prints a
+read-only exact-mantissa book projection. Public captures use no credentials.
+
+Add `--with-book` to a `binance_spot` or `binance_perp_book` capture to
+reconstruct depth. The CLI loads the market's exact price tick and quantity lot
+from exchange metadata and includes both in the manifest. It starts buffering
+diffs before requesting a 1,000-level REST snapshot. The journal retains the
+snapshot body, session, and receipt time alongside the WebSocket frames. The
+`binance_book` field records sequence and best bid/ask in integer ticks and lots
+when the updates support a two-sided book. Reconnects discard the previous
+session's book and stop any in-flight snapshot request. If the final event has
+no synchronized book, the CLI keeps the public archive and exits with an error.
+
+Run the four existing sources through the shared measurement engine with:
+
+```bash
+rust/target/release/paradex-hedger shadow-public \
+  --seconds 60 --output data/market_capture/shared-shadow-example --with-books
+```
+
+The merger preserves original source receipts and assigns shared availability
+time and capture sequence at measurement entry. A separate worker writes the
+journal. `shadow.json` contains the final observed measurement prefix and
+Binance book projections. Default `replay` on that journal reproduces the
+measurement snapshot exactly. The command requires market observations from
+every selected source. With books enabled, it also checks both Binance books
+at the final event. Partial data remains available in explicitly failed captures.
+New Binance journals include Python-compatible `depth_alignment` evidence.
+Depth coverage exhaustion triggers a replacement snapshot and preserves
+independent quote and transaction measurements through depth-scoped metadata.
+
 Only healthy closed captures or frozen checkpoints are accepted. Reader limits:
 
 - JSON metadata/checkpoint input: 2 MiB per file.
@@ -138,7 +205,10 @@ latency, venue acknowledgment latency, profitable hedging or a Binance lead.
 
 ## Remaining migration work
 
-M2 adds public WebSocket/SBE ingestion, book reconstruction and capture workers.
+Remaining M2 validation includes sustained load, reconnect behavior and full
+measurement warmup. Venue books still need a shared policy-facing projection.
+The user confirmed a multi-venue backend. Thalex ingestion follows the shared
+backend implementation through its own adapter.
 M3 adds read-only private account synchronization and portfolio state. Reviewed
 hedge policy, order lifecycle and execution come after those foundations. Browser
 API replacement and Rust report generation are not included in M0–M1. The current

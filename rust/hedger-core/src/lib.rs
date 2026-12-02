@@ -32,3 +32,6 @@ pub enum CoreError {
     #[error("snapshot time must be at or after the last available record")]
     SnapshotBeforeCursor,
 }
+pub mod binance_bridge;
+pub mod book;
+pub mod paradex_book;
