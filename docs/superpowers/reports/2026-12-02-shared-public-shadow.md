@@ -59,6 +59,37 @@ extended reconnect behavior and full 120-second baseline warmup to validate.
 ## Venue scope
 
 The user confirmed a multi-venue backend and requested Thalex ingestion after
-the shared backend. The interrupted Thalex-specific draft has been deferred.
-The shared core remains the implementation for measurements and future policy,
-with exchange protocols and authentication supplied through venue adapters.
+the shared backend. The first adapter adds the public BTC perpetual ticker from
+Thalex testnet to the shared journal. The feed uses its local frame ordinal for
+book updates. The [Thalex instrument specifications](https://thalex.com/trading-information/contract-specifications/perpetuals)
+and the testnet `public/instruments` response agreed on a price tick of 1 USD
+and a size increment of 0.0001 BTC for this instrument. The archived raw ticker
+retains the exchange's mark timestamp. The top-of-book view uses local receipt
+time for quote age. The testnet stream stays outside production measurements.
+
+## Sustained capture and book replay
+
+- A three-minute Binance/Paradex run closed with 301,903 events and no recorded
+  connection or depth gaps. Both Binance quote streams and the USD-M trade stream
+  reported 58 prior samples for their 120-second percentile at the final cursor.
+- A three-minute run including Thalex testnet closed with 183,997 events, including
+  1,015 Thalex ticker observations. All four book views were fresh at the final
+  cursor. Replay matched both the measurement snapshot and all four book views
+  exactly.
+- A 25-second run on the final build closed with 23,436 events, including 111
+  Thalex ticker observations. Replay again matched the live measurements and
+  four book views exactly. Projecting the same prefix three seconds plus one
+  nanosecond later returned four stale books with their prices withheld.
+- Python reconstructed 442 Binance depth states from the final run and matched
+  all 85 same-sequence BBO cross-checks. The Rust workspace passed 154 tests,
+  strict Clippy, formatting and a release build.
+
+Paradex quote intervals exceeded the three-second freshness threshold in both
+long runs, including a 5.69-second interval in the run with Thalex. The Paradex
+120-second quote horizon reported insufficient coverage. Neither long run
+exercised a live reconnect. The deterministic regression exercised a gap, a new
+session, and replacement depth with a restarted sequence.
+
+Local archives are under `data/market_capture/`. The sustained combined run is
+`rust-m2-multivenue-20261202` and the final-build run is
+`rust-m2-raw-grid-20261202`.

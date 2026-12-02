@@ -189,7 +189,7 @@ fn capture_worker(
                         shadow.reset()
                     }
                     TransportEvent::Frame { row, .. } if row["kind"] == "depth" => {
-                        shadow.observe(row)
+                        shadow.observe(&row["payload"])
                     }
                     _ => {}
                 }

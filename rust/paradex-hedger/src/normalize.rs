@@ -38,14 +38,14 @@ pub(crate) fn normalize(record: &Map<String, Value>, sequence: u64) -> Result<Ev
     let source = string(record, "source").and_then(Source::parse);
     let kind = string(record, "kind").unwrap_or("");
     let (market, payload) = match source {
-        Some(source) => market_payload(
+        Some(source) if source != Source::ThalexTestnet => market_payload(
             source,
             kind,
             record,
             source_transaction_time_ns,
             trade_time_ns,
         ),
-        None => (None, Payload::Ignore),
+        _ => (None, Payload::Ignore),
     };
 
     Ok(Event {

@@ -1,5 +1,6 @@
 //! Bounded Binance depth reconstruction from normalized snapshots and diffs.
 
+use serde::Serialize;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
@@ -13,12 +14,77 @@ pub enum BinanceMarket {
 }
 
 /// An absolute quantity at one price, expressed in instrument tick and lot units.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct BookLevel {
     /// Positive price in instrument ticks.
     pub price_ticks: u64,
     /// Quantity in instrument lots. Zero removes the price level.
     pub quantity_lots: u64,
+}
+
+/// A two-sided depth projection in the source instrument's exact units.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct BookTop {
+    /// Highest executable bid and displayed quantity.
+    pub bid: BookLevel,
+    /// Lowest executable ask and displayed quantity.
+    pub ask: BookLevel,
+}
+
+/// A book observation tied to the source sequence and local monotonic clocks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct StampedBookTop {
+    /// Native update sequence within this connection.
+    pub sequence: u64,
+    /// When the underlying data reached the local process.
+    pub receipt_ns: u64,
+    /// When the applied book entered the shared state.
+    pub available_ns: u64,
+    /// Validated two-sided top of book.
+    pub top: BookTop,
+}
+
+/// Tracks the current projection through stale duplicates and feed resets.
+#[derive(Default, Debug)]
+pub struct FreshBook {
+    last: Option<StampedBookTop>,
+}
+
+impl FreshBook {
+    /// Invalidate the existing projection and forget the previous sequence.
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+
+    /// Apply a synchronized book update. Repeated or older sequences cannot refresh its age.
+    /// An invalid or missing top clears the previous projection.
+    pub fn observe(&mut self, update: Option<StampedBookTop>) {
+        let Some(update) = update.filter(|update| {
+            let BookTop { bid, ask } = update.top;
+            update.receipt_ns <= update.available_ns
+                && bid.price_ticks > 0
+                && bid.price_ticks < ask.price_ticks
+                && bid.quantity_lots > 0
+                && ask.quantity_lots > 0
+        }) else {
+            self.reset();
+            return;
+        };
+        if self.last.is_none_or(|last| update.sequence > last.sequence) {
+            self.last = Some(update);
+        }
+    }
+
+    /// Return the latest valid observation, including one that has since gone stale.
+    pub fn last(&self) -> Option<StampedBookTop> {
+        self.last
+    }
+
+    /// Return only a projection available by the cursor and within the receipt-age limit.
+    pub fn at(&self, now_ns: u64, max_age_ns: u64) -> Option<StampedBookTop> {
+        self.last
+            .filter(|last| last.available_ns <= now_ns && now_ns - last.receipt_ns <= max_age_ns)
+    }
 }
 
 /// A Binance depth diff normalized to exact instrument units.

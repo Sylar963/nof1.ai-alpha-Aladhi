@@ -7,6 +7,7 @@ use crate::capture_writer::CaptureJournal;
 use crate::live_capture::capture_row;
 use crate::normalize::normalize;
 use crate::public_transport::{LiveBinanceBook, PublicFeed, TransportEvent, subscribe};
+use crate::shared_books::{MAX_AGE_NS, PARADEX_UNIT, SharedBooks};
 use hedger_core::{Config, Engine, Source};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -31,6 +32,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     let mut output = None;
     let mut seconds = None;
     let mut with_books = false;
+    let mut with_thalex = false;
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--output") if output.is_none() => {
@@ -42,9 +44,10 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
                 seconds = Some(args.next().ok_or("--seconds requires a value")?)
             }
             Some("--with-books") if !with_books => with_books = true,
+            Some("--with-thalex-testnet") if !with_thalex => with_thalex = true,
             _ => {
                 return Err(
-                    "shadow-public accepts --seconds N --output NEW_DIR [--with-books]".into(),
+                    "shadow-public accepts --seconds N --output NEW_DIR [--with-books] [--with-thalex-testnet]".into(),
                 );
             }
         }
@@ -58,20 +61,31 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(capture(output, seconds, with_books))
+    runtime.block_on(capture(output, seconds, with_books, with_thalex))
 }
 
-async fn capture(directory: PathBuf, seconds: u64, with_books: bool) -> Result<()> {
+async fn capture(
+    directory: PathBuf,
+    seconds: u64,
+    with_books: bool,
+    with_thalex: bool,
+) -> Result<()> {
     let config = Config::default();
+    let sources: Vec<Source> = Source::ALL
+        .into_iter()
+        .chain(with_thalex.then_some(Source::ThalexTestnet))
+        .collect();
     let mut manifest = json!({"capture_schema_version":1,"producer":"rust-shadow-public-v1",
-        "sources":Source::ALL.map(Source::name),"symbol":"BTCUSDT","paradex_market":"BTC-USD-PERP",
+        "sources":sources.iter().map(|source| source.name()).collect::<Vec<_>>(),"symbol":"BTCUSDT","paradex_market":"BTC-USD-PERP",
         "measurement_config":config,"ordering":"merge arrival order; original receipts retained"});
+    let mut book_units = json!({"paradex":{"market":"BTC-USD-PERP","tick_size":PARADEX_UNIT,
+        "step_size":PARADEX_UNIT,"depth_feed":"replacement_snapshot_15"}});
     let mut feeds = Vec::new();
-    for source in Source::ALL {
-        let market = if source == Source::Paradex {
-            "BTC-USD-PERP"
-        } else {
-            "BTCUSDT"
+    for &source in &sources {
+        let market = match source {
+            Source::Paradex => "BTC-USD-PERP",
+            Source::ThalexTestnet => crate::thalex_public::MARKET,
+            _ => "BTCUSDT",
         };
         let book = if with_books && matches!(source, Source::BinanceSpot | Source::BinancePerpBook)
         {
@@ -80,12 +94,19 @@ async fn capture(directory: PathBuf, seconds: u64, with_books: bool) -> Result<(
             let shadow = BinanceShadow::new(source, market, &metadata)?;
             manifest["binance_book_units"][source.name()] =
                 json!({"tick_size":shadow.tick_size(),"step_size":shadow.step_size()});
+            book_units[source.name()] = json!({"market":market,"tick_size":shadow.tick_size(),
+                "step_size":shadow.step_size(),"depth_feed":"sequenced_deltas"});
             Some(LiveBinanceBook::new(rest, shadow))
         } else {
             None
         };
         feeds.push((source, PublicFeed::new(source, market)?, book));
     }
+    if with_thalex {
+        book_units["thalex_testnet"] = json!({"market":crate::thalex_public::MARKET,"tick_size":"1",
+            "step_size":"0.0001","depth_feed":"ticker_bbo","network":"testnet","sequence":"local_frame_ordinal"});
+    }
+    manifest["book_units"] = book_units.clone();
     let journal =
         CaptureJournal::create(&directory, manifest.as_object().ok_or("invalid manifest")?)?;
     let (journal_tx, journal_rx) = mpsc::channel::<JournalRow>(JOURNAL_ITEMS);
@@ -154,7 +175,7 @@ async fn capture(directory: PathBuf, seconds: u64, with_books: bool) -> Result<(
         task_failed |= task.await.is_err();
     }
     drop(journal_tx);
-    let all_sources_observed = Source::ALL.iter().all(|source| {
+    let all_sources_observed = sources.iter().all(|source| {
         state
             .market_records
             .get(source.name())
@@ -183,8 +204,10 @@ async fn capture(directory: PathBuf, seconds: u64, with_books: bool) -> Result<(
         return Err("shared journal did not close healthy".into());
     }
     let snapshot = state.engine.snapshot(None)?;
-    let report = json!({"schema_version":1,"observed_records":state.sequence,
-        "market_records":state.market_records,"books":state.books,"snapshot":snapshot});
+    let now = snapshot.as_of_ns.ok_or("missing final shadow clock")?;
+    let report = json!({"schema_version":2,"observed_records":state.sequence,
+        "market_records":state.market_records,"books":state.books.snapshot(now, &book_units),
+        "book_max_age_ns":MAX_AGE_NS,"snapshot":snapshot});
     crate::write_output(&directory.join("shadow.json"), |writer| {
         serde_json::to_writer_pretty(&mut *writer, &report)?;
         writer.write_all(b"\n")?;
@@ -194,12 +217,7 @@ async fn capture(directory: PathBuf, seconds: u64, with_books: bool) -> Result<(
     if with_books
         && [Source::BinanceSpot, Source::BinancePerpBook]
             .iter()
-            .any(|source| {
-                state
-                    .books
-                    .get(source.name())
-                    .is_none_or(|view| view["best"].is_null())
-            })
+            .any(|source| state.books.at(*source, now).is_none())
     {
         return Err("capture saved without both Binance books synchronized at the final observed prefix; see shadow.json".into());
     }
@@ -211,7 +229,7 @@ struct SharedState {
     sequence: u64,
     ordinals: BTreeMap<Source, (u64, u64)>,
     market_records: BTreeMap<String, u64>,
-    books: BTreeMap<String, Value>,
+    books: SharedBooks,
 }
 
 impl SharedState {
@@ -221,7 +239,7 @@ impl SharedState {
             sequence: 0,
             ordinals: BTreeMap::new(),
             market_records: BTreeMap::new(),
-            books: BTreeMap::new(),
+            books: SharedBooks::default(),
         })
     }
 
@@ -232,12 +250,6 @@ impl SharedState {
         available_ns: u64,
     ) -> Result<Map<String, Value>> {
         let (ordinal, session) = self.ordinals.entry(source).or_default();
-        if matches!(
-            &event,
-            TransportEvent::SessionStarted { .. } | TransportEvent::Gap { .. }
-        ) {
-            self.books.remove(source.name());
-        }
         let (observed_source, observed_session, row) = capture_row(event, ordinal, session)?;
         if observed_source != source {
             return Err("source mismatch in shared feed queue".into());
@@ -252,14 +264,13 @@ impl SharedState {
         );
         record.insert("capture_schema_version".into(), json!(1));
         record.insert("available_monotonic_ns".into(), json!(available_ns));
-        if let Some(view) = record.get("binance_book") {
-            self.books.insert(source.name().into(), view.clone());
-        }
         let next = self
             .sequence
             .checked_add(1)
             .ok_or("shared sequence overflow")?;
-        self.engine.observe(normalize(&record, next)?)?;
+        let event = normalize(&record, next)?;
+        self.books.observe(source, &record, &event);
+        self.engine.observe(event)?;
         self.sequence = next;
         if matches!(
             record.get("kind").and_then(Value::as_str),
@@ -438,5 +449,62 @@ mod tests {
         );
         assert_eq!(snapshot.sources[&Source::BinancePerpBook].quote.price, None);
         assert!(snapshot.basis.values().all(|basis| basis.bps.is_none()));
+    }
+
+    #[test]
+    fn merged_book_prefix_expires_duplicates_and_recovers_only_after_new_data() {
+        use crate::public_transport::GapReason;
+        let source = Source::Paradex;
+        let receipt = |ns| Receipt {
+            wall_ns: ns,
+            monotonic_ns: ns,
+        };
+        let depth = |ns, sequence, session_id| TransportEvent::Frame {
+            source,
+            session_id,
+            receipt: receipt(ns),
+            raw: Vec::new(),
+            wire_format: WireFormat::Binary,
+            row: json!({"kind":"depth","market":"BTC-USD-PERP","payload":{
+                "seq_no":sequence,"pkg_type":"SNAPSHOT","bids":[["100.01","0.001"]],"asks":[["100.02","0.002"]]}}),
+        };
+        let start = |ns, session_id| TransportEvent::SessionStarted {
+            source,
+            session_id,
+            receipt: receipt(ns),
+        };
+        let mut state = SharedState::new(Config::default()).unwrap();
+        state.apply(source, start(1, 1), 1).unwrap();
+        state.apply(source, depth(10, 50, 1), 20).unwrap();
+        assert!(state.books.at(source, 19).is_none());
+        assert_eq!(
+            state.books.at(source, 20).unwrap().top.bid.price_ticks,
+            10_001_000_000
+        );
+
+        state
+            .apply(source, depth(MAX_AGE_NS + 11, 50, 1), MAX_AGE_NS + 11)
+            .unwrap();
+        assert!(state.books.at(source, MAX_AGE_NS + 11).is_none());
+        state
+            .apply(
+                source,
+                TransportEvent::Gap {
+                    source,
+                    session_id: 1,
+                    receipt: receipt(MAX_AGE_NS + 12),
+                    reason: GapReason::ConnectionClosed,
+                },
+                MAX_AGE_NS + 12,
+            )
+            .unwrap();
+        state
+            .apply(source, start(MAX_AGE_NS + 13, 2), MAX_AGE_NS + 13)
+            .unwrap();
+        assert!(state.books.at(source, MAX_AGE_NS + 13).is_none());
+        state
+            .apply(source, depth(MAX_AGE_NS + 14, 1, 2), MAX_AGE_NS + 14)
+            .unwrap();
+        assert_eq!(state.books.at(source, MAX_AGE_NS + 14).unwrap().sequence, 1);
     }
 }

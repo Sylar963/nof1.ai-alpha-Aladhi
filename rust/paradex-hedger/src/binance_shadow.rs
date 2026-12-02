@@ -9,6 +9,7 @@ use hedger_core::book::{BinanceBook, BinanceMarket, BookLevel, DepthDelta, Depth
 use serde_json::Value;
 
 use crate::binance_rest::DEPTH_LIMIT;
+use crate::decimal::{decimal_parts, scaled_integer};
 
 const LEVEL_CAPACITY: NonZeroUsize = NonZeroUsize::new(16_384).expect("positive book capacity");
 const BUFFER_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).expect("positive buffer capacity");
@@ -224,40 +225,6 @@ impl DecimalStep {
         }
         u64::try_from(units / mantissa).ok()
     }
-}
-
-fn decimal_parts(value: &str) -> Option<(&str, &str)> {
-    let (whole, fraction) = match value.split_once('.') {
-        Some((_, "")) => return None,
-        Some(parts) => parts,
-        None => (value, ""),
-    };
-    if whole.is_empty()
-        || !whole
-            .bytes()
-            .chain(fraction.bytes())
-            .all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    Some((whole, fraction.trim_end_matches('0')))
-}
-
-fn scaled_integer(whole: &str, fraction: &str, places: u32) -> Option<u128> {
-    let padding = places.checked_sub(u32::try_from(fraction.len()).ok()?)?;
-    let whole = whole
-        .parse::<u128>()
-        .ok()?
-        .checked_mul(10_u128.checked_pow(places)?)?;
-    let fraction = if fraction.is_empty() {
-        0
-    } else {
-        fraction
-            .parse::<u128>()
-            .ok()?
-            .checked_mul(10_u128.checked_pow(padding)?)?
-    };
-    whole.checked_add(fraction)
 }
 
 fn matching_record<'a>(records: &'a [Value], field: &str, name: &str) -> io::Result<&'a Value> {

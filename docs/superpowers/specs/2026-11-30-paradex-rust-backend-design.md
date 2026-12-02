@@ -2,8 +2,8 @@
 
 Created 2026-11-30. Updated 2026-12-02, America/Los_Angeles.
 
-Status: **M0–M1 implemented and committed as `9d432aa`. M2 partially implemented
-in the working tree. M3–M5 pending.** User acceptance remains separate from
+Status: **M0–M1 implemented and committed as `9d432aa`. M2 public capture is
+in progress. M3–M5 pending.** User acceptance remains separate from
 implementation status. The architecture below describes the target backend.
 
 ## Implementation position on 2026-12-02
@@ -12,7 +12,7 @@ implementation status. The architecture below describes the target backend.
 | --- | --- | --- |
 | M0 | Pinned toolchain, locked workspace, typed event boundary, frozen Python reference cases and baseline profiles | Maintain provenance as the reference changes |
 | M1 | Offline capture reader, OR, speed, acceptance, source lifecycle and basis measurements, replay CLI and benchmarks | Preserve parity during integration |
-| M2 | Public Binance/Paradex adapters, bounded merger, shared live OR/speed/acceptance/basis engine, independent journal worker, exact-unit books, snapshot alignment evidence and automatic reseeding | Sustained freshness/reconnect validation, full baseline warmup, and policy-facing aggregation of venue books |
+| M2 | Public Binance/Paradex adapters, bounded merger, shared live OR/speed/acceptance/basis engine, independent journal worker, exact-unit books, snapshot alignment evidence and automatic reseeding, shared top-of-book projection, optional Thalex testnet ticker | Reconnect validation under live load and Paradex 120-second baseline coverage |
 | M3 | Pending | Paradex read-only account synchronization and portfolio replay |
 | M4 | Pending | Reviewed hedge rules, risk policy and execution simulation |
 | M5 | Pending | Execution adapter, browser API/report replacement and deployment validation |
@@ -20,9 +20,11 @@ implementation status. The architecture below describes the target backend.
 `shadow-public` merges the four existing sources into one measurement owner
 using the same engine as offline `replay`. `--with-books` enables live Binance
 book alignment. `capture-public` remains the focused single-source entry point,
-including a separate Paradex delta socket. Current book reconstruction is owned
-by each feed adapter. Shared policy-facing aggregation of those books remains
-an integration step before hedge decisions consume them.
+including a separate Paradex delta socket. The shared capture and replay expose
+fresh exact-unit top of book for the Binance feeds and Paradex replacement
+snapshots. Optional Thalex testnet BTC perpetual ticker observations enter the
+same journal with their own source identity and appear in the shared book view.
+They are excluded from the production OR, speed and basis calculations.
 
 ```mermaid
 flowchart LR
@@ -53,9 +55,9 @@ records the merged-source implementation and its live/replay checks.
 
 On 2026-12-02 the user clarified the venue scope with "use both" and
 "we are multi venue", while asking to continue the current implementation
-and add Thalex ingestion afterward. Binance/Paradex remains the current
-integration slice. Thalex testnet will enter through an additional venue
-adapter after the shared backend is established.
+and add Thalex ingestion afterward. The first Thalex adapter consumes the public
+testnet BTC perpetual ticker. Thalex depth, options and account data require
+their own subscriptions and validation.
 
 The measurement, portfolio and risk domain belongs to the shared core. Venue
 adapters own authentication, native instrument identifiers, subscription formats,

@@ -23,8 +23,8 @@ impl ParadexShadow {
         self.book.reset();
     }
 
-    pub(crate) fn observe(&mut self, row: &Value) {
-        let result = parse_update(row).and_then(|(package, sequence, bids, asks)| {
+    pub(crate) fn observe(&mut self, payload: &Value) {
+        let result = parse_update(payload).and_then(|(package, sequence, bids, asks)| {
             self.book
                 .observe(ParadexBookUpdate {
                     package,
@@ -47,7 +47,7 @@ impl ParadexShadow {
 }
 
 fn parse_update(
-    row: &Value,
+    payload: &Value,
 ) -> Result<
     (
         ParadexBookPackage,
@@ -57,7 +57,6 @@ fn parse_update(
     ),
     (),
 > {
-    let payload = row.get("payload").ok_or(())?;
     let package = match payload.get("pkg_type").and_then(Value::as_str) {
         Some("SNAPSHOT") => ParadexBookPackage::Snapshot,
         Some("DELTA") => ParadexBookPackage::Delta,
@@ -123,8 +122,8 @@ mod tests {
     #[test]
     fn exact_mantissas_and_consecutive_delta_project_best_prices() {
         let mut shadow = ParadexShadow::new(NonZeroUsize::new(4096).unwrap());
-        shadow.observe(&json!({"payload":{"pkg_type":"SNAPSHOT","seq_no":10,"bids":[["60414.60000000","0.00057000"]],"asks":[["60530.00000000","0.00048000"]]}}));
-        shadow.observe(&json!({"payload":{"pkg_type":"DELTA","seq_no":11,"bids":[["60415.00000001","0.00010000"]],"asks":[]}}));
+        shadow.observe(&json!({"pkg_type":"SNAPSHOT","seq_no":10,"bids":[["60414.60000000","0.00057000"]],"asks":[["60530.00000000","0.00048000"]]}));
+        shadow.observe(&json!({"pkg_type":"DELTA","seq_no":11,"bids":[["60415.00000001","0.00010000"]],"asks":[]}));
         let (sequence, best) = shadow.view();
         assert_eq!(sequence, Some(11));
         assert_eq!(best.unwrap().0.price_mantissa, 6_041_500_000_001);
@@ -133,8 +132,8 @@ mod tests {
     #[test]
     fn skipped_delta_invalidates_shadow() {
         let mut shadow = ParadexShadow::new(NonZeroUsize::new(4096).unwrap());
-        shadow.observe(&json!({"payload":{"pkg_type":"SNAPSHOT","seq_no":10,"bids":[],"asks":[]}}));
-        shadow.observe(&json!({"payload":{"pkg_type":"DELTA","seq_no":12,"bids":[],"asks":[]}}));
+        shadow.observe(&json!({"pkg_type":"SNAPSHOT","seq_no":10,"bids":[],"asks":[]}));
+        shadow.observe(&json!({"pkg_type":"DELTA","seq_no":12,"bids":[],"asks":[]}));
         assert_eq!(shadow.view().0, None);
         assert_eq!(shadow.invalid_updates, 1);
     }

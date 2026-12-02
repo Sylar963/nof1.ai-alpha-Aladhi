@@ -78,7 +78,10 @@ struct Provenance {
 /// Rejects oversized or malformed frames, invalid protocol data and unsupported
 /// source/channel pairs.
 pub(crate) fn decode_binance_frame(raw: &str, source: Source) -> Result<Value, ProtocolError> {
-    if source == Source::Paradex {
+    if !matches!(
+        source,
+        Source::BinanceSpot | Source::BinancePerpBook | Source::BinancePerpMarket
+    ) {
         return Err("expected a Binance public source".into());
     }
     if raw.len() > MAX_FRAME_BYTES {

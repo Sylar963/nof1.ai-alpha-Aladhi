@@ -116,7 +116,8 @@ impl PublicFeed {
     /// are fixed by the adapter.
     pub(crate) fn new(source: Source, symbol: &str) -> Result<Self, TransportError> {
         let valid_character = |character: u8| {
-            character.is_ascii_alphanumeric() || (source == Source::Paradex && character == b'-')
+            character.is_ascii_alphanumeric()
+                || (matches!(source, Source::Paradex | Source::ThalexTestnet) && character == b'-')
         };
         if symbol.is_empty()
             || symbol.len() > 64
@@ -139,6 +140,17 @@ impl PublicFeed {
                 "wss://fstream.binance.com/market/stream",
                 &["aggTrade", "markPrice@1s", "forceOrder"],
             ),
+            Source::ThalexTestnet => {
+                if market != crate::thalex_public::MARKET {
+                    return Err(TransportError);
+                }
+                return Ok(Self {
+                    source,
+                    channels: vec![crate::thalex_public::CHANNEL.to_owned()],
+                    url: crate::thalex_public::URL.to_owned(),
+                    market,
+                });
+            }
             Source::Paradex => {
                 return Ok(Self {
                     source,
@@ -177,7 +189,7 @@ impl PublicFeed {
         match self.source {
             Source::BinanceSpot => Duration::from_secs(65),
             Source::BinancePerpBook | Source::BinancePerpMarket => Duration::from_secs(300),
-            Source::Paradex => Duration::from_secs(65),
+            Source::Paradex | Source::ThalexTestnet => Duration::from_secs(65),
         }
     }
 
@@ -187,6 +199,9 @@ impl PublicFeed {
         missing_acknowledgments: &mut usize,
     ) -> Result<Value, GapReason> {
         let mut row = match (self.source, message) {
+            (Source::ThalexTestnet, Message::Text(text)) => {
+                return crate::thalex_public::decode(text, missing_acknowledgments);
+            }
             (Source::Paradex, Message::Binary(bytes)) => {
                 paradex_public::decode_paradex_frame(bytes.as_ref())
                     .map_err(|_| GapReason::Protocol)?
@@ -511,7 +526,17 @@ impl Session<'_> {
         )?;
         let mut missing = 0;
         let acknowledgements_due = tokio::time::Instant::now() + SUBSCRIPTION_TIMEOUT;
-        if source == Source::Paradex {
+        if source == Source::ThalexTestnet {
+            let request = crate::thalex_public::subscribe_request();
+            write(
+                timeout(
+                    WRITE_TIMEOUT,
+                    socket.send(Message::text(request.to_string())),
+                )
+                .await,
+            )?;
+            missing = 1;
+        } else if source == Source::Paradex {
             for (index, channel) in self.feed.channels.iter().enumerate() {
                 let request = json!({
                     "jsonrpc": "2.0",

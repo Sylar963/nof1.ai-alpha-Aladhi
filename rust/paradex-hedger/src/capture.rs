@@ -3,7 +3,7 @@
 use crate::normalize::normalize;
 use hedger_core::Event;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
@@ -15,6 +15,7 @@ const MAX_METADATA_BYTES: u64 = 2 * 1024 * 1024;
 #[derive(Deserialize)]
 struct Manifest {
     capture_schema_version: u64,
+    book_units: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -30,6 +31,7 @@ pub(crate) struct Capture {
     pub(crate) durable_records: u64,
     pub(crate) durable_bytes: u64,
     pub(crate) manifest_sha256: String,
+    pub(crate) book_units: Option<Value>,
     segments: Vec<PathBuf>,
 }
 
@@ -78,11 +80,26 @@ impl Capture {
             durable_records: status.durable_records,
             durable_bytes: status.durable_bytes,
             manifest_sha256,
+            book_units: manifest.book_units,
             segments,
         })
     }
 
-    pub(crate) fn visit<E>(&self, visit: impl FnMut(u64, Event) -> Result<(), E>) -> Result<(), E>
+    #[cfg(test)]
+    pub(crate) fn visit<E>(
+        &self,
+        mut visit: impl FnMut(u64, Event) -> Result<(), E>,
+    ) -> Result<(), E>
+    where
+        E: From<io::Error>,
+    {
+        self.visit_records(None, |sequence, event, _| visit(sequence, event))
+    }
+
+    pub(crate) fn visit_with_row<E>(
+        &self,
+        visit: impl FnMut(u64, Event, &Map<String, Value>) -> Result<(), E>,
+    ) -> Result<(), E>
     where
         E: From<io::Error>,
     {
@@ -91,20 +108,22 @@ impl Capture {
 
     pub(crate) fn visit_with_digest<E>(
         &self,
-        visit: impl FnMut(u64, Event) -> Result<(), E>,
+        mut visit: impl FnMut(u64, Event) -> Result<(), E>,
     ) -> Result<String, E>
     where
         E: From<io::Error>,
     {
         let mut digest = Sha256::new();
-        self.visit_records(Some(&mut digest), visit)?;
+        self.visit_records(Some(&mut digest), |sequence, event, _| {
+            visit(sequence, event)
+        })?;
         Ok(format!("{:x}", digest.finalize()))
     }
 
     fn visit_records<E>(
         &self,
         mut digest: Option<&mut Sha256>,
-        mut visit: impl FnMut(u64, Event) -> Result<(), E>,
+        mut visit: impl FnMut(u64, Event, &Map<String, Value>) -> Result<(), E>,
     ) -> Result<(), E>
     where
         E: From<io::Error>,
@@ -138,13 +157,14 @@ impl Capture {
                 }
 
                 sequence += 1;
-                let event = decode_line(&buffer, sequence).map_err(|reason| invalid(&reason))?;
+                let (row, event) =
+                    decode_line(&buffer, sequence).map_err(|reason| invalid(&reason))?;
                 if let Some(digest) = digest.as_deref_mut() {
                     digest.update(&buffer);
                 }
                 bytes += size;
                 line_number += 1;
-                visit(sequence, event)?;
+                visit(sequence, event, &row)?;
             }
         }
         if (sequence, bytes) != (self.durable_records, self.durable_bytes) {
@@ -165,10 +185,12 @@ fn read_line(reader: &mut impl BufRead, buffer: &mut Vec<u8>, limit: u64) -> io:
     reader.take(limit).read_until(b'\n', buffer)
 }
 
-fn decode_line(line: &[u8], sequence: u64) -> Result<Event, String> {
+fn decode_line(line: &[u8], sequence: u64) -> Result<(Map<String, Value>, Event), String> {
     let row: Value =
         serde_json::from_slice(line).map_err(|error| format!("invalid JSON: {error}"))?;
-    let record = row.as_object().ok_or("expected a capture object")?;
+    let Value::Object(record) = row else {
+        return Err("expected a capture object".into());
+    };
     if record.get("capture_sequence").and_then(Value::as_u64) != Some(sequence) {
         return Err(format!(
             "capture sequence discontinuity: expected integer {sequence}"
@@ -185,7 +207,8 @@ fn decode_line(line: &[u8], sequence: u64) -> Result<Event, String> {
     {
         return Err("capture run reported a failure".into());
     }
-    normalize(record, sequence)
+    let event = normalize(&record, sequence)?;
+    Ok((record, event))
 }
 
 pub(crate) fn read_input(path: &Path) -> io::Result<Vec<u8>> {

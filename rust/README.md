@@ -138,14 +138,25 @@ rust/target/release/paradex-hedger shadow-public \
 
 The merger preserves original source receipts and assigns shared availability
 time and capture sequence at measurement entry. A separate worker writes the
-journal. `shadow.json` contains the final observed measurement prefix and
-Binance book projections. Default `replay` on that journal reproduces the
-measurement snapshot exactly. The command requires market observations from
-every selected source. With books enabled, it also checks both Binance books
-at the final event. Partial data remains available in explicitly failed captures.
+journal. `shadow.json` contains the final measurement prefix and the shared
+top-of-book view for Paradex's 15-level replacements and, with `--with-books`,
+both sequenced Binance depth feeds. A gap or new connection clears that source's
+book. Duplicate sequences cannot refresh the three-second receipt-age limit.
+The `book_units` manifest field identifies each source's market, units and feed
+type. Paradex uses the SBE wire scale. Binance uses its instrument tick and lot
+sizes. `replay` reconstructs the same view at each requested checkpoint for
+archives carrying `book_units`. The command requires market observations from
+every selected source. With books enabled, it checks both Binance views at the
+final event. Partial data remains available in explicitly failed captures.
 New Binance journals include Python-compatible `depth_alignment` evidence.
 Depth coverage exhaustion triggers a replacement snapshot and preserves
 independent quote and transaction measurements through depth-scoped metadata.
+
+Add `--with-thalex-testnet` to include the public `BTC-PERPETUAL` ticker in the
+same capture and replay. The archive labels it `thalex_testnet` and retains
+both the original ticker and its local receipt. Its book view contains displayed
+top-of-book prices and sizes. Its sequence is the local frame ordinal. Thalex
+testnet prices stay out of the production opening range, speed and basis.
 
 Only healthy closed captures or frozen checkpoints are accepted. Reader limits:
 
@@ -205,10 +216,10 @@ latency, venue acknowledgment latency, profitable hedging or a Binance lead.
 
 ## Remaining migration work
 
-Remaining M2 validation includes sustained load, reconnect behavior and full
-measurement warmup. Venue books still need a shared policy-facing projection.
-The user confirmed a multi-venue backend. Thalex ingestion follows the shared
-backend implementation through its own adapter.
+Remaining M2 validation includes reconnect behavior under sustained live load
+and 120-second measurement coverage on the Paradex feed. The shared projection
+currently exposes top of book. Thalex testnet ingestion covers the public BTC
+perpetual ticker. Full Thalex depth and options feeds are separate work.
 M3 adds read-only private account synchronization and portfolio state. Reviewed
 hedge policy, order lifecycle and execution come after those foundations. Browser
 API replacement and Rust report generation are not included in M0–M1. The current

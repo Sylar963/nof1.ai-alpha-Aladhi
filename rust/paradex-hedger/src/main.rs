@@ -6,6 +6,7 @@ mod binance_rest;
 mod binance_shadow;
 mod capture;
 mod capture_writer;
+mod decimal;
 mod frame_cli;
 mod live_capture;
 mod normalize;
@@ -13,10 +14,15 @@ mod paradex_public;
 mod paradex_shadow;
 mod public_transport;
 mod shadow_capture;
+mod shared_books;
+mod thalex_public;
 
 use capture::{Capture, read_input};
 use hedger_core::{Config, Engine, Snapshot};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use shared_books::SharedBooks;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -31,7 +37,7 @@ Usage:
   paradex-hedger bench --capture DIR [--config FILE] --iterations N --output FILE
   paradex-hedger decode-frame --source SOURCE --input FILE [--format text|binary]
   paradex-hedger capture-public --source SOURCE|paradex_deltas --market MARKET --seconds N --output NEW_DIR [--with-book]
-  paradex-hedger shadow-public --seconds N --output NEW_DIR [--with-books]
+  paradex-hedger shadow-public --seconds N --output NEW_DIR [--with-books] [--with-thalex-testnet]
 
 Replay writes NDJSON snapshots for a closed capture.
 Checkpoints are JSON objects in an array, ordered by sequence, with an optional now_ns.
@@ -65,6 +71,8 @@ struct Checkpoint {
 struct ReplayRow {
     sequence: u64,
     snapshot: Snapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    books: Option<BTreeMap<&'static str, Value>>,
 }
 
 fn main() -> ExitCode {
@@ -215,23 +223,57 @@ fn replay(
 ) -> Result<()> {
     let mut checkpoints = checkpoints.iter().peekable();
     let final_only = checkpoints.peek().is_none();
-    capture.visit::<Box<dyn Error>>(|sequence, event| {
+    let mut books = SharedBooks::default();
+    capture.visit_with_row::<Box<dyn Error>>(|sequence, event, row| {
+        if capture.book_units.is_some()
+            && let Some(source) = event.source
+        {
+            books.observe(source, row, &event);
+        }
         engine.observe(event)?;
         while let Some(checkpoint) =
             checkpoints.next_if(|checkpoint| checkpoint.sequence == sequence)
         {
-            write_snapshot(writer, sequence, engine.snapshot(checkpoint.now_ns)?)?;
+            write_snapshot(
+                writer,
+                sequence,
+                engine.snapshot(checkpoint.now_ns)?,
+                &books,
+                capture.book_units.as_ref(),
+            )?;
         }
         Ok(())
     })?;
     if final_only {
-        write_snapshot(writer, capture.durable_records, engine.snapshot(None)?)?;
+        write_snapshot(
+            writer,
+            capture.durable_records,
+            engine.snapshot(None)?,
+            &books,
+            capture.book_units.as_ref(),
+        )?;
     }
     Ok(())
 }
 
-fn write_snapshot(writer: &mut impl Write, sequence: u64, snapshot: Snapshot) -> Result<()> {
-    serde_json::to_writer(&mut *writer, &ReplayRow { sequence, snapshot })?;
+fn write_snapshot(
+    writer: &mut impl Write,
+    sequence: u64,
+    snapshot: Snapshot,
+    books: &SharedBooks,
+    units: Option<&Value>,
+) -> Result<()> {
+    let books = units
+        .zip(snapshot.as_of_ns)
+        .map(|(units, now)| books.snapshot(now, units));
+    serde_json::to_writer(
+        &mut *writer,
+        &ReplayRow {
+            sequence,
+            snapshot,
+            books,
+        },
+    )?;
     writer.write_all(b"\n")?;
     Ok(())
 }

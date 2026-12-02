@@ -72,12 +72,16 @@ fn decode(source: Source, format: &str, bytes: &[u8]) -> Result<Value> {
             let raw = std::str::from_utf8(bytes)?;
             paradex_public::decode_paradex_control(raw).map_err(|error| error.to_string().into())
         }
+        (Source::ThalexTestnet, "text") => {
+            let raw = std::str::from_utf8(bytes)?;
+            crate::thalex_public::decode(raw, &mut 0).map_err(|error| error.name().into())
+        }
         (_, "text") => {
             let raw = std::str::from_utf8(bytes)?;
             binance_public::decode_binance_frame(raw, source)
                 .map_err(|error| error.to_string().into())
         }
-        _ => Err("Binance public combined streams require text frames".into()),
+        _ => Err("Binance and Thalex public streams require text frames".into()),
     }
 }
 

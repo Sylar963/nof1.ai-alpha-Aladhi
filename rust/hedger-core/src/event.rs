@@ -13,9 +13,11 @@ pub enum Source {
     BinancePerpMarket,
     /// Paradex API quote and price-forming transaction stream.
     Paradex,
+    /// Thalex testnet observations archived beside the production measurements.
+    ThalexTestnet,
 }
 impl Source {
-    /// Every source supported by the measurement core in declared order.
+    /// Sources in the version-one production measurement snapshot.
     pub const ALL: [Self; 4] = [
         Self::BinanceSpot,
         Self::BinancePerpBook,
@@ -29,11 +31,15 @@ impl Source {
             Self::BinancePerpBook => "binance_perp_book",
             Self::BinancePerpMarket => "binance_perp_market",
             Self::Paradex => "paradex",
+            Self::ThalexTestnet => "thalex_testnet",
         }
     }
     /// Resolve a capture source name, leaving unknown streams unsupported.
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|source| source.name() == value)
+        Self::ALL
+            .into_iter()
+            .chain([Self::ThalexTestnet])
+            .find(|source| source.name() == value)
     }
 }
 
