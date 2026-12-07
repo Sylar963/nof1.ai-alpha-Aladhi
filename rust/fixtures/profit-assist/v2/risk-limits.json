@@ -1,0 +1,16 @@
+{
+  "scope": {
+    "account": {
+      "venue": "synthetic-paradex",
+      "account": "synthetic-review-only"
+    },
+    "market": "BTC-USD-PERP",
+    "quote_currency": "USD"
+  },
+  "max_age_ns": 3000000000,
+  "min_post_exit_net_delta": 0.2,
+  "max_post_exit_net_delta": 0.8,
+  "stress_price_move": 500,
+  "min_available_margin_quote": 100000000,
+  "max_margin_utilization_bps": 8000
+}

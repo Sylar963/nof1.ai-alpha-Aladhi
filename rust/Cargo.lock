@@ -609,6 +609,7 @@ dependencies = [
  "futures-util",
  "hedger-core",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -616,6 +617,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-tungstenite",
+ "zeroize",
 ]
 
 [[package]]

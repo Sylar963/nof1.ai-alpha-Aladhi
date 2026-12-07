@@ -1,9 +1,11 @@
 # Paradex Rust backend: M0–M1 and M2 in progress
 
 This workspace implements offline measurement and the first read-only public
-feed capture slice of the Rust migration.
-It has no credentials, order submission, Python FFI or LLM dependency. The
-existing browser UI and running Python collectors are unchanged.
+feed capture slice of the Rust migration, plus a shadow-only short-hedge profit
+observer. Explicit account commands can load Thalex testnet credentials for
+read-only access; the executable cannot submit orders and has no Python FFI or
+LLM dependency. The existing browser UI and running Python collectors are
+unchanged.
 
 ## Architecture
 
@@ -61,6 +63,129 @@ export PATH="$CARGO_HOME/bin:$PATH"
 That compiler/cache directory is not part of a commit or runtime deployment.
 The release executable is under
 `rust/target/release/paradex-hedger`.
+
+## Review the first hedge profit candidate
+
+The `profit-replay` command evaluates normalized short-episode account evidence,
+not a public market capture. It is an offline observer; it cannot execute orders.
+
+```bash
+rust/target/release/paradex-hedger profit-replay \
+  --config rust/fixtures/profit-assist/v1/config.json \
+  --input rust/fixtures/profit-assist/v1/observations.ndjson \
+  --output /tmp/hedge-profit-shadow.ndjson
+```
+
+The [synthetic fixture](fixtures/profit-assist/v1/README.md) has an earlier hedge
+loss of 45 USD, followed by profit recovering to 45 USD after assumed close costs.
+That fresh monetary crossing produces one 0.01 BTC reduce-only buy candidate.
+The first cut proposes at most once per short episode; additions and partial
+closes retain the episode until confirmed flat. Both manual and bot activity
+must be included in the supplied ledger. Manual intervention requires a new
+crossing on fresh evidence; an already-met target is not reused.
+
+The config has no trading defaults. Fixture account names, lot rules and close
+costs are invented test inputs, not live metadata. Complete history from verified
+flat is required; startup during a short episode cannot establish its true prior
+loss. No negative PnL history means the loss-based target is unavailable.
+
+Inputs are bounded to 64 MiB, 200,000 rows and 128 KiB per row. Each row contains
+`now_ns` and an `observation` with a scoped account, contiguous provenance,
+position, episode PnL components and freshness/history evidence. Reports are
+published atomically to a new path with Unix owner-only permissions. All output
+rows are labeled `shadow_only` and retain the original normalized observation,
+separate realized/unrealized amounts, the available target and observer result.
+Stale or discontinuous evidence produces an error row without a proposal;
+processing can recover after a subsequent verified flat baseline. Malformed
+JSON, scope mismatches and input limits abort without publishing a partial report.
+Actual account-ledger integration, Greek/risk
+checks, durable order handling and venue execution remain unfinished.
+
+## Read-only account and fill integration
+
+Credentials are loaded only by explicit private-account commands, using process
+values and an optional literal dotenv file. Production Thalex access is rejected.
+Keys, tokens and private positions are not printed. New account output files
+are created with Unix mode 0600.
+
+```bash
+rust/target/release/paradex-hedger account-credentials \
+  --venue thalex-testnet --env-file .env
+
+rust/target/release/paradex-hedger account-snapshot \
+  --venue thalex-testnet --env-file .env --output /tmp/account-snapshot.json
+
+rust/target/release/paradex-hedger account-watch \
+  --venue thalex-testnet --env-file .env --seconds 30 \
+  --max-updates 10 --output /tmp/account-watch.ndjson
+```
+
+The watch retains explicit reconnect breaks, native account fields, open orders,
+bounded account-wide option/perp trade history, a separate BTC perpetual history,
+daily-settlement history, instrument metadata,
+book/ticker observations and per-option Greek timing. Receipts use one monotonic
+clock across reconnects; publication age is checked against separate wall-clock
+evidence. Snapshots and polling are read-only reconciliation tools, not a
+validated 350 ms private execution feed.
+
+The live ticker currently supplies delta and pricing inputs, without gamma,
+vega or theta. The adapter retains venue delta and can fill missing sensitivities
+from an explicitly labeled zero-discount Black–76 forward model using the
+expiry contract, ticker forward, IV and mark timestamp. It uses a 365.25-day year,
+vega per volatility point and theta per calendar day. Native/model delta must
+agree within 1e-4; missing/stale inputs or a convention mismatch leave the
+sensitivities unavailable. `option_greek_evidence` retains the raw public inputs
+and field provenance. Watch rows also show aggregate BTC cash delta and cash
+gamma (`gamma * index^2 * 0.01`) without rounding away small gamma values.
+
+### Current launch and GUI status
+
+Run the Rust read-only observer from the repository root:
+
+```bash
+rust/target/release/paradex-hedger account-watch \
+  --venue thalex-testnet --env-file .env --seconds 60 \
+  --output "/tmp/thalex-watch-$(date +%s).ndjson"
+```
+
+This records account observations, fills and Greek diagnostics. It cannot place
+profit-taking orders. The new Rust backend is not yet wired to live browser
+controls. `./run-desktop.sh` launches the legacy Python/NiceGUI application;
+its Start action does not launch this Rust observer. Browser replay remains
+available separately, with its existing Python replay API.
+
+Optional `--profit-config FILE` and `--risk-limits FILE` on `account-watch` run
+the shared shadow pipeline. Config scope must match the authenticated account.
+Paginated trade-history exhaustion is not proof of a current fill watermark.
+This path therefore reports incomplete fills and unavailable episode funding
+or close costs rather than inventing profit eligibility. It cannot yet produce
+live-eligible profit proposals from polling alone. Watch output is bounded to
+128 MiB and is published only when the bounded run completes successfully.
+
+For certified normalized account/fill evidence, use:
+
+```bash
+rust/target/release/paradex-hedger account-profit-replay \
+  --profit-config rust/fixtures/profit-assist/v2/config.json \
+  --risk-limits rust/fixtures/profit-assist/v2/risk-limits.json \
+  --input rust/fixtures/profit-assist/v2/account-ledger.ndjson \
+  --output /tmp/account-profit-shadow.ndjson
+```
+
+The shared FIFO ledger derives realized and unrealized hedge PnL from exact
+fills, deduplicates partial fills and preserves manual/unknown/bot attribution.
+Unknown origin is not attributed to this bot. Missing fees/funding, inconsistent
+inventory or lost continuity withhold complete profit evidence. A close followed
+by a new short between account observations requires explicit episode-boundary
+replay; the ledger withholds eligibility instead of merging their loss histories.
+
+The exit-risk assessment computes post-buyback net delta, local gamma stress
+and margin diagnostics. Operator limits have no defaults. It requires fresh,
+candidate-specific post-exit margin evidence; current margin or a hypothetical
+inserted-order requirement cannot replace that proof. The synthetic fixture has
+no such projection, so its risk assessment remains unavailable. These are shadow
+diagnostics, not order authorizations. Paradex private-account ingestion remains
+a separate adapter task; both venues use the same core ledger and risk logic.
 
 ## Run replay
 
@@ -215,6 +340,13 @@ These synthetic offline measurements do not establish live event-to-order
 latency, venue acknowledgment latency, profitable hedging or a Binance lead.
 
 ## Remaining migration work
+
+The five-minute recovery/soak validation and its remaining warmup findings are
+recorded in the [M2 validation report](../docs/superpowers/reports/2026-12-02-m2-recovery-and-soak.md).
+Use `scripts/validate_public_shadow.py` to compare a closed capture's live
+report with replay and inspect stale projections, delays and warmup readiness.
+The loopback disconnect/recovery regression requires permission to bind a local
+socket when running tests inside a restricted sandbox.
 
 Remaining M2 validation includes reconnect behavior under sustained live load
 and 120-second measurement coverage on the Paradex feed. The shared projection

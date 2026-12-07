@@ -894,10 +894,127 @@ fn write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live_capture::capture_row;
+    use crate::normalize::normalize;
+    use crate::shared_books::SharedBooks;
     use tokio::io::duplex;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     const BBO: &str = r#"{"stream":"btcusdt@bookTicker","data":{"u":1,"s":"BTCUSDT","b":"1","B":"2","a":"3","A":"4"}}"#;
+
+    fn paradex_book_frame(sequence: i64, package: u8, bid: i64) -> Message {
+        const MARKET: &[u8] = b"BTC-USD-PERP";
+        let ask = bid + 100_000_000;
+        let size = 1_000_000_i64;
+        // SBE 1:1 BookEvent header, fixed fields, and the two level groups.
+        let mut bytes = vec![89, 0, 3, 0, 1, 0, 1, 0];
+        bytes.extend(1_700_000_000_000_000_i64.to_le_bytes());
+        bytes.extend(sequence.to_le_bytes());
+        bytes.push(package);
+        for field in [bid, size, ask, size, 0, bid, size, ask, size] {
+            bytes.extend(field.to_le_bytes());
+        }
+        for price in [bid, ask] {
+            bytes.extend([16, 0, 1, 0]);
+            bytes.extend(price.to_le_bytes());
+            bytes.extend(size.to_le_bytes());
+        }
+        bytes.push(u8::try_from(MARKET.len()).unwrap());
+        bytes.extend(MARKET);
+        Message::binary(bytes)
+    }
+
+    #[tokio::test]
+    async fn socket_reconnect_requires_a_new_book_snapshot_and_stop_interrupts_backoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = Source::Paradex;
+        let mut feed = PublicFeed::new_paradex_deltas("BTC-USD-PERP").unwrap();
+        feed.url = format!("ws://{}", listener.local_addr().unwrap());
+        let (stop, stop_rx) = watch::channel(false);
+        let (mut receiver, reader) = subscribe(feed, Instant::now(), stop_rx, None);
+
+        let server = tokio::spawn(async move {
+            for frames in [
+                vec![paradex_book_frame(40, 0, 10_000_000_000)],
+                vec![
+                    // This delta could advance the old book if its depth survived the gap.
+                    paradex_book_frame(41, 1, 10_050_000_000),
+                    paradex_book_frame(1, 0, 10_200_000_000),
+                ],
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let subscription = socket.next().await.unwrap().unwrap().into_text().unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&subscription).unwrap(),
+                    json!({"jsonrpc":"2.0","method":"subscribe","id":1,
+                           "params":{"channel":"order_book.BTC-USD-PERP.deltas"}})
+                );
+                socket
+                    .send(Message::text(
+                        r#"{"jsonrpc":"2.0","id":1,"result":{"channel":"order_book.BTC-USD-PERP.deltas"}}"#,
+                    ))
+                    .await
+                    .unwrap();
+                for frame in frames {
+                    socket.send(frame).await.unwrap();
+                }
+                socket.close(None).await.unwrap();
+                let _ = socket.next().await;
+            }
+        });
+
+        let expected = [
+            (1, "connection_start", None, None),
+            (1, "control", Some(1), None),
+            (1, "depth", Some(2), Some((40, 10_000_000_000))),
+            (1, "gap", None, None),
+            (2, "connection_start", None, None),
+            (2, "control", Some(1), None),
+            (2, "depth", Some(2), None),
+            (2, "depth", Some(3), Some((1, 10_200_000_000))),
+            (2, "gap", None, None),
+        ];
+        let (mut ordinal, mut session) = (0, 0);
+        let mut books = SharedBooks::default();
+        timeout(Duration::from_secs(5), async {
+            for (index, expected) in expected.into_iter().enumerate() {
+                let event = receiver.recv().await.expect("public reader stopped early");
+                let (observed_source, session_id, Value::Object(mut row)) =
+                    capture_row(event, &mut ordinal, &mut session).unwrap()
+                else {
+                    panic!("expected a capture record");
+                };
+                assert_eq!(observed_source, source);
+                row.insert("source".into(), json!(source.name()));
+                let event = normalize(&row, u64::try_from(index).unwrap() + 1).unwrap();
+                books.observe(source, &row, &event);
+                let kind = row["kind"].as_str().unwrap();
+                let book = books
+                    .at(source, event.available_ns)
+                    .map(|top| (top.sequence, top.top.bid.price_ticks));
+                assert_eq!((session_id, kind, event.ordinal, book), expected);
+                if kind == "gap" {
+                    assert_eq!(row["reason"], "connection_closed");
+                }
+            }
+        })
+        .await
+        .expect("sessions did not reconnect");
+
+        stop.send(true).unwrap();
+        timeout(INITIAL_RETRY, reader)
+            .await
+            .expect("reader stayed in reconnect backoff")
+            .unwrap();
+        assert!(receiver.recv().await.is_none());
+        timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn handshake_honors_server_cooldown_before_reconnect() {

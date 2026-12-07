@@ -1,6 +1,6 @@
 # Trading roadmap status
 
-Updated: 2026-12-02, America/Los_Angeles.
+Updated: 2026-12-07, America/Los_Angeles.
 
 ## Current authorization
 
@@ -9,7 +9,7 @@ Updated: 2026-12-02, America/Los_Angeles.
 - The user requested the nine-phase roadmap and reusable phase prompts.
 - The user explicitly requires one phase at a time, with no advancement until
   they say the current phase is done.
-- Next action: finish live recovery and Paradex warmup validation for M2, then continue the read-only account and portfolio foundation. The [Phase 1 prompt](prompts/phase-01-ai-trading.md) remains the entry point for its product features.
+- Next action: establish certified private fill synchronization and validate a manual short-hedge episode; live browser wiring also remains unfinished. Two manual call buys and held positions are verified. Missing native gamma/vega/theta now have explicitly labeled, delta-validated model completion, matching the screenshot's rounded exposure values. All 266 workspace tests pass; see the [manual trade/Greeks report](../superpowers/reports/2026-12-07-manual-options-and-greeks.md). No perp fills were found in the returned test history. Certified fills, episode costs/funding, operator limits and post-exit margin proof remain required before eligibility. Orders remain disabled. Preserve the M2 coverage caveat and the [Phase 1 scope](prompts/phase-01-ai-trading.md).
 - No phase has been accepted. Future phase prompts are prepared but locked.
 - The [extended roadmap](extended/README.md) and its prompts are prepared. Its
   integrated review waits for acceptance of all nine phases; Phases 10–18 wait
@@ -58,7 +58,11 @@ Binance and Paradex, with exact replay parity and an independent journal worker.
 Shared capture and replay now expose fresh top of book in each venue's own
 units, with an opt-in public BTC perpetual ticker from Thalex testnet.
 See the [shared validation](../superpowers/reports/2026-12-02-shared-public-shadow.md).
-The full backend migration is not complete. The remainder of M2 and M3–M5 remain future work.
+The full backend migration is not complete. On 2026-12-07 the user requested
+completion of M2–M5, then asked to settle an adaptive model informed by SLSG
+before continuing strategy work. Read-only portfolio reconciliation and
+unwired policy/SLSG drafts have been added; these are not completed M3–M5 or
+approved trading behavior. See the [adaptive controller discussion](../superpowers/specs/2026-12-07-adaptive-hedge-controller-draft.md).
 Existing captures, behavioral tests and local uncommitted work must be preserved.
 Performance gains require profiling and parity evidence.
 
@@ -85,6 +89,12 @@ extended roadmap's Review R0. Run it only on request/prompt. Supplemental Phase 
 still requires R0 PASS, explicit user review acceptance and a start request/prompt.
 
 ## Phase 1 progress
+
+M2 recovery/soak checks completed on 2026-12-02. The five-minute run recorded
+169,987 events with zero gaps and exact measurement/book replay parity.
+Loopback reconnect and stale-data tests passed. Full Paradex warmup remained
+unavailable under the three-second freshness rule, so M2 stays **IN PROGRESS**.
+See the [recovery/soak evidence](../superpowers/reports/2026-12-02-m2-recovery-and-soak.md).
 
 - [x] Master roadmap created.
 - [x] Phase 1 implementation plan created.

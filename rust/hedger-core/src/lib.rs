@@ -34,4 +34,11 @@ pub enum CoreError {
 }
 pub mod binance_bridge;
 pub mod book;
+pub mod hedge_ledger;
+pub mod hedge_policy;
+pub mod hedge_profit;
+pub mod option_greeks;
 pub mod paradex_book;
+pub mod portfolio;
+pub mod profit_exit_risk;
+pub mod slsg;

@@ -1,20 +1,21 @@
 # Rust multi-venue backend migration design
 
-Created 2026-11-30. Updated 2026-12-02, America/Los_Angeles.
+Created 2026-11-30. Updated 2026-12-07, America/Los_Angeles.
 
 Status: **M0–M1 implemented and committed as `9d432aa`. M2 public capture is
-in progress. M3–M5 pending.** User acceptance remains separate from
+in progress. M3–M5 incomplete; portfolio and provisional policy foundations added
+on 2026-12-07. Adaptive model discussion precedes further strategy/execution work.** User acceptance remains separate from
 implementation status. The architecture below describes the target backend.
 
-## Implementation position on 2026-12-02
+## Implementation position on 2026-12-07
 
 | Milestone | Current implementation | Remaining work |
 | --- | --- | --- |
 | M0 | Pinned toolchain, locked workspace, typed event boundary, frozen Python reference cases and baseline profiles | Maintain provenance as the reference changes |
 | M1 | Offline capture reader, OR, speed, acceptance, source lifecycle and basis measurements, replay CLI and benchmarks | Preserve parity during integration |
 | M2 | Public Binance/Paradex adapters, bounded merger, shared live OR/speed/acceptance/basis engine, independent journal worker, exact-unit books, snapshot alignment evidence and automatic reseeding, shared top-of-book projection, optional Thalex testnet ticker | Reconnect validation under live load and Paradex 120-second baseline coverage |
-| M3 | Pending | Paradex read-only account synchronization and portfolio replay |
-| M4 | Pending | Reviewed hedge rules, risk policy and execution simulation |
+| M3 | Bounded portfolio/fill ledger; read-only Thalex account CLI; account-wide trade history; two manual call buys verified; native delta plus explicitly modeled Greeks match UI exposure | Validate a short episode and certified fill continuity/costs; add Paradex private adapter |
+| M4 | First-profit observer joined to account/Greek risk diagnostics; synthetic release replay and 258 workspace tests; no orders | Operator limits, real post-exit margin proof, full adaptive rules and execution simulation |
 | M5 | Pending | Execution adapter, browser API/report replacement and deployment validation |
 
 `shadow-public` merges the four existing sources into one measurement owner

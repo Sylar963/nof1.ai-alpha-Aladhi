@@ -1,5 +1,7 @@
 //! Offline replay and measurement benchmarks for closed public market-data captures.
 
+mod account_cli;
+mod account_profit;
 mod binance_alignment;
 mod binance_public;
 mod binance_rest;
@@ -8,6 +10,7 @@ mod capture;
 mod capture_writer;
 mod decimal;
 mod frame_cli;
+mod hedge_profit_cli;
 mod live_capture;
 mod normalize;
 mod paradex_public;
@@ -15,6 +18,9 @@ mod paradex_shadow;
 mod public_transport;
 mod shadow_capture;
 mod shared_books;
+mod thalex_account;
+mod thalex_option_greeks;
+mod thalex_profit;
 mod thalex_public;
 
 use capture::{Capture, read_input};
@@ -38,6 +44,11 @@ Usage:
   paradex-hedger decode-frame --source SOURCE --input FILE [--format text|binary]
   paradex-hedger capture-public --source SOURCE|paradex_deltas --market MARKET --seconds N --output NEW_DIR [--with-book]
   paradex-hedger shadow-public --seconds N --output NEW_DIR [--with-books] [--with-thalex-testnet]
+  paradex-hedger profit-replay --config FILE --input FILE --output NEW_FILE
+  paradex-hedger account-credentials --venue thalex-testnet [--env-file FILE]
+  paradex-hedger account-snapshot --venue thalex-testnet [--env-file FILE] --output NEW_FILE
+  paradex-hedger account-watch --venue thalex-testnet [--env-file FILE] --seconds N --output NEW_FILE [--poll-ms N] [--max-updates N] [--profit-config FILE] [--risk-limits FILE]
+  paradex-hedger account-profit-replay --profit-config FILE --input FILE --output NEW_FILE [--risk-limits FILE]
 
 Replay writes NDJSON snapshots for a closed capture.
 Checkpoints are JSON objects in an array, ordered by sequence, with an optional now_ns.
@@ -77,7 +88,16 @@ struct ReplayRow {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let command = if args.first().is_some_and(|arg| arg == "shadow-public") {
+    let command = if args.first().is_some_and(|arg| {
+        arg == "account-credentials"
+            || arg == "account-snapshot"
+            || arg == "account-watch"
+            || arg == "account-profit-replay"
+    }) {
+        account_cli::run(args.into_iter())
+    } else if args.first().is_some_and(|arg| arg == "profit-replay") {
+        hedge_profit_cli::run(args.into_iter().skip(1))
+    } else if args.first().is_some_and(|arg| arg == "shadow-public") {
         shadow_capture::run(args.into_iter().skip(1))
     } else if args.first().is_some_and(|arg| arg == "capture-public") {
         live_capture::run(args.into_iter().skip(1))
@@ -300,13 +320,31 @@ struct StagingFile(PathBuf);
 
 impl StagingFile {
     fn create(output: &Path) -> io::Result<(Self, File)> {
+        Self::create_mode(output, false)
+    }
+
+    fn create_mode(output: &Path, private: bool) -> io::Result<(Self, File)> {
+        #[cfg(not(unix))]
+        if private {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "private report output requires Unix file permissions",
+            ));
+        }
         for attempt in 0..1000 {
             let name = format!(".paradex-hedger-{}-{attempt}.tmp", std::process::id());
             let path = output.with_file_name(name);
             if path == output {
                 continue;
             }
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            if private {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&path) {
                 Ok(file) => return Ok((Self(path), file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error),
@@ -327,6 +365,23 @@ impl Drop for StagingFile {
 
 fn write_output(path: &Path, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>) -> Result<()> {
     let (staging, file) = StagingFile::create(path)?;
+    publish_output(path, staging, file, write)
+}
+
+fn write_private_output(
+    path: &Path,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+) -> Result<()> {
+    let (staging, file) = StagingFile::create_mode(path, true)?;
+    publish_output(path, staging, file, write)
+}
+
+fn publish_output(
+    path: &Path,
+    staging: StagingFile,
+    file: File,
+    write: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
+) -> Result<()> {
     let mut writer = BufWriter::new(file);
     write(&mut writer)?;
     writer.flush()?;
