@@ -346,6 +346,22 @@ async fn state(State(service): State<Service>) -> Response {
     view["orders_enabled"] = json!(service.controls.enabled());
     view["automatic_orders_enabled"] = json!(false);
     view["control"] = service.controls.view();
+    let cover_available = view["control"]["cover_available"] == true;
+    let control_detail = if cover_available {
+        "Only explicit 0.01 BTC reduce-only market covers are available. Automatic trading is off."
+            .to_owned()
+    } else {
+        view["control"]["reason"]
+            .as_str()
+            .unwrap_or("Manual testnet cover unavailable.")
+            .to_owned()
+    };
+    if service.controls.enabled()
+        && let Some(checks) = view["readiness"].as_array_mut()
+        && let Some(check) = checks.iter_mut().find(|check| check["id"] == "read_only")
+    {
+        *check = json!({"id":"manual_testnet","label":"Manual testnet controls","status":if cover_available {"pass"} else {"waiting"},"detail":control_detail});
+    }
     if service.demo {
         view["hedge"]["journal_status"] = json!("demo");
     }
@@ -444,6 +460,9 @@ async fn activity_worker(
                 receipt_ns,
             } => {
                 let _ = (id, source_ns, receipt_ns);
+                store
+                    .on_portfolio_activity(&account, &row, activity_wall_ns())
+                    .map_err(|_| EmitError)?;
                 if let Some(episode) = &episode {
                     match episode.trade(&account, &row) {
                         Ok(Some(sequence)) => store.episode_pending(sequence),
@@ -464,8 +483,8 @@ async fn activity_worker(
             } => {
                 // The stream validates native order frames. Portfolio quantities come
                 // exclusively from full account reads, never inferred from orders.
-                let _ = (rows, snapshot, receipt_ns);
-                store.bind_scope(&account)
+                let _ = receipt_ns;
+                store.on_order_activity(&account, &rows, snapshot, activity_wall_ns())
             }
             ActivityEvent::Disconnected {
                 account,
@@ -512,6 +531,13 @@ async fn activity_worker(
         // The worker publishes a precise sanitized reason before returning.
         eprintln!("Activity observer stopped: {error}");
     }
+}
+
+fn activity_wall_ns() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
 }
 
 fn browser_authority(address: SocketAddr) -> String {

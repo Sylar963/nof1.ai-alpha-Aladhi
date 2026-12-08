@@ -260,7 +260,11 @@ fn replay(
 ) -> Result<()> {
     let mut checkpoints = checkpoints.iter().peekable();
     let final_only = checkpoints.peek().is_none();
-    let mut books = SharedBooks::default();
+    let mut books = capture
+        .book_units
+        .as_ref()
+        .map(SharedBooks::with_units)
+        .unwrap_or_default();
     capture.visit_with_row::<Box<dyn Error>>(|sequence, event, row| {
         if capture.book_units.is_some()
             && let Some(source) = event.source

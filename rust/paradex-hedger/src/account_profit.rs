@@ -4,7 +4,7 @@ use crate::Result;
 use hedger_core::hedge_ledger::{HedgeFill, HedgeLedger, HedgeLedgerSnapshot};
 use hedger_core::hedge_policy::{BASE_ATOMS_PER_UNIT, QUOTE_ATOMS_PER_UNIT};
 use hedger_core::hedge_profit::{ProfitConfig, ProfitTracker};
-use hedger_core::portfolio::{AccountObservation, Portfolio, PositionKind};
+use hedger_core::portfolio::{AccountObservation, ApplyOutcome, Portfolio, PositionKind};
 use hedger_core::profit_exit_risk::{ExitRiskEvidence, ExitRiskLimits, ExitRiskMargin, assess};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -53,8 +53,18 @@ impl AccountProfit {
         {
             return Err("account and hedge evidence scopes or revisions do not match".into());
         }
-        self.portfolio.apply(row.account.clone())?;
-        let ledger = self.ledger.reconcile(&row.snapshot, &row.fills);
+        let account_applied = self.portfolio.apply(row.account.clone())? == ApplyOutcome::Applied;
+        let incomplete;
+        let snapshot = if account_applied {
+            &row.snapshot
+        } else {
+            incomplete = HedgeLedgerSnapshot {
+                account_complete: false,
+                ..row.snapshot.clone()
+            };
+            &incomplete
+        };
+        let ledger = self.ledger.reconcile(snapshot, &row.fills);
         let (observer, observer_error) = match self.tracker.observe(&ledger.observation, row.now_ns)
         {
             Ok(update) => (Some(update), None),
@@ -107,17 +117,19 @@ impl AccountProfit {
             .as_ref()
             .and_then(|update| update.active.as_ref())
             .and_then(|episode| episode.target_quote());
-        let position_matches = account.as_ref().is_some_and(|view| {
-            let position = view.positions.get(&self.config.scope.market);
-            match position {
-                Some(position) if position.kind == PositionKind::Perpetual => {
-                    let expected = row.snapshot.position_base as f64 / BASE_ATOMS_PER_UNIT as f64;
-                    (position.quantity - expected).abs() < 0.5 / BASE_ATOMS_PER_UNIT as f64
+        let position_matches = account_applied
+            && account.as_ref().is_some_and(|view| {
+                let position = view.positions.get(&self.config.scope.market);
+                match position {
+                    Some(position) if position.kind == PositionKind::Perpetual => {
+                        let expected =
+                            row.snapshot.position_base as f64 / BASE_ATOMS_PER_UNIT as f64;
+                        (position.quantity - expected).abs() < 0.5 / BASE_ATOMS_PER_UNIT as f64
+                    }
+                    None => row.snapshot.position_base == 0,
+                    _ => false,
                 }
-                None => row.snapshot.position_base == 0,
-                _ => false,
-            }
-        });
+            });
         let evidence = if position_matches { evidence } else { None };
         let risk = candidate.map(|proposal| {
             assess(
@@ -240,6 +252,26 @@ mod tests {
             .map(|row| pipeline.observe(row).unwrap())
             .collect();
         assert_eq!(output[1]["ledger"]["waiting"], "incomplete_fills");
+        assert!(
+            output
+                .iter()
+                .all(|row| row["observer"]["proposal"].is_null())
+        );
+    }
+
+    #[test]
+    fn explicit_account_break_blocks_a_scope_matched_ledger_crossing() {
+        use hedger_core::portfolio::AccountPayload;
+        let mut pipeline = pipeline(true);
+        let mut rows = rows();
+        rows[3].account.payload = AccountPayload::Break;
+        let output: Vec<_> = rows
+            .iter()
+            .map(|row| pipeline.observe(row).unwrap())
+            .collect();
+        assert_eq!(output[3]["account"]["status"], "awaiting_snapshot");
+        assert_eq!(output[3]["ledger"]["waiting"], "incomplete_account");
+        assert_eq!(output[3]["account_position_matches"], false);
         assert!(
             output
                 .iter()

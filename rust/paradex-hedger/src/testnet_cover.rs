@@ -16,8 +16,10 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
+use std::future::{Future, poll_fn};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::task::Poll;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -100,6 +102,7 @@ struct Session<S> {
     socket: WebSocketStream<S>,
     next_id: u64,
     origin: Instant,
+    send_failed: bool,
 }
 
 struct Observation {
@@ -124,6 +127,7 @@ impl Session<MaybeTlsStream<TcpStream>> {
             socket,
             next_id: 1,
             origin: Instant::now(),
+            send_failed: false,
         };
         let params = credentials.login_params(SystemTime::now())?;
         let login = session.call("public/login", params, None).await?;
@@ -139,6 +143,9 @@ impl<S: WebSocketIo> Session<S> {
         params: Value,
         send_deadline: Option<Instant>,
     ) -> Result<Observation, ThalexPrivateError> {
+        if self.send_failed {
+            return Err(ThalexPrivateError::Transport);
+        }
         let id = self.next_id;
         self.next_id += 1;
         let request =
@@ -146,17 +153,26 @@ impl<S: WebSocketIo> Session<S> {
         let requested = Instant::now();
         let deadline = requested + RPC_TIMEOUT;
         let send_deadline = send_deadline.unwrap_or(deadline).min(deadline);
-        timeout_at(send_deadline, async {
-            if Instant::now() >= send_deadline {
-                return Err(ThalexPrivateError::Timeout(method));
-            }
-            self.socket
-                .send(request)
-                .await
-                .map_err(|_| ThalexPrivateError::Transport)
+        let sent = timeout_at(send_deadline, async {
+            let mut send = std::pin::pin!(self.socket.send(request));
+            poll_fn(|context| {
+                // The timeout polls its inner future before checking its timer.
+                if Instant::now() >= send_deadline {
+                    return Poll::Ready(Err(ThalexPrivateError::Timeout(method)));
+                }
+                send.as_mut()
+                    .poll(context)
+                    .map_err(|_| ThalexPrivateError::Transport)
+            })
+            .await
         })
         .await
-        .map_err(|_| ThalexPrivateError::Timeout(method))??;
+        .unwrap_or(Err(ThalexPrivateError::Timeout(method)));
+        if let Err(error) = sent {
+            // Tungstenite may still hold the frame. A later RPC could flush it.
+            self.send_failed = true;
+            return Err(error);
+        }
         for _ in 0..64 {
             match timeout_at(deadline, self.socket.next())
                 .await
@@ -249,7 +265,11 @@ fn position(value: &Value, account: &AccountKey) -> Result<i64, ThalexPrivateErr
     Ok(net)
 }
 
-fn order_targets_perpetual(row: &Value, method: &'static str) -> Result<bool, ThalexPrivateError> {
+/// Identifies orders that can change the BTC perpetual position, including rolls and legs.
+pub(crate) fn order_targets_perpetual(
+    row: &Value,
+    method: &'static str,
+) -> Result<bool, ThalexPrivateError> {
     let invalid = || ThalexPrivateError::Protocol(method);
     let name = row
         .get("instrument_name")
@@ -828,7 +848,7 @@ async fn reconcile(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use tokio::io::duplex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     struct TempReceipt(PathBuf);
@@ -1038,6 +1058,7 @@ mod tests {
             socket,
             next_id: 1,
             origin: Instant::now(),
+            send_failed: false,
         };
         let account = AccountKey {
             venue: "thalex-testnet".to_owned(),
@@ -1046,6 +1067,44 @@ mod tests {
         let outcome = cover(&mut session, &account, &receipt.0).await;
         let _ = session.socket.close(None).await;
         (outcome, venue.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn backpressured_insert_does_not_write_after_the_evidence_deadline() {
+        let (mut stream, mut server) = duplex(512);
+        let filler = [0; 512];
+        stream.write_all(&filler).await.unwrap();
+        let socket = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+        let mut session = Session {
+            socket,
+            next_id: 1,
+            origin: Instant::now(),
+            send_failed: false,
+        };
+
+        let mut received = [0; 512];
+        {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let mut insert =
+                std::pin::pin!(session.call(INSERT, order_params(1, "cover"), Some(deadline)));
+            assert!(futures_util::poll!(&mut insert).is_pending());
+            tokio::time::sleep_until(deadline).await;
+
+            // Free capacity after the deadline so both the socket and timeout are ready.
+            server.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, filler);
+            assert!(matches!(
+                futures_util::poll!(&mut insert),
+                Poll::Ready(Err(ThalexPrivateError::Timeout(INSERT)))
+            ));
+        }
+        let follow_up = futures_util::poll!(std::pin::pin!(session.read(BREAKDOWN, json!({}))));
+        assert!(matches!(
+            follow_up,
+            Poll::Ready(Err(ThalexPrivateError::Transport))
+        ));
+        let late_write = futures_util::poll!(std::pin::pin!(server.read(&mut received)));
+        assert!(matches!(late_write, Poll::Pending), "{late_write:?}");
     }
 
     #[tokio::test]

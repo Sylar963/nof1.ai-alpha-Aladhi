@@ -3,7 +3,7 @@
 use hedger_core::hedge_episode::{EpisodeStatus, ObservedEpisode};
 use hedger_core::hedge_policy::{BASE_ATOMS_PER_UNIT, QUOTE_ATOMS_PER_UNIT};
 use hedger_core::hedge_profit::ProfitScope;
-use hedger_core::portfolio::Portfolio;
+use hedger_core::portfolio::{Portfolio, PositionKind};
 use hedger_core::shadow_exit::{
     AskLevel, CloseEstimate, ShadowAdvisor, ShadowAssessment, ShadowEvidence,
 };
@@ -40,6 +40,8 @@ pub(crate) struct ShadowRecord {
     pub(crate) mark_price_quote: Option<i64>,
     pub(crate) mark_age_ns: Option<u64>,
     pub(crate) net_delta: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) net_delta_valid_for_ns: Option<u64>,
     pub(crate) required_margin_quote: Option<i64>,
     pub(crate) available_margin_quote: Option<i64>,
     pub(crate) margin_equity_quote: Option<i64>,
@@ -60,7 +62,22 @@ impl ShadowRecord {
                         snapshot.completed_received_ns,
                         FRESH_NS,
                     )
-                    .and_then(|view| view.greeks("BTC").delta)
+                    .and_then(|view| {
+                        let delta = view.greeks("BTC").delta?;
+                        let valid_for_ns = view
+                            .positions
+                            .iter()
+                            .filter(|(_, position)| {
+                                position.kind == PositionKind::Option
+                                    && position.underlying.as_deref() == Some("BTC")
+                            })
+                            .try_fold(FRESH_NS, |remaining, (instrument, _)| {
+                                let mark = snapshot.option_marks.get(instrument)?;
+                                let valid_for_ns = FRESH_NS.checked_sub(mark.source_age_ns?)?;
+                                mark.fresh.then_some(remaining.min(valid_for_ns))
+                            })?;
+                        (valid_for_ns > 0).then_some((delta, valid_for_ns))
+                    })
             });
         Self {
             evidence: thalex_exit_evidence::normalize_snapshot(snapshot),
@@ -76,7 +93,8 @@ impl ShadowRecord {
                 .as_ref()
                 .and_then(|ticker| ticker.mark.as_ref())
                 .and_then(|mark| mark.source_age_ns),
-            net_delta,
+            net_delta: net_delta.map(|(delta, _)| delta),
+            net_delta_valid_for_ns: net_delta.map(|(_, valid_for_ns)| valid_for_ns),
             // Margin is conservatively quantized for diagnostic display only.
             // Values beyond the quote quantum remain unavailable rather than guessed.
             required_margin_quote: quote_micros(&snapshot.raw_account["required_margin"], true),
@@ -168,6 +186,10 @@ impl ShadowState {
             });
         self.funding_reason = if funding.is_some() {
             "Observed BTC perpetual funding delta since flat in the current 08:00 UTC session."
+        } else if record.evidence.funding.reason
+            == ExitEvidenceReason::PerpetualFundingReceiptsUncorrelated
+        {
+            "Separate account reads supplied the funding components; a same-observation total is unavailable."
         } else {
             "Episode funding is not attributable across the required baseline, positions and funding session."
         };
@@ -205,7 +227,10 @@ impl ShadowState {
             min_order_base: instrument.map(|instrument| instrument.min_base_nanos),
             funding_quote: funding,
             funding_verified: funding.is_some(),
-            current_net_delta: record.net_delta,
+            current_net_delta: record
+                .net_delta_valid_for_ns
+                .filter(|&valid_for_ns| valid_for_ns > 0)
+                .and(record.net_delta),
             current_required_margin_quote: record.required_margin_quote,
             current_available_margin_quote: record.available_margin_quote,
             current_margin_equity_quote: record.margin_equity_quote,
@@ -245,7 +270,8 @@ impl ShadowState {
         let fresh_ns = FRESH_NS
             .saturating_sub(account_age)
             .min(FRESH_NS.saturating_sub(assessment.book_age_ns.unwrap_or(0)))
-            .min(FRESH_NS.saturating_sub(record.mark_age_ns.unwrap_or(FRESH_NS)));
+            .min(FRESH_NS.saturating_sub(record.mark_age_ns.unwrap_or(FRESH_NS)))
+            .min(record.net_delta_valid_for_ns.unwrap_or(FRESH_NS));
         let mut reasons = labels(&assessment.reasons);
         if assessment.funding_quote.is_none() && assessment.episode_id.is_some() {
             reasons.push(self.funding_reason.into());
@@ -276,6 +302,9 @@ impl ShadowState {
 }
 
 fn funding_total(funding: &ExitFundingEvidence) -> Option<(u64, u64, i128)> {
+    if !funding.same_observation {
+        return None;
+    }
     let portfolio_wall = match funding.portfolio_received_wall_ns {
         Some(wall) => wall,
         None if funding.reason == ExitEvidenceReason::FlatFundingBaseline
@@ -429,6 +458,7 @@ mod tests {
                     position_base_nanos: Some(position),
                     realised_perpetual_funding_quote_attos: Some(8_000_000_000_000_000),
                     unrealised_perpetual_funding_quote_attos: Some(0),
+                    same_observation: true,
                     latest_settlement: None,
                     reason: ExitEvidenceReason::EpisodeFundingRequiresFlatBaseline,
                 },
@@ -442,6 +472,7 @@ mod tests {
             mark_price_quote: Some(mark * QUOTE_ATOMS_PER_UNIT),
             mark_age_ns: Some(100_000_000),
             net_delta: Some(0.2),
+            net_delta_valid_for_ns: Some(FRESH_NS),
             required_margin_quote: Some(10_000 * QUOTE_ATOMS_PER_UNIT),
             available_margin_quote: Some(90_000 * QUOTE_ATOMS_PER_UNIT),
             margin_equity_quote: Some(100_000 * QUOTE_ATOMS_PER_UNIT),
@@ -507,6 +538,54 @@ mod tests {
     }
 
     #[test]
+    fn mixed_funding_reads_and_legacy_records_cannot_verify_a_shadow_crossing() {
+        let mut tracker = ObservedEpisode::new(scope());
+        let mut shadow = ShadowState::default();
+        tracker.apply(&position(10, 0, 100_000)).unwrap();
+        shadow.update(&tracker, &scope(), Some(&record(10, 0, 100_000)));
+        tracker.apply(&sell(20)).unwrap();
+        tracker.apply(&position(30, -100_000_000, 100_440)).unwrap();
+        shadow.update(&tracker, &scope(), Some(&record(30, -100_000_000, 100_440)));
+        assert_eq!(shadow.view()["recovery_target"], 45.0);
+
+        tracker.apply(&position(40, -100_000_000, 99_000)).unwrap();
+        let mut mixed = record(40, -100_000_000, 99_000);
+        mixed.evidence.funding.same_observation = false;
+        mixed.evidence.funding.reason = ExitEvidenceReason::PerpetualFundingReceiptsUncorrelated;
+        mixed
+            .evidence
+            .funding
+            .realised_perpetual_funding_quote_attos = Some(7_000_000_000_000_001);
+        mixed
+            .evidence
+            .funding
+            .unrealised_perpetual_funding_quote_attos = Some(2_000_000_000_000_000);
+        let mut legacy = serde_json::to_value(&mixed).unwrap();
+        legacy["evidence"]["funding"]["reason"] = json!("episode_funding_requires_flat_baseline");
+        legacy["evidence"]["funding"]
+            .as_object_mut()
+            .unwrap()
+            .remove("same_observation");
+        let legacy: ShadowRecord = serde_json::from_value(legacy).unwrap();
+        assert!(!legacy.evidence.funding.same_observation);
+        assert_eq!(
+            legacy
+                .evidence
+                .funding
+                .realised_perpetual_funding_quote_attos,
+            Some(7_000_000_000_000_001)
+        );
+        for input in [&mixed, &legacy] {
+            shadow.update(&tracker, &scope(), Some(input));
+            let view = shadow.view();
+            assert_eq!(view["status"], "blocked");
+            assert!(view["funding"].is_null());
+            assert!(view["net_liquidation_pnl"].is_null());
+            assert!(view["proposal"].is_null());
+        }
+    }
+
+    #[test]
     fn funding_quantization_is_conservative_for_both_signs_and_both_receipts_precede_entry() {
         let mut tracker = ObservedEpisode::new(scope());
         let mut shadow = ShadowState::default();
@@ -566,5 +645,37 @@ mod tests {
         age_quote(&mut quote, Some(ORIGIN - 1));
         assert_eq!(quote["fresh_for_ms"], 0);
         assert!(quote["proposal"].is_null());
+    }
+
+    #[test]
+    fn projected_cover_delta_expires_with_the_oldest_required_option_mark() {
+        let mut snapshot = crate::dashboard_state::demo_snapshot();
+        let oldest = snapshot.option_marks.values_mut().next().unwrap();
+        oldest.source_age_ns = Some(FRESH_NS - 100_000_000);
+        let observed = ShadowRecord::from_snapshot(&snapshot, ShadowConfig::default());
+        assert!(observed.net_delta.is_some());
+        assert_eq!(observed.net_delta_valid_for_ns, Some(100_000_000));
+
+        let mut tracker = ObservedEpisode::new(scope());
+        let mut shadow = ShadowState::default();
+        tracker.apply(&position(10, 0, 100_000)).unwrap();
+        shadow.update(&tracker, &scope(), Some(&record(10, 0, 100_000)));
+        tracker.apply(&sell(20)).unwrap();
+        tracker.apply(&position(30, -100_000_000, 100_440)).unwrap();
+        let mut current = record(30, -100_000_000, 100_440);
+        current.net_delta_valid_for_ns = observed.net_delta_valid_for_ns;
+        shadow.update(&tracker, &scope(), Some(&current));
+        let mut quote = shadow.view();
+        assert_eq!(quote["fresh_for_ms"], 100);
+        assert!(quote["clip"]["post_net_delta"].is_number());
+        age_quote(
+            &mut quote,
+            current
+                .evidence
+                .as_of_wall_ns
+                .map(|time| time + 100_000_000),
+        );
+        assert_eq!(quote["stale"], true);
+        assert!(quote["clip"]["post_net_delta"].is_null());
     }
 }

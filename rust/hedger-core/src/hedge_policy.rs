@@ -254,7 +254,7 @@ pub struct HedgeIntent {
     pub reason: HedgeReason,
     /// Local monotonic time when the policy reserved the order.
     pub created_ns: u64,
-    /// Inclusive local monotonic submission deadline.
+    /// Inclusive local monotonic deadline, which submission authorization can shorten.
     pub expires_ns: u64,
     /// Reconciled portfolio revision used to reserve the order.
     pub portfolio_version: u64,
@@ -467,25 +467,26 @@ impl HedgePolicy {
 
     /// Revalidate a durably journaled reservation immediately before attempting submission.
     ///
-    /// Success moves the reservation into reconciliation. Use the intent's original deadline
-    /// for the actual order write, including any work after this check.
+    /// Success moves the reservation into reconciliation and returns the inclusive deadline
+    /// for the actual order write. This includes the expiry of evidence used in this check.
     pub fn authorize_submission(
         &mut self,
         id: IntentId,
         input: &PolicyInput<'_>,
-    ) -> Result<(), IntentError> {
+    ) -> Result<u64, IntentError> {
         let pending = self.reservation(id)?;
         if pending.checked_version.is_some() {
             return Err(IntentError::AwaitingReconciliation);
         }
-        if input.now_ns > pending.intent.expires_ns {
+        let original_deadline = pending.intent.expires_ns;
+        if input.now_ns > original_deadline {
             return Err(IntentError::Expired);
         }
         let reserved_candidate = pending.candidate;
         let portfolio = self
             .observe(input)
             .map_err(|reason| IntentError::Rejected(Rejection::DataUnavailable(reason)))?;
-        let (candidate, _) = self
+        let (candidate, evidence_deadline) = self
             .assess(input, portfolio)
             .map_err(IntentError::Rejected)?;
         if candidate != reserved_candidate {
@@ -496,7 +497,7 @@ impl HedgePolicy {
         if let Some(level_sequence) = candidate.level_sequence {
             self.last_authorized_level = Some(level_sequence);
         }
-        Ok(())
+        Ok(original_deadline.min(evidence_deadline))
     }
 
     /// Discard a reservation that has never passed authorization for an order attempt.
@@ -618,7 +619,19 @@ impl HedgePolicy {
                 ) && execution.is_consistent()
             })
             .ok_or(Rejection::DataUnavailable(DataUnavailable::Execution))?;
-        let mut deadline_origin_ns = input.trigger_received_ns;
+        let mut expires_ns = input
+            .trigger_received_ns
+            .saturating_add(INTENT_DEADLINE_NS)
+            .min(
+                portfolio
+                    .received_ns
+                    .saturating_add(self.config.max_portfolio_age_ns),
+            )
+            .min(
+                execution
+                    .received_ns
+                    .saturating_add(self.config.max_execution_age_ns),
+            );
         let candidate = if self.emergency {
             Candidate {
                 side: if portfolio.net_delta_base > self.config.target_max_delta_base {
@@ -649,11 +662,13 @@ impl HedgePolicy {
                         && (0.0..=100.0).contains(&technical.speed_percentile)
                 })
                 .ok_or(Rejection::DataUnavailable(DataUnavailable::Technical))?;
-            deadline_origin_ns = deadline_origin_ns.min(technical.received_ns);
+            let technical_deadline = technical
+                .received_ns
+                .saturating_add(self.config.max_technical_age_ns.min(INTENT_DEADLINE_NS));
+            expires_ns = expires_ns.min(technical_deadline);
             self.discretionary_candidate(portfolio, technical)
                 .map_err(Rejection::NoAction)?
         };
-        let expires_ns = deadline_origin_ns.saturating_add(INTENT_DEADLINE_NS);
         if input.now_ns > expires_ns {
             return Err(Rejection::NoAction(NoAction::TriggerExpired));
         }
@@ -1111,6 +1126,70 @@ mod tests {
             Err(IntentError::Expired)
         );
         policy.release_unsubmitted(reserved.id).unwrap();
+    }
+
+    #[test]
+    fn each_required_evidence_expiry_can_cap_the_reservation_deadline() {
+        let portfolio = portfolio();
+        let execution = execution();
+        let technical = technical(LevelSignal::BearishRejection, -1.0);
+        for (max_portfolio_age_ns, max_execution_age_ns, max_technical_age_ns) in
+            [(40, 100, 100), (100, 40, 100), (100, 100, 40)]
+        {
+            let config = HedgeConfig {
+                max_portfolio_age_ns,
+                max_execution_age_ns,
+                max_technical_age_ns,
+                ..config()
+            };
+            let mut policy = HedgePolicy::new(config.clone(), 0).unwrap();
+            let reserved = intent(policy.evaluate(&PolicyInput {
+                route: &config.route,
+                now_ns: NOW + 30,
+                trigger_received_ns: NOW + 30,
+                portfolio: Some(&portfolio),
+                execution: Some(&execution),
+                technical: Some(&technical),
+            }));
+            assert_eq!(reserved.expires_ns, NOW + 40);
+        }
+    }
+
+    #[test]
+    fn submission_deadline_respects_both_the_reservation_and_revalidated_evidence() {
+        let config = HedgeConfig {
+            max_execution_age_ns: 50,
+            ..config()
+        };
+        let portfolio = portfolio();
+        let execution = execution();
+        let technical = technical(LevelSignal::BearishRejection, -1.0);
+        for (received_ns, expected_deadline) in [(NOW - 10, NOW + 40), (NOW + 10, NOW + 50)] {
+            let mut policy = HedgePolicy::new(config.clone(), 0).unwrap();
+            let initial = PolicyInput {
+                route: &config.route,
+                now_ns: NOW,
+                trigger_received_ns: NOW,
+                portfolio: Some(&portfolio),
+                execution: Some(&execution),
+                technical: Some(&technical),
+            };
+            let reserved = intent(policy.evaluate(&initial));
+            let latest = ExecutionRisk {
+                received_ns,
+                ..execution.clone()
+            };
+            let revalidated = PolicyInput {
+                now_ns: NOW + 10,
+                trigger_received_ns: NOW + 10,
+                execution: Some(&latest),
+                ..initial
+            };
+            assert_eq!(
+                policy.authorize_submission(reserved.id, &revalidated),
+                Ok(expected_deadline)
+            );
+        }
     }
 
     #[test]

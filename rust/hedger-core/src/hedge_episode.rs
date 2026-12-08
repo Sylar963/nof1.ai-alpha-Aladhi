@@ -221,7 +221,6 @@ struct FillDetails {
     side: HedgeSide,
     quantity_base: i64,
     price_quote: i64,
-    fee_quote: Option<i64>,
     source_ns: u64,
 }
 
@@ -231,10 +230,15 @@ impl From<&EpisodeFill> for FillDetails {
             side: fill.side,
             quantity_base: fill.quantity_base,
             price_quote: fill.price_quote,
-            fee_quote: fill.fee_quote,
             source_ns: fill.source_ns,
         }
     }
+}
+
+struct SeenFill {
+    details: FillDetails,
+    fee_quote: Option<i64>,
+    episode_id: u64,
 }
 
 struct ShortLot {
@@ -248,7 +252,8 @@ struct Episode {
     max_short_base: i64,
     fill_count: usize,
     realized_numerator: i128,
-    fees_quote: Option<i128>,
+    known_fees_quote: i128,
+    missing_fees: usize,
     worst_numerator: Option<i128>,
     summary: EpisodeSummary,
 }
@@ -261,7 +266,8 @@ impl Episode {
             max_short_base: 0,
             fill_count: 0,
             realized_numerator: 0,
-            fees_quote: Some(0),
+            known_fees_quote: 0,
+            missing_fees: 0,
             worst_numerator: None,
             summary: EpisodeSummary {
                 id,
@@ -302,13 +308,18 @@ impl Episode {
             HedgeSide::Buy => self.close(fill.quantity_base, fill.price_quote)?,
         }
 
-        self.fees_quote = self
-            .fees_quote
-            .zip(fill.fee_quote)
-            .map(|(total, fee)| total + i128::from(fee));
+        if let Some(fee) = fill.fee_quote {
+            self.known_fees_quote += i128::from(fee);
+        } else {
+            self.missing_fees += 1;
+        }
         self.fill_count += 1;
         self.summary.clear_mark();
         Ok(())
+    }
+
+    fn fees_quote(&self) -> Option<i128> {
+        (self.missing_fees == 0).then_some(self.known_fees_quote)
     }
 
     fn close(&mut self, quantity_base: i64, price_quote: i64) -> Result<(), EpisodeError> {
@@ -339,7 +350,7 @@ impl Episode {
 
     fn observe(&mut self, mark: Result<i64, EpisodeError>) -> Result<(), EpisodeError> {
         let realized = as_quote_atoms(self.realized_numerator)?;
-        let fees = self.fees_quote.map(quote_i64).transpose()?;
+        let fees = self.fees_quote().map(quote_i64).transpose()?;
         let unrealized = if self.short_base == 0 {
             Some(0)
         } else {
@@ -414,13 +425,15 @@ fn valid_fill(fill: &EpisodeFill) -> bool {
 struct PendingFills {
     first_source_ns: u64,
     lagging_snapshots: u8,
+    positions: Vec<(u64, i64)>,
 }
 
 /// Receipt-ordered observed FIFO accounting for a single scoped perpetual.
 ///
 /// The caller supplies snapshots and fills in the order they were processed. While
-/// fills await confirmation, a bounded set of account replies may still report
-/// the previous position. Current valuation is unavailable until reconciliation.
+/// fills await confirmation, a bounded set of account replies may report the
+/// previous position or a position explained by a prefix of pending fills.
+/// Current valuation is unavailable until reconciliation.
 ///
 /// An execution without an observed flat baseline is ineligible to start an
 /// episode and may be submitted again by history after a baseline arrives.
@@ -435,7 +448,7 @@ pub struct ObservedEpisode {
     reconciled_snapshot_ns: u64,
     latest_fill_ns: u64,
     pending_fills: Option<PendingFills>,
-    seen: HashMap<String, FillDetails>,
+    seen: HashMap<String, SeenFill>,
     episode: Option<Episode>,
     archived: Option<EpisodeSummary>,
 }
@@ -488,17 +501,22 @@ impl ObservedEpisode {
 
     /// Return whether a journal may omit this fill as a duplicate or old history.
     ///
-    /// Exact duplicates and unseen fills at or before an established flat
-    /// boundary may be omitted. Without a baseline, unseen fills at or before
-    /// the latest accepted snapshot would also precede any future flat
-    /// baseline. Newer fills remain eligible for historical replay.
+    /// Duplicates without new fee evidence and unseen fills at or before an
+    /// established flat boundary may be omitted. Without a baseline, unseen
+    /// fills at or before the latest accepted snapshot would also precede any
+    /// future flat baseline. Newer fills remain eligible for historical replay.
     #[must_use]
     pub fn can_skip_fill(&self, fill: &EpisodeFill) -> bool {
         if fill.scope != self.scope || !valid_fill(fill) {
             return false;
         }
         match self.seen.get(&fill.id) {
-            Some(previous) => *previous == FillDetails::from(fill),
+            Some(previous) => {
+                previous.details == FillDetails::from(fill)
+                    && fill
+                        .fee_quote
+                        .is_none_or(|fee| previous.fee_quote == Some(fee))
+            }
             None => self
                 .flat_wall_ns
                 .or_else(|| {
@@ -508,6 +526,24 @@ impl ObservedEpisode {
                 })
                 .is_some_and(|boundary| fill.source_ns <= boundary),
         }
+    }
+
+    /// Whether this execution identity already has an observed position in FIFO order.
+    #[must_use]
+    pub fn has_seen_fill(&self, fill: &EpisodeFill) -> bool {
+        fill.scope == self.scope && self.seen.contains_key(&fill.id)
+    }
+
+    /// Execution time, side and entry price for retained observed executions.
+    /// These terms let history reconciliation detect ties even when REST omits a known fill.
+    pub fn observed_fill_terms(&self) -> impl Iterator<Item = (u64, HedgeSide, i64)> + '_ {
+        self.seen.values().map(|fill| {
+            (
+                fill.details.source_ns,
+                fill.details.side,
+                fill.details.price_quote,
+            )
+        })
     }
 
     /// Read the current diagnostic view and the most recent archived episode.
@@ -584,7 +620,7 @@ impl ObservedEpisode {
             .sum::<i128>();
         let gross = episode.realized_numerator.checked_add(unrealized)?;
         let gross_quote = gross.div_euclid(i128::from(BASE_ATOMS_PER_UNIT));
-        i64::try_from(gross_quote - episode.fees_quote? + i128::from(funding_quote)).ok()
+        i64::try_from(gross_quote - episode.fees_quote()? + i128::from(funding_quote)).ok()
     }
 
     pub(crate) fn shadow_liquidation_net_quote(
@@ -597,7 +633,7 @@ impl ObservedEpisode {
         let realized_quote = episode
             .realized_numerator
             .div_euclid(i128::from(BASE_ATOMS_PER_UNIT));
-        let net = realized_quote + i128::from(cover_gross_quote) - episode.fees_quote?
+        let net = realized_quote + i128::from(cover_gross_quote) - episode.fees_quote()?
             + i128::from(funding_quote)
             - i128::from(cover_fee_quote);
         i64::try_from(net).ok()
@@ -628,12 +664,27 @@ impl ObservedEpisode {
         }
 
         let details = FillDetails::from(fill);
-        if let Some(previous) = self.seen.get(&fill.id) {
-            return if *previous == details {
-                Ok(())
-            } else {
-                Err(EpisodeError::ConflictingFill)
-            };
+        if let Some(previous) = self.seen.get_mut(&fill.id) {
+            if previous.details != details
+                || previous
+                    .fee_quote
+                    .zip(fill.fee_quote)
+                    .is_some_and(|(before, after)| before != after)
+            {
+                return Err(EpisodeError::ConflictingFill);
+            }
+            if let (None, Some(fee)) = (previous.fee_quote, fill.fee_quote) {
+                previous.fee_quote = Some(fee);
+                if let Some(episode) = &mut self.episode
+                    && episode.summary.id == previous.episode_id
+                {
+                    // The next reconciled snapshot may use the newly known fee.
+                    // Past valuations and fill order remain as originally observed.
+                    episode.known_fees_quote += i128::from(fee);
+                    episode.missing_fees -= 1;
+                }
+            }
+            return Ok(());
         }
 
         let Some(flat_wall_ns) = self.flat_wall_ns else {
@@ -652,15 +703,27 @@ impl ObservedEpisode {
             return Err(EpisodeError::UnsupportedLong);
         }
 
-        self.episode
-            .get_or_insert_with(|| Episode::new(fill.source_ns))
-            .book(fill)?;
-        self.seen.insert(fill.id.clone(), details);
+        let episode = self
+            .episode
+            .get_or_insert_with(|| Episode::new(fill.source_ns));
+        episode.book(fill)?;
+        self.seen.insert(
+            fill.id.clone(),
+            SeenFill {
+                details,
+                fee_quote: fill.fee_quote,
+                episode_id: episode.summary.id,
+            },
+        );
         self.latest_fill_ns = fill.source_ns;
-        self.pending_fills.get_or_insert(PendingFills {
-            first_source_ns: fill.source_ns,
-            lagging_snapshots: 0,
-        });
+        self.pending_fills
+            .get_or_insert_with(|| PendingFills {
+                first_source_ns: fill.source_ns,
+                lagging_snapshots: 0,
+                positions: Vec::new(),
+            })
+            .positions
+            .push((fill.source_ns, episode.short_base));
         self.status = EpisodeStatus::PendingReconciliation;
         self.reason = Some(EpisodeError::PendingPosition);
         self.reconciled = false;
@@ -725,11 +788,12 @@ impl ObservedEpisode {
                 return Err(EpisodeError::PositionMismatch);
             }
             if must_wait {
-                // Receipt time is only an upper bound. A reply can still report
-                // the previous position while independently delivered fills arrive.
-                if observed_short != confirmed_short
-                    || expired
-                    || pending.lagging_snapshots == MAX_LAGGING_SNAPSHOTS
+                // Independently delivered fills can be ahead of the account reply.
+                let matches_prefix = observed_short == confirmed_short
+                    || pending.positions.iter().any(|&(source_ns, short)| {
+                        source_ns <= snapshot.source_wall_ns && short == observed_short
+                    });
+                if !matches_prefix || expired || pending.lagging_snapshots == MAX_LAGGING_SNAPSHOTS
                 {
                     return Err(EpisodeError::PositionMismatch);
                 }
@@ -769,7 +833,7 @@ impl ObservedEpisode {
         } else if self
             .episode
             .as_ref()
-            .is_some_and(|episode| episode.fees_quote.is_none())
+            .is_some_and(|episode| episode.fees_quote().is_none())
         {
             (EpisodeStatus::Observing, Some(EpisodeError::MissingFees))
         } else {
@@ -1041,6 +1105,38 @@ mod tests {
         assert_eq!(episode.marked_pnl_quote, None);
         assert_eq!(episode.unrealized_gross_quote, Some(-5 * Q));
         assert_eq!(episode.provisional_recovery_quote, Some(40 * Q));
+    }
+
+    #[test]
+    fn history_can_supply_a_missing_fee_without_rebooking_or_revaluing_the_past() {
+        let mut tracker = loss_episode();
+        let stream = fill(40, HedgeSide::Sell, CLIP, 1_400, None);
+        apply_all(
+            &mut tracker,
+            &[stream.clone(), snapshot(50, -2 * CLIP, Some(2_000))],
+        );
+        let history = fill(40, HedgeSide::Sell, CLIP, 1_400, Some(2));
+        let EpisodeEvent::Fill(row) = &history else {
+            unreachable!()
+        };
+        assert!(!tracker.can_skip_fill(row));
+        tracker.apply(&history).unwrap();
+        let EpisodeEvent::Fill(row) = &stream else {
+            unreachable!()
+        };
+        assert!(tracker.can_skip_fill(row));
+        tracker.apply(&stream).unwrap();
+        assert_eq!(tracker.view().active.unwrap().marked_pnl_quote, None);
+
+        tracker
+            .apply(&snapshot(60, -2 * CLIP, Some(1_100)))
+            .unwrap();
+        let episode = tracker.view().active.unwrap();
+        assert!(episode.history_continuous);
+        assert_eq!(episode.fill_count, 2);
+        assert_eq!(episode.fees_quote, Some(2 * Q));
+        assert_eq!(episode.marked_pnl_quote, Some(18 * Q));
+        assert_eq!(episode.worst_observed_pnl_quote, Some(-40 * Q));
     }
 
     #[test]
@@ -1362,6 +1458,32 @@ mod tests {
             Err(EpisodeError::PositionMismatch),
         );
         assert!(!tracker.view().active.unwrap().history_continuous);
+    }
+
+    #[test]
+    fn account_reply_between_two_observed_fills_waits_for_the_full_prefix() {
+        let mut tracker = loss_episode();
+        apply_all(
+            &mut tracker,
+            &[
+                fill(40, HedgeSide::Sell, CLIP, 1_100, Some(0)),
+                fill(50, HedgeSide::Sell, CLIP, 1_200, Some(0)),
+                snapshot(45, -2 * CLIP, Some(2_000)),
+            ],
+        );
+        let pending = tracker.view();
+        assert_eq!(pending.status, EpisodeStatus::PendingReconciliation);
+        assert!(!pending.valuation_fresh);
+
+        tracker
+            .apply(&snapshot(55, -3 * CLIP, Some(1_100)))
+            .unwrap();
+        let view = tracker.view();
+        assert!(view.valuation_fresh);
+        let active = view.active.unwrap();
+        assert!(active.history_continuous);
+        assert_eq!(active.fill_count, 3);
+        assert_eq!(active.worst_observed_pnl_quote, Some(-40 * Q));
     }
 
     #[test]

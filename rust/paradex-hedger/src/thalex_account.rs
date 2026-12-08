@@ -531,6 +531,7 @@ impl Client {
         deadline: Instant,
     ) -> Result<ThalexSnapshot, ThalexPrivateError> {
         let deadline = deadline.min(Instant::now() + SNAPSHOT_TIMEOUT);
+        let account_requested_wall_ns = epoch_ns(SystemTime::now()).ok();
         let account = self
             .call(Method::AccountBreakdown, json!({}), deadline)
             .await?
@@ -682,6 +683,8 @@ impl Client {
             },
             account_received_ns: account.received_ns,
             account_received_wall_ns: account.received_wall_ns,
+            account_requested_wall_ns: account_requested_wall_ns
+                .filter(|&requested| requested <= account.received_wall_ns),
             orders_received_ns: orders.received_ns,
             completed_received_ns,
             option_marks,
@@ -1183,6 +1186,8 @@ pub(crate) struct ThalexSnapshot {
     pub(crate) observation: AccountObservation,
     pub(crate) account_received_ns: u64,
     pub(crate) account_received_wall_ns: u64,
+    /// Local wall time before dispatching the account breakdown, if available.
+    pub(crate) account_requested_wall_ns: Option<u64>,
     pub(crate) orders_received_ns: u64,
     pub(crate) completed_received_ns: u64,
     pub(crate) option_marks: BTreeMap<String, OptionMark>,

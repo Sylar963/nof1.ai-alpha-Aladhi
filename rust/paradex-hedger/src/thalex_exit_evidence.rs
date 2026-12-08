@@ -33,6 +33,7 @@ pub(crate) enum ExitEvidenceReason {
     PerpetualFundingRowMissing,
     PerpetualFundingRowInvalid,
     PerpetualFundingReceiptsStale,
+    PerpetualFundingReceiptsUncorrelated,
     PerpetualFundingSessionMismatch,
     PerpetualFundingPrecisionUnavailable,
     FlatFundingBaseline,
@@ -97,6 +98,9 @@ pub(crate) struct ExitFundingEvidence {
     pub(crate) position_base_nanos: Option<i64>,
     pub(crate) realised_perpetual_funding_quote_attos: Option<i128>,
     pub(crate) unrealised_perpetual_funding_quote_attos: Option<i128>,
+    /// The exact funding components describe the same account observation.
+    #[serde(default)]
+    pub(crate) same_observation: bool,
     pub(crate) latest_settlement: Option<ExitFundingSettlement>,
     pub(crate) reason: ExitEvidenceReason,
 }
@@ -368,6 +372,7 @@ fn normalize_funding(
         position_base_nanos,
         realised_perpetual_funding_quote_attos,
         unrealised_perpetual_funding_quote_attos,
+        same_observation: reason == ExitEvidenceReason::FlatFundingBaseline,
         latest_settlement,
         reason,
     }
@@ -382,6 +387,14 @@ fn current_funding(
     let breakdown = snapshot.perp_position.as_ref().ok_or(missing)?;
     let position_base_nanos = position_base_nanos.ok_or(invalid)?;
     let portfolio = snapshot.perp_funding.as_ref();
+    let flat_without_accrual = position_base_nanos == 0
+        && [
+            "unrealised_pnl",
+            "unrealised_pnl_positional",
+            "unrealised_pnl_perpetual",
+        ]
+        .iter()
+        .all(|field| quote_attos(&breakdown[*field]) == Some(0));
     let portfolio_receipt = if let Some(portfolio) = portfolio {
         if perp_quantity(&portfolio.value) != Some(position_base_nanos) {
             return Err(invalid);
@@ -395,14 +408,6 @@ fn current_funding(
     } else {
         // The portfolio can omit a flat instrument even while the breakdown
         // retains its previously realised funding for this settlement session.
-        let flat_without_accrual = position_base_nanos == 0
-            && [
-                "unrealised_pnl",
-                "unrealised_pnl_positional",
-                "unrealised_pnl_perpetual",
-            ]
-            .iter()
-            .all(|field| quote_attos(&breakdown[*field]) == Some(0));
         if !flat_without_accrual {
             return Err(missing);
         }
@@ -441,11 +446,14 @@ fn current_funding(
     };
     let unrealised =
         quote_attos(&portfolio.value["unrealised_perpetual_funding"]).ok_or(precision)?;
-    Ok((
-        realised,
-        unrealised,
-        ExitEvidenceReason::EpisodeFundingRequiresFlatBaseline,
-    ))
+    // Same inventory on two RPCs cannot rule out an intervening cover and reopen.
+    // Only an explicit zero-accrual flat breakdown proves an atomic pair here.
+    let reason = if flat_without_accrual && unrealised == 0 {
+        ExitEvidenceReason::FlatFundingBaseline
+    } else {
+        ExitEvidenceReason::PerpetualFundingReceiptsUncorrelated
+    };
+    Ok((realised, unrealised, reason))
 }
 
 fn perp_quantity(row: &Value) -> Option<i64> {
@@ -517,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn funding_uses_native_fields_for_the_matching_perpetual() {
+    fn matching_perpetual_rows_keep_exact_funding_components_without_certifying_a_total() {
         let snapshot = funding_snapshot();
         let funding = normalize_snapshot(&snapshot).funding;
         assert_eq!(funding.session_start_wall_ns, Some(SESSION_START));
@@ -533,8 +541,9 @@ mod tests {
         );
         assert_eq!(
             funding.reason,
-            ExitEvidenceReason::EpisodeFundingRequiresFlatBaseline
+            ExitEvidenceReason::PerpetualFundingReceiptsUncorrelated
         );
+        assert!(!funding.same_observation);
     }
 
     #[test]
@@ -553,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_flat_rows_preserve_realised_funding_for_the_episode_baseline() {
+    fn flat_rows_keep_native_counters_without_certifying_accrual_from_separate_reads() {
         let mut snapshot = funding_snapshot();
         snapshot.perp_position = Some(
             serde_json::from_str(
@@ -575,6 +584,7 @@ mod tests {
             Some(8_151_150_000_000_001)
         );
         assert_eq!(funding.unrealised_perpetual_funding_quote_attos, Some(0));
+        assert!(!funding.same_observation);
     }
 
     #[test]
@@ -589,6 +599,7 @@ mod tests {
             Some(8_151_150_000_000_000)
         );
         assert_eq!(funding.unrealised_perpetual_funding_quote_attos, Some(0));
+        assert!(funding.same_observation);
     }
 
     #[test]

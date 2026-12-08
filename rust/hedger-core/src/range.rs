@@ -98,17 +98,23 @@ impl RangeState {
         let local = DateTime::from_timestamp(event_seconds, 0)
             .ok_or_else(invalid_event)?
             .with_timezone(&zone);
-        let date = if local.time() >= open_time {
-            local.date_naive()
-        } else {
-            local.date_naive().pred_opt().ok_or_else(invalid_event)?
-        };
-        let next_date = date.succ_opt().ok_or_else(invalid_event)?;
-        Ok((
-            date.to_string(),
-            opening_ns(date.and_time(open_time), zone)?,
-            opening_ns(next_date.and_time(open_time), zone)?,
-        ))
+        let event = i128::from(event);
+        let mut date = local.date_naive();
+        let mut start = opening_ns(date.and_time(open_time), zone)?;
+        // Local clock order can differ from epoch order in a DST gap or fold.
+        while event < start {
+            date = date.pred_opt().ok_or_else(invalid_event)?;
+            start = opening_ns(date.and_time(open_time), zone)?;
+        }
+        loop {
+            let next_date = date.succ_opt().ok_or_else(invalid_event)?;
+            let next_start = opening_ns(next_date.and_time(open_time), zone)?;
+            if event < next_start {
+                return Ok((date.to_string(), start, next_start));
+            }
+            date = next_date;
+            start = next_start;
+        }
     }
 
     /// Install a session window for valid or invalid evidence, resetting prior session state.
@@ -122,7 +128,7 @@ impl RangeState {
             ));
         }
         let (date, start, next_start) = Self::window(event, &self.config)?;
-        let end = start + i128::from(self.config.range_minutes) * 60 * i128::from(NS);
+        let end = self.cutoff(start);
         self.date = Some(date);
         self.start = Some(start);
         self.end = Some(end);
@@ -133,6 +139,27 @@ impl RangeState {
         self.failure = None;
         self.closed = false;
         self.levels.clear();
+        Ok(())
+    }
+
+    fn cutoff(&self, start: i128) -> i128 {
+        start + i128::from(self.config.range_minutes) * 60 * i128::from(NS)
+    }
+
+    pub(crate) fn interrupt_at(&mut self, wall: u64, reason: &str) -> Result<(), CoreError> {
+        let signed_wall = i128::from(wall);
+        if self.next_start.is_none_or(|next| signed_wall >= next) {
+            let (_, start, _) = Self::window(wall, &self.config)?;
+            if !(start..self.cutoff(start)).contains(&signed_wall) {
+                return Ok(());
+            }
+            self.ensure_window(wall)?;
+        }
+        if let Some((start, end)) = self.start.zip(self.end)
+            && (start..end).contains(&signed_wall)
+        {
+            self.fail(reason);
+        }
         Ok(())
     }
 
@@ -171,7 +198,7 @@ impl RangeState {
                 }
             }
         }
-        if self.closed {
+        if self.closed || signed_event < start {
             return Ok(());
         }
         let max_gap_ns = self.max_gap_ns.floor() as u64;
@@ -320,6 +347,25 @@ mod tests {
     }
 
     #[test]
+    fn spring_gap_trade_before_resolved_open_does_not_enter_the_new_range() {
+        let config = Config {
+            range_start: "02:30".into(),
+            ..Config::default()
+        };
+        let open = 1_772_965_800 * NS;
+        let mut range = RangeState::new(&config);
+        range.put(open - 1800 * NS, 200.0, None, 0).unwrap();
+        range
+            .put(open, 100.0, Some(open - 1800 * NS), 1800 * NS)
+            .unwrap();
+
+        let view = range.view(Some(open));
+        assert_eq!(view.status, "forming");
+        assert_eq!(view.trade_count, 1);
+        assert_eq!(range.high, Some(100.0));
+    }
+
+    #[test]
     fn configured_open_in_tijuana_autumn_fold_uses_first_occurrence() {
         let config = Config {
             range_start: "01:30".into(),
@@ -328,6 +374,22 @@ mod tests {
         let (date, start, _) = RangeState::window(1_793_521_800 * NS, &config).unwrap();
         assert_eq!(date, "2026-11-01");
         assert_eq!(start, 1_793_521_800 * i128::from(NS));
+    }
+
+    #[test]
+    fn autumn_fold_trade_before_repeated_open_belongs_to_current_session() {
+        let config = Config {
+            range_start: "01:30".into(),
+            ..Config::default()
+        };
+        let first_open = 1_793_521_800 * NS;
+        let second_hour_trade = first_open + 40 * 60 * NS;
+
+        let (date, start, next_start) = RangeState::window(second_hour_trade, &config).unwrap();
+
+        assert_eq!(date, "2026-11-01");
+        assert_eq!(start, i128::from(first_open));
+        assert!(i128::from(second_hour_trade) < next_start);
     }
 
     #[test]

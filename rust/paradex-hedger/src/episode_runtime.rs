@@ -201,13 +201,14 @@ fn run(
             Command::Batch(batch) => vec![batch],
             Command::Snapshot(snapshot) => {
                 state.validate_account(&snapshot.observation.account)?;
-                let events = match normalize_snapshot(&snapshot) {
+                let mut events = match normalize_snapshot(&snapshot) {
                     Ok(events) => events,
                     Err(error) => {
                         persist_gap(&mut state, &mut journal, "invalid_snapshot_input")?;
                         return Err(error);
                     }
                 };
+                guard_history_order(&mut events, state.tracker.as_ref());
                 let shadow = ShadowRecord::from_snapshot(&snapshot, config);
                 events
                     .chunks(BATCH_EVENTS)
@@ -516,6 +517,46 @@ fn normalize_fill(account: &AccountKey, row: &Value) -> Result<Option<EpisodeFil
     }))
 }
 
+fn guard_history_order(events: &mut Vec<EpisodeEvent>, tracker: Option<&ObservedEpisode>) {
+    let mut groups = std::collections::BTreeMap::new();
+    if let Some(tracker) = tracker {
+        for (at, side, price) in tracker.observed_fill_terms() {
+            let group = groups.entry(at).or_insert((side, price, false, false));
+            group.2 |= group.0 != side || group.1 != price;
+        }
+    }
+    for fill in events.iter().filter_map(|event| match event {
+        EpisodeEvent::Fill(fill) => Some(fill),
+        _ => None,
+    }) {
+        let known = tracker
+            .is_some_and(|tracker| tracker.can_skip_fill(fill) || tracker.has_seen_fill(fill));
+        let group =
+            groups
+                .entry(fill.source_ns)
+                .or_insert((fill.side, fill.price_quote, false, false));
+        group.2 |= group.0 != fill.side || group.1 != fill.price_quote;
+        group.3 |= !known;
+    }
+    let mut guarded = Vec::with_capacity(events.len());
+    for event in events.drain(..) {
+        if let EpisodeEvent::Fill(fill) = &event
+            && groups
+                .get(&fill.source_ns)
+                .is_some_and(|group| group.2 && group.3)
+        {
+            // Opaque execution IDs are not a venue sequence. Do not invent FIFO
+            // order for economically different historical fills sharing a timestamp.
+            groups.remove(&fill.source_ns);
+            guarded.push(EpisodeEvent::Gap {
+                reason: "ambiguous_history_fill_order".into(),
+            });
+        }
+        guarded.push(event);
+    }
+    *events = guarded;
+}
+
 fn normalize_snapshot(snapshot: &ThalexSnapshot) -> Result<Vec<EpisodeEvent>, &'static str> {
     let scope = scope(&snapshot.observation.account);
     let position_base = snapshot.perp_position.as_ref().map_or(Ok(0), |row| {
@@ -523,12 +564,10 @@ fn normalize_snapshot(snapshot: &ThalexSnapshot) -> Result<Vec<EpisodeEvent>, &'
     })?;
     let mut orders = 0_u32;
     for row in &snapshot.open_orders {
-        match row["instrument_name"].as_str() {
-            Some(PERP_INSTRUMENT) => {
-                orders = orders.checked_add(1).ok_or("Too many hedge orders")?
-            }
-            Some(_) => {}
-            None => return Err("Open order instrument unavailable"),
+        if crate::testnet_cover::order_targets_perpetual(row, "private/open_orders")
+            .map_err(|_| "Open order instrument unavailable")?
+        {
+            orders = orders.checked_add(1).ok_or("Too many hedge orders")?;
         }
     }
     let ticker = snapshot.perp_ticker.as_ref();
@@ -557,11 +596,7 @@ fn normalize_snapshot(snapshot: &ThalexSnapshot) -> Result<Vec<EpisodeEvent>, &'
             fills.push(fill);
         }
     }
-    fills.sort_by(|left, right| {
-        left.source_ns
-            .cmp(&right.source_ns)
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    fills.sort_by_key(|fill| fill.source_ns);
     let mut events: Vec<_> = fills.into_iter().map(EpisodeEvent::Fill).collect();
     events.push(account_event);
     Ok(events)
@@ -923,6 +958,104 @@ mod tests {
         assert_eq!(view["last_episode"]["max_inventory"], 0.05);
         assert_eq!(view["last_episode"]["history_continuous"], true);
     }
+    #[test]
+    fn ambiguous_historical_fill_ties_never_invent_fifo_profit() {
+        let mut events = vec![
+            fill("z", 200, HedgeSide::Sell, 10_000_000, 100_000),
+            fill("a", 200, HedgeSide::Sell, 10_000_000, 110_000),
+            snapshot(300, -20_000_000, 105_000),
+        ];
+        guard_history_order(&mut events, None);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, EpisodeEvent::Gap { .. }))
+        );
+        let mut state = Replay::default();
+        state
+            .apply(&batch(vec![snapshot(100, 0, 100_000)]))
+            .unwrap();
+        state.apply(&batch(events)).unwrap();
+        assert_eq!(state.view()["history_status"], "incomplete");
+        assert!(state.view()["realized_pnl"].is_null());
+    }
+
+    #[test]
+    fn portfolio_snapshot_counts_roll_and_combo_orders_that_can_change_perpetual_inventory() {
+        let mut native = crate::dashboard_state::demo_snapshot();
+        native.open_orders = vec![
+            json!({"instrument_name":"BTC-26MAR27-PERPETUAL"}),
+            json!({"instrument_name":"COMBO","legs":[{"instrument_name":PERP_INSTRUMENT}]}),
+            json!({"instrument_name":"ETH-26MAR27-10000-C"}),
+        ];
+        let events = normalize_snapshot(&native).unwrap();
+        let Some(EpisodeEvent::Snapshot(snapshot)) = events.last() else {
+            panic!("missing account snapshot")
+        };
+        assert_eq!(snapshot.outstanding_orders, 2);
+    }
+
+    #[test]
+    fn truncated_history_cannot_order_a_new_tie_after_an_omitted_stream_fill() {
+        let mut state = Replay::default();
+        state
+            .apply(&batch(vec![
+                snapshot(100, 0, 100_000),
+                fill("observed", 200, HedgeSide::Sell, 10_000_000, 100_000),
+            ]))
+            .unwrap();
+        let mut events = vec![
+            fill("history-only", 200, HedgeSide::Sell, 10_000_000, 110_000),
+            snapshot(300, -20_000_000, 105_000),
+        ];
+        guard_history_order(&mut events, state.tracker.as_ref());
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, EpisodeEvent::Gap { .. }))
+        );
+    }
+
+    #[test]
+    fn historical_ties_preserve_already_observed_stream_order_and_allow_equal_price_lots() {
+        let first = fill("z", 200, HedgeSide::Sell, 10_000_000, 100_000);
+        let second = fill("a", 200, HedgeSide::Sell, 10_000_000, 110_000);
+        let mut state = Replay::default();
+        state
+            .apply(&batch(vec![
+                snapshot(100, 0, 100_000),
+                first.clone(),
+                second.clone(),
+                snapshot(300, -20_000_000, 105_000),
+            ]))
+            .unwrap();
+        let mut events = vec![second, first, snapshot(400, -20_000_000, 105_000)];
+        guard_history_order(&mut events, state.tracker.as_ref());
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, EpisodeEvent::Gap { .. }))
+        );
+        state.apply(&batch(events)).unwrap();
+        state
+            .apply(&batch(vec![
+                fill("cover", 500, HedgeSide::Buy, 10_000_000, 100_000),
+                snapshot(600, -10_000_000, 100_000),
+            ]))
+            .unwrap();
+        assert_eq!(state.view()["realized_pnl"], 0.0);
+        let mut equal = vec![
+            fill("x", 200, HedgeSide::Sell, 10_000_000, 100_000),
+            fill("y", 200, HedgeSide::Sell, 10_000_000, 100_000),
+        ];
+        guard_history_order(&mut equal, None);
+        assert!(
+            !equal
+                .iter()
+                .any(|event| matches!(event, EpisodeEvent::Gap { .. }))
+        );
+    }
+
     #[test]
     fn shadow_evidence_roundtrips_with_legacy_journal_and_is_bound_to_one_snapshot() {
         let native = crate::dashboard_state::demo_snapshot();

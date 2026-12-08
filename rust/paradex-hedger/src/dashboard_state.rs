@@ -129,6 +129,7 @@ pub(crate) struct DashboardState {
     episode: Option<(Option<AccountKey>, Value)>,
     episode_failed: bool,
     episode_pending_sequence: u64,
+    order_activity_wall_ns: Option<u64>,
 }
 
 impl DashboardState {
@@ -261,6 +262,13 @@ impl DashboardState {
             })
             .collect();
         self.bind_scope(&observation.account)?;
+        if self.order_activity_wall_ns.is_some_and(|at| {
+            snapshot.account_requested_wall_ns.is_some_and(|requested| {
+                requested > at && requested <= snapshot.account_received_wall_ns
+            })
+        }) {
+            self.order_activity_wall_ns = None;
+        }
         self.latest = Some(LatestSnapshot {
             portfolio,
             observed,
@@ -323,6 +331,51 @@ impl DashboardState {
             self.bump_revision();
         }
         Ok(())
+    }
+
+    /// Suspend shadow proposals after scoped orders change until a newer full read.
+    pub(crate) fn on_order_activity(
+        &mut self,
+        account: &AccountKey,
+        rows: &[Value],
+        snapshot: bool,
+        received_wall_ns: Option<u64>,
+    ) -> Result<(), &'static str> {
+        self.bind_scope(account)?;
+        if snapshot
+            || rows.iter().any(|row| {
+                crate::testnet_cover::order_targets_perpetual(row, "account.orders").unwrap_or(true)
+            })
+        {
+            // Only a later authoritative account read can supersede an order update.
+            // An unavailable clock fails closed rather than renewing an old quote.
+            self.invalidate_shadow_after(received_wall_ns);
+        }
+        Ok(())
+    }
+
+    /// Options stay outside the perpetual FIFO ledger, but their fills change BTC Greeks.
+    pub(crate) fn on_portfolio_activity(
+        &mut self,
+        account: &AccountKey,
+        row: &Value,
+        received_wall_ns: Option<u64>,
+    ) -> Result<(), &'static str> {
+        self.bind_scope(account)?;
+        if row["instrument_name"]
+            .as_str()
+            .is_none_or(|name| name.starts_with("BTC-"))
+        {
+            self.invalidate_shadow_after(received_wall_ns);
+        }
+        Ok(())
+    }
+
+    fn invalidate_shadow_after(&mut self, received_wall_ns: Option<u64>) {
+        let at = received_wall_ns.unwrap_or(u64::MAX);
+        self.order_activity_wall_ns =
+            Some(self.order_activity_wall_ns.map_or(at, |old| old.max(at)));
+        self.bump_revision();
     }
 
     /// Update account connectivity using a service-owned, sanitized message.
@@ -532,6 +585,10 @@ impl DashboardState {
             Some("Account or activity feed is not live.")
         } else if pending {
             Some("The latest hedge evidence is waiting for durable acknowledgment.")
+        } else if self.order_activity_wall_ns.is_some() {
+            Some(
+                "Portfolio or order activity changed; waiting for a newer account and open-order snapshot.",
+            )
         } else if hedge["journal_status"] != "durable" {
             Some("The episode journal is not available.")
         } else if inventory.is_some_and(|inventory| inventory != 0.0) && !mark_current {
@@ -978,6 +1035,7 @@ pub(crate) fn demo_snapshot() -> ThalexSnapshot {
         },
         account_received_ns: received_ns,
         account_received_wall_ns: WALL_NS,
+        account_requested_wall_ns: Some(WALL_NS - NS_PER_MS),
         orders_received_ns: 150 * NS_PER_MS,
         completed_received_ns: completed_ns,
         option_marks: BTreeMap::from([(CALL.into(), mark()), (PUT.into(), mark())]),
@@ -1264,6 +1322,77 @@ mod tests {
         assert_eq!(view["hedge"]["journal_status"], "error");
         assert!(view["hedge"]["worst_pnl"].is_null());
     }
+    #[test]
+    fn order_activity_expires_shadow_until_a_causally_newer_account_read() {
+        let mut state = DashboardState::demo(1_000);
+        let mut native = demo_snapshot();
+        let account = native.observation.account.clone();
+        let shadow = json!({"journal_status":"durable","receipt_sequence":1,"shadow_exit":{"stale":false,"publication_ms":1000,"fresh_for_ms":1000,"proposal":{"quantity":0.01}}});
+        state.episode_update(Some(account.clone()), shadow.clone());
+        assert_eq!(state.view(1000)["hedge"]["shadow_exit"]["stale"], false);
+        state
+            .on_order_activity(
+                &account,
+                &[json!({"instrument_name":"ETH-PERPETUAL"})],
+                false,
+                Some(native.account_received_wall_ns + 10),
+            )
+            .unwrap();
+        assert_eq!(state.view(1000)["hedge"]["shadow_exit"]["stale"], false);
+        state
+            .on_order_activity(
+                &account,
+                &[json!({"instrument_name":PERP_INSTRUMENT})],
+                false,
+                Some(native.account_received_wall_ns + 10),
+            )
+            .unwrap();
+        assert_eq!(state.view(1000)["hedge"]["shadow_exit"]["stale"], true);
+        native.account_requested_wall_ns = Some(native.account_received_wall_ns + 5);
+        native.account_received_wall_ns += 20;
+        native.observation.provenance.sequence = Some(2);
+        state.on_snapshot(&native, 1001, 1).unwrap();
+        state.episode_update(Some(account.clone()), shadow.clone());
+        assert_eq!(state.view(1001)["hedge"]["shadow_exit"]["stale"], true);
+        native.account_received_wall_ns += 6;
+        native.account_requested_wall_ns = Some(native.account_received_wall_ns - 1);
+        native.observation.provenance.sequence = Some(3);
+        state.on_snapshot(&native, 1002, 1).unwrap();
+        state.episode_update(Some(account), shadow);
+        assert_eq!(state.view(1002)["hedge"]["shadow_exit"]["stale"], false);
+    }
+
+    #[test]
+    fn option_fills_and_perpetual_combo_orders_expire_old_shadow_greeks() {
+        let native = demo_snapshot();
+        for row in [
+            json!({"instrument_name":"BTC-26MAR27-50000-C"}),
+            json!({"instrument_name":"BTC-26MAR27-PERPETUAL"}),
+            json!({"instrument_name":"COMBO","legs":[{"instrument_name":PERP_INSTRUMENT}]}),
+        ] {
+            let mut state = DashboardState::demo(1000);
+            let account = &native.observation.account;
+            state.episode_update(Some(account.clone()),json!({"journal_status":"durable","receipt_sequence":1,"shadow_exit":{"stale":false,"publication_ms":1000,"fresh_for_ms":1000,"clip":{"post_net_delta":0.5}}}));
+            if row["instrument_name"] == "BTC-26MAR27-50000-C" {
+                state
+                    .on_portfolio_activity(account, &row, Some(native.account_received_wall_ns + 1))
+                    .unwrap();
+            } else {
+                state
+                    .on_order_activity(
+                        account,
+                        &[row],
+                        false,
+                        Some(native.account_received_wall_ns + 1),
+                    )
+                    .unwrap();
+            }
+            let shadow = &state.view(1000)["hedge"]["shadow_exit"];
+            assert_eq!(shadow["stale"], true);
+            assert!(shadow["clip"].is_null());
+        }
+    }
+
     #[test]
     fn shadow_quotes_expire_without_new_revision_and_are_hidden_while_pending() {
         let mut state = DashboardState::demo(1_000);

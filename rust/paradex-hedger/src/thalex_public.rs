@@ -46,6 +46,7 @@ pub(crate) fn decode(raw: &str, missing: &mut usize) -> Result<Value, GapReason>
 
 #[derive(Deserialize)]
 struct TickerFrame<'a> {
+    channel_name: &'a str,
     #[serde(borrow)]
     notification: Ticker<'a>,
 }
@@ -60,9 +61,11 @@ struct Ticker<'a> {
 }
 
 pub(crate) fn top(raw: &str) -> Option<BookTop> {
-    let ticker = serde_json::from_str::<TickerFrame<'_>>(raw)
-        .ok()?
-        .notification;
+    let frame = serde_json::from_str::<TickerFrame<'_>>(raw).ok()?;
+    if frame.channel_name != CHANNEL {
+        return None;
+    }
+    let ticker = frame.notification;
     Some(BookTop {
         bid: level(ticker.best_bid_price, ticker.best_bid_amount)?,
         ask: level(ticker.best_ask_price, ticker.best_ask_amount)?,
@@ -127,5 +130,13 @@ mod tests {
         assert_eq!(exact_units("0.013500000000000000000001", 4), None);
         assert_eq!(exact_units("135e-4", 4), Some(135));
         assert_eq!(exact_units("593040e-1", 0), Some(59304));
+    }
+
+    #[test]
+    fn public_top_rejects_a_foreign_raw_channel() {
+        let frame = json!({"channel_name":"ticker.ETH-PERPETUAL.raw","notification":{
+            "best_bid_price":2000,"best_bid_amount":0.01,"best_ask_price":2001,
+            "best_ask_amount":0.01}});
+        assert!(top(&frame.to_string()).is_none());
     }
 }

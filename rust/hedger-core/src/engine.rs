@@ -469,6 +469,9 @@ impl Engine {
         if matches!(event.payload, Payload::Break) {
             source.count("interruptions");
             source.reset("capture_interruption");
+            if let Some(wall) = event.wall_ns {
+                source.range.interrupt_at(wall, "capture_interruption")?;
+            }
             return Ok(());
         }
         if let Some(ordinal) = event.ordinal {
@@ -722,5 +725,45 @@ mod tests {
         .unwrap();
         assert_eq!(first.config_version, same.config_version);
         assert_ne!(first.config_version, different.config_version);
+    }
+
+    #[test]
+    fn first_opening_trade_cannot_erase_a_gap_after_the_session_opened() {
+        const OPEN: u64 = 1_767_225_600 * NS;
+        for (gap_wall, expected) in [(OPEN - 1, None), (OPEN + 1, Some("capture_interruption"))] {
+            let mut engine = Engine::new(Config {
+                session_timezone: "UTC".into(),
+                range_start: "00:00".into(),
+                range_minutes: 1,
+                ..Config::default()
+            })
+            .unwrap();
+            engine
+                .observe(Event {
+                    wall_ns: Some(gap_wall),
+                    payload: Payload::Break,
+                    ..quote(1, 100.0)
+                })
+                .unwrap();
+            for (elapsed, receipt) in [(0, 2), (30 * NS, 30 * NS), (60 * NS, 60 * NS)] {
+                engine
+                    .observe(Event {
+                        wall_ns: Some(OPEN + receipt),
+                        session: Some("b".into()),
+                        payload: Payload::Trade {
+                            event_ns: OPEN + elapsed,
+                            price: 100.0,
+                            size: 1.0,
+                            side: 1,
+                            identity: elapsed.to_string(),
+                        },
+                        ..quote(receipt, 100.0)
+                    })
+                    .unwrap();
+            }
+            let snapshot = engine.snapshot(None).unwrap();
+            let range = &snapshot.sources[&Source::BinanceSpot].opening_range;
+            assert_eq!(range.reason.as_deref(), expected);
+        }
     }
 }

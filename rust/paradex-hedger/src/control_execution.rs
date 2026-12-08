@@ -229,10 +229,11 @@ mod unix {
     fn reconciled_reply(before: i64, ack: &Value, end: &Value) -> Option<ExecutionReply> {
         let filled = end["filled_base_nanos"].as_i64()?;
         let after = end["after_position_base_nanos"].as_i64()?;
+        let effective_amount = ack["order_amount_base_nanos"].as_i64()?;
         let order_id = ack["order_id"].as_str()?;
         if order_id.is_empty()
             || end["order_id"] != order_id
-            || ack["order_amount_base_nanos"] != COVER_BASE_NANOS
+            || !(1..=COVER_BASE_NANOS).contains(&effective_amount)
             || ack["remaining_base_nanos"] != 0
             || ack["filled_base_nanos"] != filled
             || after > 0
@@ -256,18 +257,16 @@ mod unix {
 
         let amount = format_btc(filled.unsigned_abs());
         let remaining = format_btc(after.unsigned_abs());
-        match (
-            end["status"].as_str()?,
-            ack["order_status"].as_str()?,
-            filled,
-        ) {
-            ("reconciled", "filled", COVER_BASE_NANOS) => Some(ExecutionReply::new(
+        match (end["status"].as_str()?, ack["order_status"].as_str()?) {
+            ("reconciled", "filled") if filled == effective_amount => Some(ExecutionReply::new(
                 "reconciled",
                 format!(
                     "Bought {amount} BTC on Thalex testnet. {remaining} BTC of your short remains."
                 ),
             )),
-            ("reconciled", "cancelled_partially_filled", 1..COVER_BASE_NANOS) => {
+            ("reconciled", "cancelled_partially_filled")
+                if (1..effective_amount).contains(&filled) =>
+            {
                 Some(ExecutionReply::new(
                     "reconciled",
                     format!(
@@ -275,7 +274,7 @@ mod unix {
                     ),
                 ))
             }
-            ("cancelled_no_fill", "cancelled", 0) => Some(ExecutionReply::new(
+            ("cancelled_no_fill", "cancelled") if filled == 0 => Some(ExecutionReply::new(
                 "cancelled_no_fill",
                 format!(
                     "The Thalex testnet order was canceled without a fill. {remaining} BTC of your short remains."
@@ -425,6 +424,19 @@ mod unix {
             assert!(reply.message.contains("Bought 0.006 BTC"));
             assert!(reply.message.contains("0.004 BTC of your short remains"));
             assert!(!reply.message.contains("private-"));
+        }
+
+        #[test]
+        fn reports_a_reconciled_fill_of_a_venue_reduced_order_amount() {
+            let temp = TempDirectory::new();
+            let reply = temp.execute(ID, |receipt| {
+                let mut records = reconciled("reconciled", "filled", 6_000_000);
+                records[1]["acknowledgement"]["order_amount_base_nanos"] = json!(6_000_000);
+                write_receipt(receipt, &records);
+                Ok(())
+            });
+            assert_eq!(reply.status, "reconciled");
+            assert!(reply.message.contains("Bought 0.006 BTC"));
         }
 
         #[test]

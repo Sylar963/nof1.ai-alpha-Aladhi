@@ -102,7 +102,8 @@ It is separate from the current episode and the venue's account-wide P&L. The
 result stays unavailable when closed-episode history or fees are incomplete.
 
 While fills await reconciliation, up to three replies showing the prior position
-can be deferred within 15 seconds of the first pending fill. This handles account
+or a time-compatible prefix of pending fills can be deferred within 15 seconds
+of the first pending fill. This handles account
 reply latency without advancing current valuation. An unexpected position or a
 persistent mismatch still invalidates the episode.
 
@@ -178,11 +179,14 @@ native lot fragmentation, the published minimum fee and a conservative rounding
 allowance. The 22 bps cap measures worst swept outright ask versus the visible
 best outright ask; it is not a future market-fill guarantee.
 
-Episode funding uses scoped native realized and unrealized funding counters,
-with a flat baseline and both funding receipts preceding the episode. An omitted
-flat portfolio row is usable only with explicit zero position and all zero native
-unrealized P&L components. Funding remains unknown across a gap, absent source,
-position mismatch, mid-episode startup or the 08:00 UTC settlement boundary.
+Scoped native realized and unrealized funding counters are retained at exact
+precision. Episode totals require both components to describe the same observation;
+matching position sizes on separate RPC reads do not prove that. The current
+active Thalex RPC pair therefore leaves episode funding unverified and suppresses
+funded exit proposals. An explicit zero-accrual flat breakdown can establish an
+atomic baseline, including an omitted flat portfolio row. Funding also remains
+unknown across a gap, absent source, position mismatch, mid-episode startup or
+the 08:00 UTC settlement boundary.
 Account-wide funding and unknown amounts are never substituted as zero.
 
 Every advisor proposal remains `shadow_only` with orders disabled. Certified fill
