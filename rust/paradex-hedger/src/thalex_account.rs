@@ -998,10 +998,13 @@ fn parse_metrics(value: &Value) -> Result<AccountMetrics, ThalexPrivateError> {
     if !value.is_object() {
         return Err(ThalexPrivateError::Protocol(method.name()));
     }
+    // Thalex's native account balance is `margin`: collateral plus unsettled P&L.
+    // https://thalex.com/trading-information/portfolio-margin
+    let margin_balance = optional_number(value, "margin", method)?;
     Ok(AccountMetrics {
         currency: "USD".to_owned(),
-        equity: optional_number(value, "equity", method)?,
-        margin_equity: optional_number(value, "margin", method)?,
+        equity: margin_balance,
+        margin_equity: margin_balance,
         collateral: optional_number(value, "cash_collateral", method)?,
         available_margin: optional_number(value, "remaining_margin", method)?,
         required_margin: optional_number(value, "required_margin", method)?,
@@ -1479,7 +1482,37 @@ mod tests {
     }
 
     #[test]
-    fn account_metrics_preserve_missing_values_and_distinguish_margin_equity() {
+    fn account_equity_uses_thalex_native_margin_balance() {
+        // Thalex has no `equity` field: margin is collateral plus unsettled P&L.
+        let metrics = parse_metrics(&json!({
+            "margin": "1013.25", "cash_collateral": "1000", "unrealised_pnl": "13.25",
+            "remaining_margin": "913.25", "required_margin": "100"
+        }))
+        .unwrap();
+        assert_eq!(metrics.equity, Some(1013.25));
+        assert_eq!(metrics.margin_equity, metrics.equity);
+        assert_eq!(metrics.adjusted_equity, None);
+    }
+
+    #[test]
+    fn native_equity_preserves_zero_negative_and_missing_balances() {
+        for balance in [0.0, -25.0] {
+            assert_eq!(
+                parse_metrics(&json!({"margin":balance})).unwrap().equity,
+                Some(balance)
+            );
+        }
+        // Collateral or P&L alone must not invent a margin balance.
+        assert_eq!(
+            parse_metrics(&json!({"cash_collateral":1000,"unrealised_pnl":50}))
+                .unwrap()
+                .equity,
+            None
+        );
+    }
+
+    #[test]
+    fn account_metrics_preserve_missing_values_and_native_margin_balance() {
         let metrics = parse_metrics(&json!({
             "margin": 1_000.0, "cash_collateral": 950.0, "remaining_margin": -20.0,
             "unrealised_pnl": 50.0, "session_fees": 0.0
@@ -1487,7 +1520,7 @@ mod tests {
         .unwrap();
         assert_eq!(metrics.margin_equity, Some(1_000.0));
         assert_eq!(metrics.available_margin, Some(-20.0));
-        assert_eq!(metrics.equity, None);
+        assert_eq!(metrics.equity, Some(1_000.0));
         assert_eq!(metrics.adjusted_equity, None);
         assert_eq!(metrics.realized_pnl, None);
         assert_eq!(metrics.unrealized_pnl, Some(50.0));

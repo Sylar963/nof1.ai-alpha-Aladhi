@@ -3,6 +3,8 @@
 const UNAVAILABLE = 'Unavailable';
 const POLL_INTERVAL_MS = 1000;
 const REQUEST_TIMEOUT_MS = 4000;
+const COMMAND_LOOKUP_ATTEMPTS = 3;
+const COMMAND_HISTORY_LIMIT = 8;
 const MAX_REVISION = 18446744073709551615n;
 const numberFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 6 });
 const moneyFormat = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
@@ -57,6 +59,16 @@ const journalBadges = {
 const readinessBadges = {
   pass: ['Pass', 'green'], waiting: ['Waiting', 'amber'], blocked: ['Blocked', 'red'],
 };
+const commandBadges = {
+  sending: ['Submitting', 'amber'], checking: ['Checking status', 'amber'],
+  queued: ['Queued', 'amber'], running: ['Running', 'amber'],
+  done: ['Done', 'green'], filled: ['Filled', 'green'], reconciled: ['Reconciled', 'green'],
+  not_sent: ['Not sent', 'amber'], not_filled: ['Not filled', 'amber'],
+  cancelled_no_fill: ['Cancelled · No fill', 'amber'],
+  partially_filled: ['Partially filled', 'amber'], unknown: ['Uncertain', 'amber'],
+  rejected: ['Rejected', 'red'], failed: ['Failed', 'red'], unsupported: ['Unsupported', 'red'],
+};
+const commandSections = new Set(['account-feed', 'positions-title', 'greeks-title', 'activity-title', 'hedge-title']);
 const greekSources = {
   linear_perpetual: 'Linear perpetual',
   venue_and_calculated_forward_black76: 'Venue + Black ’76',
@@ -145,6 +157,16 @@ function feedAfterFailure(hasSnapshot) {
   return hasSnapshot ? 'stale' : 'disconnected';
 }
 
+function hasValidControlState(snapshot) {
+  const control = snapshot.control;
+  if (snapshot.automatic_orders_enabled !== false || !textValue(control?.token) ||
+      typeof control.cover_available !== 'boolean' ||
+      (control.reason !== null && typeof control.reason !== 'string')) return false;
+
+  if (snapshot.mode === 'read_only') return snapshot.orders_enabled === false && control.cover_available === false;
+  return snapshot.mode === 'manual_testnet' && snapshot.demo !== true && snapshot.orders_enabled === true;
+}
+
 function parseSnapshot(body) {
   // The parse context preserves server revision integers larger than Number can represent.
   const snapshot = JSON.parse(body, (key, value, context) => {
@@ -152,7 +174,7 @@ function parseSnapshot(body) {
     if (Number.isSafeInteger(value)) return BigInt(value);
     return /^\d+$/.test(context?.source ?? '') ? BigInt(context.source) : value;
   });
-  if (!snapshot || snapshot.schema_version !== 1 || snapshot.mode !== 'read_only' || snapshot.orders_enabled !== false ||
+  if (!snapshot || snapshot.schema_version !== 1 || !hasValidControlState(snapshot) ||
       !textValue(snapshot.instance_id) || typeof snapshot.revision !== 'bigint' || snapshot.revision > MAX_REVISION) {
     throw new Error('The dashboard received an unsupported snapshot.');
   }
@@ -173,6 +195,128 @@ function makeNode(parent, tag, className = '', content = '') {
   setText(element, content);
   parent.append(element);
   return element;
+}
+
+async function readCommandResult(path, id, options) {
+  try {
+    const response = await fetch(path, {
+      ...options,
+      cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    const result = await response.json();
+    if (result?.id === id && textValue(result.status) && typeof result.message === 'string' &&
+        typeof result.is_order === 'boolean' && (result.section === null || typeof result.section === 'string')) return result;
+  } catch {
+    // A lost response does not tell us whether the server accepted the command.
+  }
+  return null;
+}
+
+async function runCommand(command, id, token, onProgress, wait = () => new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))) {
+  const path = '/api/live/commands';
+  const headers = { 'X-Control-Token': token };
+  let result = await readCommandResult(path, id, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ command, request_id: id }),
+  });
+  let failedLookups = 0;
+  while (!result || result.status === 'queued' || result.status === 'running') {
+    onProgress(result ?? { status: 'checking', message: 'Looking up the original request.' });
+    await wait();
+    result = await readCommandResult(`${path}/${encodeURIComponent(id)}`, id, { headers });
+    if (result) failedLookups = 0;
+    else if (++failedLookups === COMMAND_LOOKUP_ATTEMPTS) {
+      return { status: 'unknown', message: 'The dashboard could not verify the command outcome.' };
+    }
+  }
+  return result;
+}
+
+function startCommandDesk(doc) {
+  const byId = (id) => doc.getElementById(id);
+  const form = byId('command-form');
+  const input = byId('command-input');
+  const run = byId('command-run');
+  const examples = byId('command-examples');
+  const history = byId('command-history-list');
+  const resultStatus = byId('command-result-status');
+  const resultMessage = byId('command-result-message');
+  const canCreateId = typeof globalThis.crypto?.randomUUID === 'function';
+  let control = null;
+  let busy = false;
+
+  function updateInputs() {
+    run.disabled = busy || !control || !canCreateId || !textValue(input.value);
+    if (input.readOnly !== busy) input.readOnly = busy;
+    for (const chip of examples.querySelectorAll('button')) {
+      chip.disabled = busy || (chip.id === 'cover-example' && control?.cover_available !== true);
+    }
+  }
+
+  function showProgress(result) {
+    setBadge(resultStatus, badgeFor(commandBadges, result.status));
+    setOptionalText(resultMessage, result.message);
+  }
+
+  function showOutcome(command, result) {
+    const message = result.status === 'unknown' ? `${result.message} Check the venue before retrying.` : result.message;
+    showProgress({ ...result, message });
+    const row = doc.createElement('li');
+    setBadge(makeNode(row, 'span', 'badge'), badgeFor(commandBadges, result.status));
+    makeNode(row, 'strong', '', command);
+    makeNode(row, 'p', '', message);
+    history.prepend(row);
+    if (history.children.length > COMMAND_HISTORY_LIMIT) history.lastElementChild.remove();
+    byId('command-history').hidden = false;
+    if (result.status === 'done' && result.is_order === false && commandSections.has(result.section)) {
+      const section = byId(result.section);
+      section.scrollIntoView({ block: 'start' });
+      section.focus({ preventScroll: true });
+    }
+  }
+
+  input.addEventListener('input', updateInputs);
+  examples.addEventListener('click', (event) => {
+    const command = event.target.dataset?.command;
+    if (!command || event.target.disabled) return;
+    input.value = command;
+    input.focus();
+    updateInputs();
+  });
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const command = textValue(input.value);
+    if (run.disabled || !command) return;
+    const id = globalThis.crypto.randomUUID();
+    const token = control.token;
+    busy = true;
+    input.value = '';
+    updateInputs();
+    showProgress({ status: 'sending', message: 'Submitting command.' });
+    try {
+      showOutcome(command, await runCommand(command, id, token, showProgress));
+    } finally {
+      busy = false;
+      updateInputs();
+    }
+  });
+
+  return function updateCommandDesk(snapshot, transportError = '') {
+    control = transportError ? null : snapshot?.control ?? null;
+    const manual = !transportError && snapshot?.mode === 'manual_testnet';
+    const mode = snapshot?.demo === true ? 'Thalex testnet · Demo · Read only' :
+      manual ? 'Manual testnet control · Auto off' : 'Thalex testnet · Read only';
+    setText(byId('dashboard-mode'), mode);
+    const coverAvailable = control?.cover_available === true;
+    setBadge(byId('cover-availability'), coverAvailable ? ['Cover available', 'green'] : ['Cover unavailable', 'neutral']);
+    const reason = !canCreateId ? 'This browser cannot generate command request IDs.' :
+      transportError ? 'Waiting for a fresh dashboard connection.' : textValue(control?.reason);
+    setOptionalText(byId('cover-reason'), reason);
+    updateInputs();
+  };
 }
 
 function numberCell(row, fields) {
@@ -340,9 +484,11 @@ function startDashboard(doc) {
   const value = (id, input, kind, signed) => setValue(byId(id), input, kind, signed);
   const badge = (id, data) => setBadge(byId(id), data);
   const optional = (id, text) => setOptionalText(byId(id), text);
+  const updateCommandDesk = startCommandDesk(doc);
   let latest = null;
 
   function paintHealth(snapshot, transportError = '') {
+    updateCommandDesk(snapshot, transportError);
     const connection = snapshot?.connection;
     const accountFeed = transportError ? feedAfterFailure(Boolean(snapshot)) : connection?.account;
     const activityFeed = transportError ? feedAfterFailure(Boolean(snapshot)) : connection?.activity;
@@ -499,6 +645,12 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
       return doc;
     }
 
+    const snapshotFixture = {
+      schema_version: 1, instance_id: 'test-run', mode: 'read_only', orders_enabled: false,
+      automatic_orders_enabled: false, control: { token: 'test-token', cover_available: false, reason: null },
+      revision: 0, connection: {}, summary: {}, greeks: {}, hedge: {}, positions: [], activity: [], readiness: [],
+    };
+
     function shadowTestSnapshot(shadow) {
       return {
         connection: { account: 'live', activity: 'live' },
@@ -623,13 +775,13 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
     });
 
     test('state ordering preserves exact u64 revisions and accepts equal revisions for age updates', () => {
-      const projection = '{"schema_version":1,"instance_id":"test-run","mode":"read_only","orders_enabled":false,"connection":{},"summary":{},"greeks":{},"hedge":{},"positions":[],"activity":[],"readiness":[],"revision":';
-      assert.equal(parseSnapshot(`${projection}0}`).revision, 0n);
-      assert.equal(parseSnapshot(`${projection}${MAX_REVISION}}`).revision, MAX_REVISION);
-      assert.throws(() => parseSnapshot(`${projection}${MAX_REVISION + 1n}}`), /unsupported/);
-      assert.throws(() => parseSnapshot(`${projection.replace('test-run', '')}0}`), /unsupported/);
-      const latest = parseSnapshot(`${projection}${MAX_REVISION}}`);
-      const older = parseSnapshot(`${projection}${MAX_REVISION - 1n}}`);
+      const snapshotAt = (revision) => JSON.stringify(snapshotFixture).replace('"revision":0', `"revision":${revision}`);
+      assert.equal(parseSnapshot(snapshotAt(0)).revision, 0n);
+      assert.equal(parseSnapshot(snapshotAt(MAX_REVISION)).revision, MAX_REVISION);
+      assert.throws(() => parseSnapshot(snapshotAt(MAX_REVISION + 1n)), /unsupported/);
+      assert.throws(() => parseSnapshot(snapshotAt(0).replace('test-run', '')), /unsupported/);
+      const latest = parseSnapshot(snapshotAt(MAX_REVISION));
+      const older = parseSnapshot(snapshotAt(MAX_REVISION - 1n));
       assert.equal(acceptsSnapshot(null, older), true);
       assert.equal(acceptsSnapshot(latest, older), false);
       assert.equal(acceptsSnapshot(latest, latest), true);
@@ -641,6 +793,70 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
       const restarted = { instance_id: 'restarted', revision: 0n };
       assert.equal(acceptsSnapshot(latest, restarted), true);
       assert.equal(acceptsSnapshot({ ...restarted, revision: 1n }, restarted), false);
+    });
+
+    test('manual and read-only states preserve the automatic-order and demo invariants', () => {
+      const manual = {
+        ...snapshotFixture,
+        mode: 'manual_testnet',
+        orders_enabled: true,
+        control: { ...snapshotFixture.control, cover_available: true },
+        hedge: { shadow_exit: { orders_enabled: false } },
+      };
+      const parse = (snapshot) => parseSnapshot(JSON.stringify(snapshot));
+      assert.equal(parse(manual).hedge.shadow_exit.orders_enabled, false);
+      assert.equal(parse({ ...snapshotFixture, demo: true }).control.cover_available, false);
+      for (const snapshot of [
+        { ...manual, demo: true },
+        { ...manual, orders_enabled: false },
+        { ...manual, automatic_orders_enabled: true },
+        { ...manual, control: { ...manual.control, token: '' } },
+        { ...snapshotFixture, orders_enabled: true },
+        { ...snapshotFixture, control: manual.control },
+      ]) assert.throws(() => parse(snapshot), /unsupported/);
+    });
+
+    test('command progress uses a single POST followed by lookups of the same ID', async (context) => {
+      const id = 'b3a38dca-ee21-46dc-99b6-b21ee6721a9f';
+      const statuses = ['queued', 'running', 'filled'];
+      const progress = [];
+      const calls = [];
+      context.mock.method(globalThis, 'fetch', async (path, options) => {
+        calls.push([path, options]);
+        return { json: async () => ({ id, status: statuses.shift(), message: 'Receipt', is_order: true, section: null }) };
+      });
+      const receipt = await runCommand('cover 0.01 BTC', id, 'test-token', (result) => progress.push(result.status), async () => {});
+      assert.equal(receipt.status, 'filled');
+      assert.deepEqual(progress, ['queued', 'running']);
+      assert.deepEqual(calls.map(([path]) => path), ['/api/live/commands', `/api/live/commands/${id}`, `/api/live/commands/${id}`]);
+      assert.deepEqual(calls.map(([, options]) => options.method ?? 'GET'), ['POST', 'GET', 'GET']);
+      assert.deepEqual(JSON.parse(calls[0][1].body), { command: 'cover 0.01 BTC', request_id: id });
+      assert.ok(calls.every(([, options]) => options.headers['X-Control-Token'] === 'test-token'));
+    });
+
+    test('an ambiguous submission recovers its receipt without sending another POST', async (context) => {
+      const id = '73bfbf25-0cbe-4158-9d3e-bb03d160eab3';
+      const progress = [];
+      let lookups = 0;
+      const fetchMock = context.mock.method(globalThis, 'fetch', async (path, options) => {
+        if (options.method === 'POST') throw new DOMException('Timed out', 'TimeoutError');
+        assert.equal(path, `/api/live/commands/${id}`);
+        lookups++;
+        return { json: async () => lookups === 1 ? null : { id, status: 'not_filled', message: 'No fill', is_order: true, section: null } };
+      });
+      const receipt = await runCommand('cover 0.01 BTC', id, 'test-token', (result) => progress.push(result.status), async () => {});
+      assert.equal(receipt.status, 'not_filled');
+      assert.deepEqual(progress, ['checking', 'checking']);
+      assert.equal(fetchMock.mock.calls.filter((call) => call.arguments[1].method === 'POST').length, 1);
+    });
+
+    test('a missing receipt stays uncertain and request lookups stay bounded', async (context) => {
+      const id = '18eae5bc-3c33-4ea2-8214-464b2b893260';
+      const fetchMock = context.mock.method(globalThis, 'fetch', async () => ({ json: async () => null }));
+      const receipt = await runCommand('cover 0.01 BTC', id, 'test-token', () => {}, async () => {});
+      assert.equal(receipt.status, 'unknown');
+      assert.equal(fetchMock.mock.calls.length, 1 + COMMAND_LOOKUP_ATTEMPTS);
+      assert.ok(fetchMock.mock.calls.slice(1).every((call) => call.arguments[0] === `/api/live/commands/${id}`));
     });
   }
 }

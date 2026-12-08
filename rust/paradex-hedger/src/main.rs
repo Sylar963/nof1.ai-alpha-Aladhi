@@ -1,4 +1,4 @@
-//! Rust capture/replay, read-only account dashboard, and explicit one-shot testnet cover.
+//! Rust capture/replay, account dashboard, and explicit manual testnet cover.
 
 mod account_cli;
 mod account_profit;
@@ -8,6 +8,9 @@ mod binance_rest;
 mod binance_shadow;
 mod capture;
 mod capture_writer;
+mod control_commands;
+mod control_execution;
+mod dashboard_control;
 mod dashboard_server;
 mod dashboard_state;
 mod decimal;

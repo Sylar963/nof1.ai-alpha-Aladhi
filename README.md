@@ -5,10 +5,10 @@
 > project** and retained for compatibility and future removal. They do not launch
 > the new Rust hedger. Use [Rust runtime and launch instructions](rust/README.md)
 > and the [canonical migration design](docs/superpowers/specs/2026-11-30-paradex-rust-backend-design.md).
-> Launch the read-only Thalex testnet dashboard with `./run-bot.sh`.
-> It serves the browser directly from Rust; the dashboard remains read-only.
-> A separate explicit `testnet-cover-once` command tests one fixed reduce-only
-> market buy against an existing testnet short; see the Rust instructions.
+> Launch the Thalex testnet dashboard with `./run-bot.sh`.
+> Its command bar accepts `show portfolio`, `show pnl`, and `cover 0.01 BTC`.
+> Cover buys back an existing testnet short with a fixed reduce-only market order;
+> automatic trading stays off. Demo cannot trade. See the Rust instructions.
 > The features and installation instructions below describe the legacy application.
 > See the [NiceGUI removal inventory](src/gui/DEPRECATED_NICEGUI.md).
 

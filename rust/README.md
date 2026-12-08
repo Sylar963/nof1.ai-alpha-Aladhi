@@ -3,9 +3,9 @@
 This workspace implements offline measurement and the first read-only public
 feed capture slice of the Rust migration, plus a shadow-only short-hedge profit
 observer. Explicit account commands can load Thalex testnet credentials for
-read-only access. The separate `testnet-cover-once` command can submit one fixed
-reduce-only testnet market buy; the browser never submits orders. The executable
-has no Python FFI or LLM dependency. The read-only live browser dashboard is served by Rust; existing replay assets
+read-only access. The dashboard command bar and `testnet-cover-once` command can
+submit one explicitly requested, fixed reduce-only testnet market buy. The executable
+has no Python FFI or LLM dependency. The live browser dashboard is served by Rust; existing replay assets
 and running Python collectors remain separate.
 
 ## Launch the live dashboard
@@ -33,7 +33,7 @@ an error status so configuration can be corrected before restarting.
 ./run-bot.sh --demo                         # explicitly synthetic offline preview
 ./run-bot.sh --no-open                      # print URL without opening a browser
 ./run-bot.sh --env-file /absolute/config.env --listen 127.0.0.1:8788
-./run-bot.sh --no-open --duration 30         # bounded read-only connection check
+./run-bot.sh --no-open --duration 30         # bounded connection check; no order without a command
 ```
 
 The server binds only to a loopback address. Open the exact printed URL (the
@@ -42,17 +42,48 @@ CLI; `--poll-ms` accepts 1000–60000 ms and defaults to 2000 ms. The browser po
 `GET /api/live/state` once per second; full account reads run on a separate task
 and private trade/order activity uses an independent authenticated WebSocket.
 These polling intervals are observation cadence, not execution latency claims.
-Ctrl-C stops the observer without changing venue orders or positions.
+Ctrl-C stops observation; it does not undo an already submitted order.
 
 The dashboard shows equity, margin, native P&L, backend-computed portfolio and
 position Greeks, recent fills, data freshness, hedge inventory, and readiness.
+For Thalex, equity uses the native `margin` balance (collateral plus unsettled
+P&L), as defined in [Thalex's margin documentation](https://thalex.com/trading-information/portfolio-margin).
+It remains distinct from available margin and cash-flow-adjusted equity.
 Native and calculated Black ’76 Greeks are labeled. Unknown amounts stay
 unavailable; stale observations are retained and labeled. Activity is bounded
 to the latest 200 distinct native trade identities and merged across stream and
 history. A new server instance resets browser revision ordering safely.
 
-**This is an observer.** There are no order routes or trading controls. A live
-activity connection does not certify a complete fill watermark. Fills without
+**Automatic trading is off.** The command bar supports these whole phrases:
+
+| Command | Action |
+| --- | --- |
+| `help` | List supported commands |
+| `status` | Show connection status |
+| `show portfolio` / `show positions` | Navigate to current positions |
+| `show greeks` | Navigate to portfolio Greeks |
+| `show trades` | Navigate to recent activity |
+| `show hedge` / `show pnl` | Navigate to hedge accounting |
+| `cover 0.01 BTC` / `buy back 0.01 BTC` | Request one fixed testnet short reduction |
+
+Type a command and press **Run** or Enter. Example buttons only fill the input.
+Read commands navigate the existing backend data. Cover reuses the one-shot
+execution checks below and requires a valid explicit `--env-file` (supplied by
+the launcher). The parser is deterministic Rust: no model call, model cost, shell
+execution, or inferred trading intent. Unsupported quantities and ambiguous
+instructions are rejected. Demo supports read commands only.
+Commands reuse the dashboard's loaded credentials; changing keys or accounts in
+`.env` requires restarting the dashboard.
+
+The command API requires the bound Host, same browser Origin on POST, and a
+per-instance token. The browser polls the original request ID after a lost reply;
+it never retries an order submission automatically. Existing private receipts
+prevent resubmission of the same cover ID. Receipts are stored automatically in
+`testnet-orders/` beside the episode journal, in a 0700 directory with 0600 files.
+An unknown outcome blocks further covers in that server instance; check the venue
+before restarting. Read requests and IDs are retained only in bounded memory.
+
+A live activity connection does not certify a complete fill watermark. Fills without
 verified ownership remain `unknown`; the UI does not infer that every non-bot
 fill was manual.
 
@@ -161,7 +192,8 @@ order and is not presented as margin after a filled buyback.
 
 ## One-shot Thalex testnet cover
 
-The operator-initiated execution test is a separate command:
+The usual control is `cover 0.01 BTC` in the dashboard command bar. The equivalent
+operator-initiated CLI execution test is:
 
 ```bash
 rust/target/release/paradex-hedger testnet-cover-once \
@@ -187,7 +219,7 @@ The preflight 22 bps sweep threshold does not impose a hard market execution
 price; Thalex's market collar protects the submitted market order. This manual
 operator-sized test does not assess profitability or post-fill portfolio margin,
 and does not arm automated advisor execution. The trader still controls entries.
-The read-only dashboard observes resulting venue facts; uncorrelated fill origins
+The dashboard observes resulting venue facts; uncorrelated fill origins
 remain unknown rather than being guessed from a label.
 
 ## Architecture
@@ -332,7 +364,8 @@ rust/target/release/paradex-hedger account-watch \
 ```
 
 This records account observations, fills and Greek diagnostics. It cannot place
-profit-taking orders. The Rust browser dashboard remains read-only. `./run-desktop.sh` launches the legacy Python/NiceGUI application;
+profit-taking orders. The Rust browser dashboard has the explicit manual testnet
+cover described above. `./run-desktop.sh` launches the legacy Python/NiceGUI application;
 that application and launcher are **DEPRECATED for this project** and marked for
 future trimming in [the removal inventory](../src/gui/DEPRECATED_NICEGUI.md).
 Its Start action does not launch this Rust observer. Browser replay remains

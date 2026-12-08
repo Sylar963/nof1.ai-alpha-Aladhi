@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Canonical Rust observer + browser dashboard launcher. Never sources .env.
+# Canonical Rust dashboard + manual testnet controls. Never sources .env.
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -x "$ROOT_DIR/rust/.toolchain/cargo/bin/cargo" ]]; then

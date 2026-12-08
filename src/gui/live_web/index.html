@@ -15,13 +15,13 @@
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
         <div>
           <h1>Hedge Desk</h1>
-          <p>Thalex testnet <span aria-hidden="true">·</span> Read only</p>
+          <p id="dashboard-mode">Thalex testnet · Read only</p>
         </div>
       </div>
       <div class="feeds" aria-label="Connection health">
         <div class="feed">
           <span class="feed-name">Account feed</span>
-          <span id="account-feed" class="badge" data-tone="amber" role="status">Connecting</span>
+          <span id="account-feed" class="badge" data-tone="amber" role="status" tabindex="-1">Connecting</span>
         </div>
         <div class="feed">
           <span class="feed-name">Activity feed</span>
@@ -39,6 +39,38 @@
     <p id="demo-banner" class="demo-banner" role="status" hidden><strong>Demo</strong> <span>Synthetic data</span></p>
     <p id="connection-note" class="connection-note" role="status" hidden></p>
 
+    <section class="panel command-panel" aria-labelledby="command-title">
+      <div class="panel-heading">
+        <h2 id="command-title">Command desk</h2>
+        <span id="cover-availability" class="badge" data-tone="neutral">Cover unavailable</span>
+      </div>
+      <div class="command-body">
+        <p id="command-scope" class="command-note">Thalex testnet. Cover buys back up to 0.01 BTC reduce-only. Entries stay manual. Automatic orders are off.</p>
+        <form id="command-form" class="command-form">
+          <label class="visually-hidden" for="command-input">Type a command</label>
+          <input id="command-input" type="text" placeholder="Type a command" aria-describedby="command-scope cover-reason" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+          <button id="command-run" type="submit" disabled>Run</button>
+        </form>
+        <div id="command-examples" class="command-examples" role="group" aria-label="Fill in a command">
+          <button type="button" data-command="show portfolio">show portfolio</button>
+          <button type="button" data-command="show greeks">show greeks</button>
+          <button type="button" data-command="show trades">show trades</button>
+          <button type="button" data-command="show hedge">show hedge</button>
+          <button type="button" data-command="help">help</button>
+          <button id="cover-example" type="button" data-command="cover 0.01 BTC" disabled>cover 0.01 BTC</button>
+        </div>
+        <p id="cover-reason" class="command-note" hidden></p>
+        <div id="command-result" class="command-result" role="status" aria-atomic="true">
+          <span id="command-result-status" class="badge" hidden></span>
+          <p id="command-result-message" hidden></p>
+        </div>
+        <details id="command-history" class="command-history" hidden>
+          <summary>Recent commands</summary>
+          <ol id="command-history-list"></ol>
+        </details>
+      </div>
+    </section>
+
     <section class="panel account-panel" aria-labelledby="account-title">
       <div class="panel-heading">
         <div class="heading-group">
@@ -51,7 +83,7 @@
         </div>
       </div>
       <dl class="key-metrics">
-        <div class="metric"><dt>Equity</dt><dd id="equity" class="unavailable">Unavailable</dd></div>
+        <div class="metric"><dt title="Thalex margin balance: collateral plus unsettled P&amp;L">Equity</dt><dd id="equity" class="unavailable">Unavailable</dd></div>
         <div class="metric"><dt>Unrealized P&amp;L</dt><dd id="unrealized-pnl" class="unavailable">Unavailable</dd></div>
         <div class="metric"><dt>Realized P&amp;L</dt><dd id="realized-pnl" class="unavailable">Unavailable</dd></div>
         <div class="metric"><dt>Margin utilization</dt><dd id="margin-utilization" class="unavailable">Unavailable</dd></div>
@@ -68,7 +100,7 @@
     <section class="panel greeks-panel" aria-labelledby="greeks-title">
       <div class="panel-heading">
         <div class="heading-group">
-          <h2 id="greeks-title">Portfolio Greeks</h2>
+          <h2 id="greeks-title" tabindex="-1">Portfolio Greeks</h2>
           <span id="greek-source" class="heading-detail" hidden></span>
         </div>
         <div class="heading-group">
@@ -92,7 +124,7 @@
         <section class="panel positions-panel" aria-labelledby="positions-title">
           <div class="panel-heading">
             <div class="heading-group">
-              <h2 id="positions-title">Positions</h2>
+              <h2 id="positions-title" tabindex="-1">Positions</h2>
               <span id="positions-count" class="count" hidden></span>
             </div>
             <span id="positions-state" class="badge" hidden></span>
@@ -188,7 +220,7 @@
         <section class="panel activity-panel" aria-labelledby="activity-title">
           <div class="panel-heading">
             <div class="heading-group">
-              <h2 id="activity-title">Recent activity</h2>
+              <h2 id="activity-title" tabindex="-1">Recent activity</h2>
               <span id="activity-count" class="count" hidden></span>
             </div>
             <span id="activity-state" class="badge" hidden></span>
@@ -233,7 +265,7 @@
 
         <section class="panel hedge-panel" aria-labelledby="hedge-title">
           <div class="panel-heading">
-            <h2 id="hedge-title">Current hedge episode</h2>
+            <h2 id="hedge-title" tabindex="-1">Current hedge episode</h2>
             <div class="heading-group">
               <span id="hedge-freshness" class="badge" hidden></span>
               <span id="hedge-state" class="badge" data-tone="neutral">Unavailable</span>

@@ -46,12 +46,21 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> crate::Result<()> {
     let (env_file, output) = parse_args(args)?;
     require_new_receipt(&output)?;
     let credentials = ThalexCredentials::load(Some(&env_file))?;
+    run_with_credentials(&credentials, &output)
+}
+
+/// Reuses the dashboard's loaded identity so editing dotenv cannot switch accounts.
+pub(crate) fn run_with_credentials(
+    credentials: &ThalexCredentials,
+    output: &Path,
+) -> crate::Result<()> {
+    require_new_receipt(output)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            let (mut session, account) = Session::connect(&credentials).await?;
-            cover(&mut session, &account, &output).await
+            let (mut session, account) = Session::connect(credentials).await?;
+            cover(&mut session, &account, output).await
         })
 }
 

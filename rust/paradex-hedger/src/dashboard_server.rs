@@ -1,4 +1,4 @@
-//! Loopback-only read-only HTTP dashboard and observer lifecycle.
+//! Loopback dashboard, account observation, and explicit manual testnet controls.
 
 use std::ffi::OsString;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -19,6 +19,7 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::dashboard_control::Controls;
 use crate::dashboard_state::{ActivityRow, ActivitySource, ConnectionStatus, DashboardState};
 use crate::episode_runtime::{self, EpisodeSink};
 use crate::thalex_account::{
@@ -26,7 +27,7 @@ use crate::thalex_account::{
 };
 use crate::thalex_activity::{self, ActivityEvent, EmitError};
 
-const HELP: &str = "Usage: paradex-hedger serve [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--demo] [--no-open] [--duration N] [--episode-journal FILE] [--shadow-taker-fee-bps N]\nRead-only Thalex testnet dashboard. No order routes. Bind address must be loopback.";
+const HELP: &str = "Usage: paradex-hedger serve [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--demo] [--no-open] [--duration N] [--episode-journal FILE] [--shadow-taker-fee-bps N]\nThalex testnet dashboard with explicit manual commands. With a valid --env-file, cover 0.01 BTC submits one reduce-only market buy. Automatic trading stays off. Demo cannot trade. Bind address must be loopback.";
 const INDEX: &str = include_str!("../../../src/gui/live_web/index.html");
 const SCRIPT: &str = include_str!("../../../src/gui/live_web/app.js");
 const STYLE: &str = include_str!("../../../src/gui/live_web/style.css");
@@ -132,6 +133,7 @@ struct Service {
     authority: String,
     instance_id: String,
     demo: bool,
+    controls: Controls,
 }
 
 impl Service {
@@ -147,6 +149,20 @@ async fn serve(options: Options) -> crate::Result<()> {
     SystemRandom::new()
         .fill(&mut instance_bytes)
         .map_err(|_| "Could not initialize dashboard instance")?;
+    let credentials = if options.demo {
+        None
+    } else {
+        Some(ThalexCredentials::load(options.env_file.as_deref()).map(Arc::new))
+    };
+    let control_credentials = options
+        .env_file
+        .as_ref()
+        .and_then(|_| credentials.as_ref()?.as_ref().ok().cloned());
+    let receipts_dir = options
+        .episode_journal
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("testnet-orders");
     let service = Service {
         store: Arc::new(Mutex::new(if options.demo {
             DashboardState::demo(0)
@@ -157,6 +173,7 @@ async fn serve(options: Options) -> crate::Result<()> {
         authority: browser_authority(listener.local_addr()?),
         instance_id: URL_SAFE_NO_PAD.encode(instance_bytes),
         demo: options.demo,
+        controls: Controls::new(control_credentials, receipts_dir)?,
     };
     let (episode_sink, episode_worker) = if options.demo {
         (None, None)
@@ -180,10 +197,9 @@ async fn serve(options: Options) -> crate::Result<()> {
     };
     let (stop, stopped) = watch::channel(false);
     let mut workers = Vec::new();
-    if !options.demo {
-        match ThalexCredentials::load(options.env_file.as_deref()) {
+    if let Some(credentials) = credentials {
+        match credentials {
             Ok(credentials) => {
-                let credentials = Arc::new(credentials);
                 workers.push(tokio::spawn(account_worker(
                     credentials.clone(),
                     service.clone(),
@@ -214,14 +230,20 @@ async fn serve(options: Options) -> crate::Result<()> {
     }
     let url = format!("http://{}/", service.authority);
     println!(
-        "Read-only {} dashboard: {url}",
+        "{} dashboard: {url}",
         if options.demo {
             "synthetic demo"
         } else {
             "Thalex testnet"
         }
     );
-    println!("Orders disabled. Ctrl-C stops the observer.");
+    if service.controls.enabled() {
+        println!(
+            "Manual testnet cover available in the command bar. Automatic trading off. Ctrl-C stops the dashboard."
+        );
+    } else {
+        println!("Read-only mode; orders disabled. Ctrl-C stops the dashboard.");
+    }
     if options.open {
         open_browser(&url);
     }
@@ -273,8 +295,9 @@ fn router(service: Service) -> Router {
             get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE) }),
         )
         .route("/api/live/state", get(state))
-        .layer(middleware::from_fn_with_state(service.clone(), protect))
-        .with_state(service)
+        .with_state(service.clone())
+        .merge(crate::dashboard_control::routes(service.controls.clone()))
+        .layer(middleware::from_fn_with_state(service, protect))
 }
 
 async fn protect(State(service): State<Service>, request: Request, next: Next) -> Response {
@@ -287,7 +310,9 @@ async fn protect(State(service): State<Service>, request: Request, next: Next) -
     let valid_origin = request
         .headers()
         .get(header::ORIGIN)
-        .is_none_or(|value| value.to_str().ok() == Some(expected_origin.as_str()));
+        .map_or(request.method() != axum::http::Method::POST, |value| {
+            value.to_str().ok() == Some(expected_origin.as_str())
+        });
     if host != Some(service.authority.as_str()) || !valid_origin {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -313,6 +338,14 @@ async fn state(State(service): State<Service>) -> Response {
     let mut view = store.view(if service.demo { 0 } else { service.now_ms() });
     view["instance_id"] = json!(service.instance_id);
     view["demo"] = json!(service.demo);
+    view["mode"] = json!(if service.controls.enabled() {
+        "manual_testnet"
+    } else {
+        "read_only"
+    });
+    view["orders_enabled"] = json!(service.controls.enabled());
+    view["automatic_orders_enabled"] = json!(false);
+    view["control"] = service.controls.view();
     if service.demo {
         view["hedge"]["journal_status"] = json!("demo");
     }
@@ -563,6 +596,7 @@ mod tests {
             authority: authority.clone(),
             instance_id: "http-test-instance".into(),
             demo: true,
+            controls: Controls::new(None, PathBuf::from("unused")).unwrap(),
         };
         let task =
             tokio::spawn(async move { axum::serve(listener, router(service)).await.unwrap() });
@@ -585,6 +619,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(body["orders_enabled"], false);
+        assert_eq!(body["automatic_orders_enabled"], false);
+        assert_eq!(body["control"]["cover_available"], false);
         assert_eq!(body["demo"], true);
         assert!(
             body["positions"]
@@ -609,6 +645,7 @@ mod tests {
         assert_eq!(
             client
                 .post(format!("{url}/api/live/state"))
+                .header("origin", &url)
                 .send()
                 .await
                 .unwrap()
@@ -624,6 +661,84 @@ mod tests {
                 .status(),
             StatusCode::NOT_FOUND
         );
+        let token = body["control"]["token"].as_str().unwrap();
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let command_url = format!("{url}/api/live/commands");
+        let command = json!({"command":"show portfolio", "request_id":id}).to_string();
+        for (origin, supplied_token) in [
+            (None, Some(token)),
+            (Some(url.as_str()), None),
+            (Some("http://attacker.invalid"), Some(token)),
+            (Some(url.as_str()), Some("wrong-token")),
+        ] {
+            let mut request = client
+                .post(&command_url)
+                .header("content-type", "application/json")
+                .body(command.clone());
+            if let Some(origin) = origin {
+                request = request.header("origin", origin);
+            }
+            if let Some(token) = supplied_token {
+                request = request.header("x-control-token", token);
+            }
+            assert_eq!(
+                request.send().await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let response = client
+            .post(&command_url)
+            .header("content-type", "application/json")
+            .header("origin", &url)
+            .header("x-control-token", token)
+            .body(command)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let reply: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(reply["section"], "positions-title");
+        assert_eq!(
+            client
+                .get(format!("{command_url}/{id}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!("{command_url}/{id}"))
+                .header("x-control-token", token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let cover = json!({"command":"cover 0.01 BTC", "request_id":"12345678-1234-1234-1234-123456789abd"}).to_string();
+        let response = client
+            .post(&command_url)
+            .header("content-type", "application/json")
+            .header("origin", &url)
+            .header("x-control-token", token)
+            .body(cover)
+            .send()
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(reply["status"], "not_sent");
+        let response = client
+            .post(&command_url)
+            .header("content-type", "application/json")
+            .header("origin", &url)
+            .header("x-control-token", token)
+            .body(" ".repeat(1025))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         task.abort();
     }
 }
