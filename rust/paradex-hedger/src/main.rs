@@ -29,6 +29,7 @@ mod shared_books;
 mod testnet_cover;
 mod thalex_account;
 mod thalex_activity;
+mod thalex_depth;
 mod thalex_exit_evidence;
 mod thalex_option_greeks;
 mod thalex_profit;

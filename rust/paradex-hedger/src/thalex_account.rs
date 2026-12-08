@@ -327,7 +327,7 @@ enum Method {
     Portfolio,
     OpenOrders,
     Ticker,
-    Book,
+    SubscribeBook,
     Instrument,
     TradeHistory,
     DailyMarkHistory,
@@ -341,7 +341,7 @@ impl Method {
             Self::Portfolio => "private/portfolio",
             Self::OpenOrders => "private/open_orders",
             Self::Ticker => "public/ticker",
-            Self::Book => "public/book",
+            Self::SubscribeBook => "public/subscribe",
             Self::Instrument => "public/instrument",
             Self::TradeHistory => "private/trade_history",
             Self::DailyMarkHistory => "private/daily_mark_history",
@@ -369,6 +369,7 @@ struct Client {
     clock_origin: Instant,
     next_id: u64,
     next_sequence: u64,
+    depth: crate::thalex_depth::Depth,
 }
 
 impl Client {
@@ -397,10 +398,21 @@ impl Client {
             clock_origin,
             next_id: 1,
             next_sequence: 1,
+            depth: crate::thalex_depth::Depth::default(),
         };
         let params = credentials.login_params(SystemTime::now())?;
         let result = client.call(Method::Login, params, deadline).await?;
         client.account = credentials.authenticated_account(&result.observation.value)?;
+        let subscription = client
+            .call(
+                Method::SubscribeBook,
+                json!({"channels":[crate::thalex_depth::CHANNEL]}),
+                deadline,
+            )
+            .await?;
+        if subscription.observation.value != json!([crate::thalex_depth::CHANNEL]) {
+            return Err(ThalexPrivateError::Protocol(Method::SubscribeBook.name()));
+        }
         Ok(client)
     }
 
@@ -433,7 +445,15 @@ impl Client {
                     let received_ns = elapsed_ns(self.clock_origin)?;
                     let received_wall_ns = epoch_ns(SystemTime::now())?;
                     let wire_bytes = text.len();
-                    let value = decode_response(&text, id, name)?;
+                    let frame = parse_checked_json(&text)
+                        .map_err(|_| ThalexPrivateError::Protocol(name))?;
+                    if frame["channel_name"] == crate::thalex_depth::CHANNEL {
+                        self.depth
+                            .apply(frame, received_ns, received_wall_ns)
+                            .map_err(|_| ThalexPrivateError::Protocol("full depth book"))?;
+                        continue;
+                    }
+                    let value = decode_rpc_result(frame, id, name)?;
                     if matches!(method, Method::TradeHistory | Method::DailyMarkHistory)
                         && wire_bytes > MAX_HISTORY_BYTES
                     {
@@ -570,7 +590,6 @@ impl Client {
         }
         let perp_instrument = self.perp_query(Method::Instrument, deadline).await?;
         let mut perp_ticker = self.perp_query(Method::Ticker, deadline).await?;
-        let perp_book = self.perp_query(Method::Book, deadline).await?;
         let mut option_marks = BTreeMap::new();
         let mut option_greek_evidence = BTreeMap::new();
         for position in positions
@@ -655,6 +674,7 @@ impl Client {
                 Some(PERP_INSTRUMENT),
             )
             .await?;
+        let perp_book = self.depth.observation();
         let completed_received_ns = elapsed_ns(self.clock_origin)?;
         if let Some(ticker) = &mut perp_ticker {
             let mut mark = mark_timing(ticker)?;
@@ -727,6 +747,7 @@ fn rpc_deadline(overall: Instant) -> Instant {
     overall.min(Instant::now() + RPC_TIMEOUT)
 }
 
+#[cfg(test)]
 fn decode_response(raw: &str, id: u64, method: &'static str) -> Result<Value, ThalexPrivateError> {
     let frame = parse_checked_json(raw).map_err(|_| ThalexPrivateError::Protocol(method))?;
     decode_rpc_result(frame, id, method)
@@ -1719,5 +1740,91 @@ mod tests {
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         fs::remove_file(path).unwrap();
         fs::remove_dir(directory).unwrap();
+    }
+    #[tokio::test]
+    async fn full_depth_notifications_interleave_with_rpc_replies_without_losing_levels() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let request: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(request["method"], "public/subscribe");
+            assert_eq!(
+                request["params"]["channels"],
+                json!([crate::thalex_depth::CHANNEL])
+            );
+            let asks: Vec<_> = (101..111).map(|price| json!([price, 0.02, 0.01])).collect();
+            socket
+                .send(Message::text(
+                    json!({"channel_name":crate::thalex_depth::CHANNEL,"snapshot":true,
+                "notification":{"time":1,"bid_changes":[[100, 0.1, 0.1]],"ask_changes":asks}})
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            socket
+                .send(Message::text(
+                    json!({"id":1,"result":[crate::thalex_depth::CHANNEL]}).to_string(),
+                ))
+                .await
+                .unwrap();
+            let request: Value =
+                serde_json::from_str(socket.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(request["method"], "private/account_breakdown");
+            socket
+                .send(Message::text(
+                    json!({"channel_name":crate::thalex_depth::CHANNEL,
+                "notification":{"time":2,"bid_changes":[],"ask_changes":[[101, 0, 0]]}})
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            socket
+                .send(Message::text(
+                    json!({"id":2,"result":{"portfolio":[]}}).to_string(),
+                ))
+                .await
+                .unwrap();
+        });
+        let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+            .await
+            .unwrap();
+        let mut client = Client {
+            socket,
+            account: AccountKey {
+                venue: VENUE.into(),
+                account: "synthetic".into(),
+            },
+            clock_origin: Instant::now(),
+            next_id: 1,
+            next_sequence: 1,
+            depth: crate::thalex_depth::Depth::default(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        client
+            .call(
+                Method::SubscribeBook,
+                json!({"channels":[crate::thalex_depth::CHANNEL]}),
+                deadline,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            client.depth.observation().unwrap().value["asks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            10
+        );
+        client
+            .call(Method::AccountBreakdown, json!({}), deadline)
+            .await
+            .unwrap();
+        assert_eq!(client.depth.observation().unwrap().value["asks"][0][0], 102);
+        server.await.unwrap();
     }
 }

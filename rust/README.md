@@ -164,9 +164,24 @@ evidence so replay uses the same inputs. Quotes expire at their original account
 mark/index and book lifetimes; stream updates and repeated GETs cannot renew them.
 Replayed data, stale feeds, queue loss and missing costs suppress proposals.
 
-There is no verified account-fee RPC in this adapter. The default fee is unknown,
-which blocks fee-dependent proposals. An operator can explicitly choose a rate
-for **shadow estimation**, separately from any order command:
+Fresh buyback cost, volume-weighted average price, price impact, remaining
+inventory and post-cover delta use the current account position and ask depth.
+The adapter maintains all levels from `book.BTC-PERPETUAL.none.all.1000ms`,
+including deltas and deletions, instead of the five-level `public/book` RPC.
+Clip price and impact are shown independently of the full-close quote. If even
+the full outright book cannot cover the short, the full-close estimate remains
+unavailable with an insufficient-depth explanation.
+Quotes remain visible after a history gap or mid-position startup; FIFO profit,
+episode net P&L and recovery proposals still require continuous history.
+Exchange-reported BTC perpetual realized funding, unrealized funding, fees paid
+in the current settlement session and average entry price are displayed separately
+from episode totals. The average buy price is a hypothetical close price, while
+average entry price describes the existing position.
+
+The canonical `./run-bot.sh` launcher supplies the trader-approved **5 bps** taker
+fee assumption for shadow estimates. Override it with another rate as needed.
+Direct `paradex-hedger serve` has no default account fee; there is no verified
+account-fee RPC in this adapter. Fee configuration is separate from order commands:
 
 ```bash
 ./run-bot.sh --shadow-taker-fee-bps 5

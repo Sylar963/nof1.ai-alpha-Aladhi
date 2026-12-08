@@ -46,6 +46,10 @@ pub(crate) struct ShadowRecord {
     pub(crate) available_margin_quote: Option<i64>,
     pub(crate) margin_equity_quote: Option<i64>,
     pub(crate) taker_fee_ppb: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session_fees_quote: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) average_entry_price_quote: Option<i64>,
     pub(crate) account_wall_ns: u64,
 }
 
@@ -101,6 +105,14 @@ impl ShadowRecord {
             available_margin_quote: quote_micros(&snapshot.raw_account["remaining_margin"], false),
             margin_equity_quote: quote_micros(&snapshot.raw_account["margin"], false),
             taker_fee_ppb: config.taker_fee_ppb,
+            session_fees_quote: snapshot
+                .perp_position
+                .as_ref()
+                .and_then(|row| quote_micros(&row["session_fees"], true)),
+            average_entry_price_quote: snapshot
+                .perp_position
+                .as_ref()
+                .and_then(|row| quote_micros(&row["average_price"], true)),
             account_wall_ns: snapshot.account_received_wall_ns,
         }
     }
@@ -272,6 +284,15 @@ impl ShadowState {
             .min(FRESH_NS.saturating_sub(assessment.book_age_ns.unwrap_or(0)))
             .min(FRESH_NS.saturating_sub(record.mark_age_ns.unwrap_or(FRESH_NS)))
             .min(record.net_delta_valid_for_ns.unwrap_or(FRESH_NS));
+        let fresh_ns =
+            record
+                .evidence
+                .funding
+                .portfolio_received_wall_ns
+                .map_or(fresh_ns, |wall| {
+                    fresh_ns
+                        .min(FRESH_NS.saturating_sub(assessment.as_of_wall_ns.saturating_sub(wall)))
+                });
         let mut reasons = labels(&assessment.reasons);
         if assessment.funding_quote.is_none() && assessment.episode_id.is_some() {
             reasons.push(self.funding_reason.into());
@@ -291,8 +312,13 @@ impl ShadowState {
             "net_pnl":quote(assessment.net_pnl_quote),"net_liquidation_pnl":quote(assessment.net_liquidation_quote),
             "recovery_target":quote(assessment.recovery_target_quote),"provisional_recovery":quote(assessment.provisional_recovery_quote),
             "funding":quote(assessment.funding_quote),"funding_source":self.funding_reason,
+            "realised_funding": record.evidence.funding.realised_perpetual_funding_quote_attos.map(|value| value as f64 / 1e18),
+            "unrealised_funding": record.evidence.funding.unrealised_perpetual_funding_quote_attos.map(|value| value as f64 / 1e18),
+            "session_fees":quote(record.session_fees_quote),
+            "average_entry_price":quote(record.average_entry_price_quote),
             "fee_rate_bps":record.taker_fee_ppb.map(|rate| rate as f64 / 100_000.0),
             "fee_source":if record.taker_fee_ppb.is_some() { "Operator-configured shadow estimate. Account fee schedule unverified." } else { "Account taker fee not configured." },
+            "whole_quantity":record.evidence.funding.position_base_nanos.and_then(i64::checked_neg).filter(|&quantity| quantity > 0).map(base),
             "whole_close":assessment.whole_close.map(close),"clip":assessment.clip.map(close),
             "proposal":proposal,"as_of_wall_ns":assessment.as_of_wall_ns,"fresh_for_ms":fresh_ns/1_000_000,
             "margin":{"required":quote(assessment.current_required_margin_quote),"available":quote(assessment.current_available_margin_quote),
@@ -331,7 +357,10 @@ fn labels(value: &impl Serialize) -> Vec<String> {
         .map_or_else(Vec::new, |rows| {
             rows.iter()
                 .filter_map(Value::as_str)
-                .map(|text| text.replace('_', " "))
+                .map(|text| match text {
+                    "insufficient_whole_depth" => "Available outright ask depth cannot cover the full short; clip quotes are shown separately.".into(),
+                    _ => text.replace('_', " "),
+                })
                 .collect()
         })
 }
@@ -356,6 +385,11 @@ pub(crate) fn expire(view: &mut Value, reason: &str) {
         "net_liquidation_pnl",
         "recovery_target",
         "funding",
+        "realised_funding",
+        "unrealised_funding",
+        "session_fees",
+        "average_entry_price",
+        "whole_quantity",
         "whole_close",
         "clip",
         "proposal",
@@ -477,6 +511,8 @@ mod tests {
             available_margin_quote: Some(90_000 * QUOTE_ATOMS_PER_UNIT),
             margin_equity_quote: Some(100_000 * QUOTE_ATOMS_PER_UNIT),
             taker_fee_ppb: Some(500_000),
+            session_fees_quote: Some(2 * QUOTE_ATOMS_PER_UNIT),
+            average_entry_price_quote: Some(100_000 * QUOTE_ATOMS_PER_UNIT),
             account_wall_ns: wall,
         }
     }
@@ -677,5 +713,43 @@ mod tests {
         );
         assert_eq!(quote["stale"], true);
         assert!(quote["clip"]["post_net_delta"].is_null());
+    }
+    #[test]
+    fn broken_episode_still_publishes_cost_quotes_and_native_session_values() {
+        let mut tracker = ObservedEpisode::new(scope());
+        tracker.apply(&position(10, 0, 100_000)).unwrap();
+        tracker.apply(&sell(20)).unwrap();
+        tracker
+            .apply(&EpisodeEvent::Gap {
+                reason: "observer_restart".into(),
+            })
+            .unwrap();
+        tracker.apply(&position(30, -90_000_000, 99_000)).unwrap();
+        let mut shadow = ShadowState::default();
+        let mut input = record(30, -90_000_000, 99_000);
+        input.evidence.funding.same_observation = false;
+        input.evidence.funding.reason = ExitEvidenceReason::PerpetualFundingReceiptsUncorrelated;
+        shadow.update(&tracker, &scope(), Some(&input));
+        let mut view = shadow.view();
+        assert_eq!(view["whole_close"]["quantity"], 0.09);
+        assert_eq!(view["whole_close"]["average_price"], 99_000.0);
+        assert_eq!(view["fee_rate_bps"], 5.0);
+        assert_eq!(view["session_fees"], 2.0);
+        assert_eq!(view["average_entry_price"], 100_000.0);
+        assert_eq!(view["realised_funding"], 0.008);
+        assert_eq!(view["unrealised_funding"], 0.0);
+        assert!(view["funding"].is_null());
+        assert!(view["net_pnl"].is_null());
+        assert!(view["proposal"].is_null());
+        expire(&mut view, "expired");
+        for field in [
+            "session_fees",
+            "average_entry_price",
+            "realised_funding",
+            "unrealised_funding",
+            "whole_close",
+        ] {
+            assert!(view[field].is_null(), "{field}");
+        }
     }
 }

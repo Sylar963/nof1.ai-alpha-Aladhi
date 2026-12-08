@@ -122,17 +122,18 @@ pub(crate) fn normalize_snapshot(snapshot: &ThalexSnapshot) -> ExitEvidence {
             book.received_wall_ns,
         )
     });
-    let as_of_wall_ns = book_as_of_wall_ns.or_else(|| {
-        wall_at_completion(
-            snapshot.completed_received_ns,
-            snapshot.account_received_ns,
-            snapshot.account_received_wall_ns,
-        )
-    });
+    let account_as_of_wall_ns = wall_at_completion(
+        snapshot.completed_received_ns,
+        snapshot.account_received_ns,
+        snapshot.account_received_wall_ns,
+    );
+    // Both clocks map monotonic completion to wall time. Use the later mapping
+    // conservatively if the system clock moved between the two RPC receipts.
+    let as_of_wall_ns = book_as_of_wall_ns.max(account_as_of_wall_ns);
     let instrument = normalize_instrument(snapshot.perp_instrument.as_ref());
     let book = normalize_book(
         snapshot.perp_book.as_ref(),
-        book_as_of_wall_ns,
+        as_of_wall_ns,
         instrument.as_ref().ok(),
     );
     let latest_settlement = snapshot
@@ -754,5 +755,18 @@ mod tests {
                 quantity_base_nanos: 10_000_000,
             }]
         );
+    }
+    #[test]
+    fn completion_uses_later_clock_mapping_and_accounts_for_it_in_book_age() {
+        let mut snapshot = funding_snapshot();
+        snapshot.perp_book = Some(observation(
+            json!({"time": SESSION_START / SECOND,
+                "bids": [[100, 0.02, 0.02]], "asks": [[101, 0.03, 0.03]]}),
+            2 * SECOND,
+            SESSION_START + SECOND,
+        ));
+        let evidence = normalize_snapshot(&snapshot);
+        assert_eq!(evidence.as_of_wall_ns, Some(SESSION_START + 3 * SECOND));
+        assert_eq!(evidence.book.unwrap().age_ns, 3 * SECOND);
     }
 }

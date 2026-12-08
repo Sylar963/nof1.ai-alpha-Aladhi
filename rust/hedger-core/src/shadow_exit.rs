@@ -187,8 +187,8 @@ pub struct CloseEstimate {
     pub worst_impact_bps: i64,
     /// Whether the worst consumed price is within the configured slippage cap.
     pub within_slippage_cap: bool,
-    /// FIFO entry proceeds less the hypothetical sweep notional, in quote atoms.
-    pub gross_pnl_quote: i64,
+    /// FIFO entry proceeds less sweep notional; unavailable without reconciled history.
+    pub gross_pnl_quote: Option<i64>,
     /// FIFO gross PnL less the hypothetical taker fee, in quote atoms.
     pub pnl_after_taker_fee_quote: Option<i64>,
     /// Short magnitude remaining after the hypothetical buy, in base atoms.
@@ -343,6 +343,42 @@ impl ShadowAssessment {
         }
     }
 
+    // A current position and book suffice for execution costs, even if FIFO history broke.
+    // Keep profit and proposals unavailable until their separate history checks pass.
+    fn quote_diagnostics(&mut self, episode: &ObservedEpisode, evidence: &ShadowEvidence) {
+        let Some(snapshot) = episode.latest_snapshot().filter(|snapshot| {
+            evidence
+                .as_of_wall_ns
+                .checked_sub(snapshot.source_wall_ns)
+                .is_some_and(|age| age <= MAX_EVIDENCE_AGE_NS)
+        }) else {
+            self.reasons.push(ShadowReason::StaleAccount);
+            return;
+        };
+        let Some(short) = snapshot
+            .position_base
+            .checked_neg()
+            .filter(|&short| short > 0)
+        else {
+            return;
+        };
+        let fee = FeeModel::new(evidence);
+        if fee.is_none() {
+            self.reasons.push(ShadowReason::UnverifiedTakerFee);
+        }
+        let clip = eligible_clip(self.clip_base, short, evidence);
+        if let Err(reason) = clip {
+            self.reasons.push(reason);
+        }
+        match Book::new(evidence, 0) {
+            Ok(book) if book.source_wall_ns > episode.latest_fill_ns() => {
+                book.evaluate(episode, short, clip.ok(), fee.as_ref(), self)
+            }
+            Ok(_) => self.reasons.push(ShadowReason::AwaitingPostFillBook),
+            Err(reason) => self.reasons.push(reason),
+        }
+    }
+
     fn record_context(&mut self, evidence: &ShadowEvidence) {
         self.book_source_wall_ns = evidence.book_source_wall_ns;
         self.book_age_ns = evidence.book_age_ns;
@@ -435,6 +471,13 @@ impl ShadowAdvisor {
             self.episode = None;
             if view.status == EpisodeStatus::Incomplete {
                 assessment.reasons.push(ShadowReason::HistoryDiscontinuity);
+                assessment.quote_diagnostics(episode, evidence);
+            } else if view
+                .observed_position_base
+                .is_some_and(|position| position < 0)
+            {
+                assessment.reasons.push(ShadowReason::PositionUnreconciled);
+                assessment.quote_diagnostics(episode, evidence);
             } else {
                 assessment.status = ShadowStatus::AwaitingEpisode;
                 assessment.reasons.push(ShadowReason::NoActiveShort);
@@ -465,11 +508,13 @@ impl ShadowAdvisor {
         if !active.history_continuous || view.status == EpisodeStatus::Incomplete {
             state.below_target_book_ns = None;
             assessment.reasons.push(ShadowReason::HistoryDiscontinuity);
+            assessment.quote_diagnostics(episode, evidence);
             return assessment;
         }
         if !view.reconciled || view.status == EpisodeStatus::PendingReconciliation {
             state.below_target_book_ns = None;
             assessment.reasons.push(ShadowReason::PositionUnreconciled);
+            assessment.quote_diagnostics(episode, evidence);
             return assessment;
         }
         if active.short_base <= 0 {
@@ -768,10 +813,10 @@ impl<'a> Book<'a> {
             assessment.whole_close,
             assessment.funding_quote,
             assessment.actual_fees_quote,
-        ) && let Some(fee) = whole.taker_fee_quote
+        ) && let (Some(fee), Some(gross)) = (whole.taker_fee_quote, whole.gross_pnl_quote)
         {
             assessment.net_liquidation_quote =
-                episode.shadow_liquidation_net_quote(whole.gross_pnl_quote, fee, funding);
+                episode.shadow_liquidation_net_quote(gross, fee, funding);
             if assessment.net_liquidation_quote.is_none() {
                 assessment.reasons.push(ShadowReason::ArithmeticOverflow);
             }
@@ -820,10 +865,18 @@ impl<'a> Book<'a> {
         max_slippage_bps: u32,
         current_net_delta: Option<f64>,
     ) -> Option<CloseEstimate> {
+        let short = episode.latest_snapshot()?.position_base.checked_neg()?;
         let quantity = i128::from(sweep.quantity);
         let base_atoms = i128::from(BASE_ATOMS_PER_UNIT);
         let notional_quote = ceil_ratio(sweep.numerator, base_atoms)?;
-        let preview = episode.preview_cover(sweep.quantity, notional_quote)?;
+        let preview = episode.preview_cover(sweep.quantity, notional_quote);
+        let view = episode.view();
+        if preview.is_none()
+            && view.reconciled
+            && view.active.is_some_and(|active| active.history_continuous)
+        {
+            return None;
+        }
         let fee_quote = match fee_model {
             Some(model) => Some(model.estimate(&sweep)?),
             None => None,
@@ -831,7 +884,7 @@ impl<'a> Book<'a> {
         let (total_cost_quote, pnl_after_taker_fee_quote) = match fee_quote {
             Some(fee) => (
                 Some(notional_quote.checked_add(fee)?),
-                Some(preview.gross_pnl_quote.checked_sub(fee)?),
+                preview.and_then(|preview| preview.gross_pnl_quote.checked_sub(fee)),
             ),
             None => (None, None),
         };
@@ -852,9 +905,9 @@ impl<'a> Book<'a> {
             )?,
             worst_impact_bps,
             within_slippage_cap: worst_impact_bps <= i64::from(max_slippage_bps),
-            gross_pnl_quote: preview.gross_pnl_quote,
+            gross_pnl_quote: preview.map(|preview| preview.gross_pnl_quote),
             pnl_after_taker_fee_quote,
-            remaining_short_base: preview.remaining_short_base,
+            remaining_short_base: short.checked_sub(sweep.quantity)?,
             post_cover_net_delta: current_net_delta
                 .map(|delta| delta + sweep.quantity as f64 / BASE_ATOMS_PER_UNIT as f64)
                 .filter(|delta| delta.is_finite()),
@@ -1066,13 +1119,13 @@ mod tests {
         let estimate = ShadowAdvisor::new(CLIP, 22).observe(&episode, &evidence, 1);
         let whole = estimate.whole_close.unwrap();
         let clip = estimate.clip.unwrap();
-        assert_eq!(whole.gross_pnl_quote, 996_600);
+        assert_eq!(whole.gross_pnl_quote, Some(996_600));
         assert_eq!(whole.taker_fee_quote, Some(1_200_000));
         assert_eq!(estimate.actual_fees_quote, Some(1_179_800));
         assert_eq!(estimate.net_liquidation_quote, Some(-1_383_200));
         assert_eq!(estimate.recovery_target_quote, Some(1_713_400));
         assert_eq!(clip.notional_quote, 472_056_200);
-        assert_eq!(clip.gross_pnl_quote, 263_800);
+        assert_eq!(clip.gross_pnl_quote, Some(263_800));
         assert_eq!(clip.worst_impact_bps, 5);
         assert_eq!(clip.remaining_short_base, 4 * CLIP);
         assert_eq!(clip.post_cover_net_delta, Some(-0.03));
@@ -1289,5 +1342,69 @@ mod tests {
         assert_eq!(assessment.reasons, [ShadowReason::InvalidWholeLot]);
         assert_eq!(assessment.whole_close, None);
         assert_eq!(assessment.clip.unwrap().taker_fee_quote, Some(250_000));
+    }
+    #[test]
+    fn history_gap_keeps_current_position_quotes_without_inventing_fifo_profit() {
+        let mut episode = observed_short();
+        episode
+            .apply(&EpisodeEvent::Gap {
+                reason: "observer_restart".into(),
+            })
+            .unwrap();
+        // Inventory changed during the gap; quote the current snapshot, not old FIFO lots.
+        snapshot(&mut episode, 40, 3 * CLIP, MARK);
+        let assessment =
+            ShadowAdvisor::new(CLIP, 22).observe(&episode, &evidence(41, ABOVE_ASK), 1);
+        let whole = assessment.whole_close.unwrap();
+        let clip = assessment.clip.unwrap();
+        assert_eq!(whole.quantity_base, 3 * CLIP);
+        assert_eq!(whole.average_price_quote, ABOVE_ASK * Q);
+        assert_eq!(whole.worst_impact_bps, 0);
+        assert!(whole.taker_fee_quote.is_some());
+        assert_eq!(clip.remaining_short_base, 2 * CLIP);
+        assert_eq!(clip.post_cover_net_delta, Some(-0.03));
+        assert!(whole.gross_pnl_quote.is_none());
+        assert!(clip.pnl_after_taker_fee_quote.is_none());
+        assert!(assessment.net_pnl_quote.is_none());
+        assert!(assessment.net_liquidation_quote.is_none());
+        assert!(assessment.proposal.is_none());
+        assert!(
+            assessment
+                .reasons
+                .contains(&ShadowReason::HistoryDiscontinuity)
+        );
+    }
+
+    #[test]
+    fn startup_short_has_quotes_without_a_known_episode_or_fee_assumption() {
+        let mut episode = ObservedEpisode::new(scope());
+        snapshot(&mut episode, 30, 3 * CLIP, MARK);
+        let mut input = evidence(31, ABOVE_ASK);
+        input.taker_fee_ppb = None;
+        let assessment = ShadowAdvisor::new(CLIP, 22).observe(&episode, &input, 1);
+        let quote = assessment.whole_close.unwrap();
+        assert_eq!(quote.quantity_base, 3 * CLIP);
+        assert!(quote.taker_fee_quote.is_none());
+        assert!(quote.gross_pnl_quote.is_none());
+        assert!(assessment.proposal.is_none());
+    }
+
+    #[test]
+    fn gap_diagnostics_still_reject_stale_accounts_and_invalid_books() {
+        let mut episode = observed_short();
+        episode
+            .apply(&EpisodeEvent::Gap {
+                reason: "restart".into(),
+            })
+            .unwrap();
+        let mut input = evidence(31, ABOVE_ASK);
+        input.best_bid_price_quote = Some(ABOVE_ASK * Q);
+        let assessment = ShadowAdvisor::new(CLIP, 22).observe(&episode, &input, 1);
+        assert!(assessment.whole_close.is_none());
+        assert!(assessment.reasons.contains(&ShadowReason::InvalidBook));
+        input.as_of_wall_ns += MAX_EVIDENCE_AGE_NS;
+        let assessment = ShadowAdvisor::new(CLIP, 22).observe(&episode, &input, 1);
+        assert!(assessment.whole_close.is_none());
+        assert!(assessment.reasons.contains(&ShadowReason::StaleAccount));
     }
 }

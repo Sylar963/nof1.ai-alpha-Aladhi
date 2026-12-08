@@ -439,7 +439,7 @@ function paintShadowExit(doc, snapshot, transportFailed = false) {
   paintShadowReasons(byId('reasons'), reasons);
   const blockerList = byId('blocker-list');
   const blockers = evidence?.execution_blockers;
-  paintShadowReasons(blockerList, Array.isArray(blockers) && blockers.length === shadowExecutionBlockers.length &&
+  paintShadowReasons(blockerList, Array.isArray(blockers) && blockers.length >= shadowExecutionBlockers.length &&
     blockers.every(textValue) ? blockers : shadowExecutionBlockers);
   byId('blockers').hidden = blockerList.hidden;
 
@@ -460,11 +460,17 @@ function paintShadowExit(doc, snapshot, transportFailed = false) {
   value('clip-delta', clip?.post_net_delta, 'number', true);
   value('clip-cost', clip?.buy_cost, 'money');
   value('clip-fee', clip?.fee, 'money');
+  value('clip-price', clip?.average_price, 'money');
+  value('clip-impact', clip?.impact_bps, 'bps');
   value('funding', evidence?.funding, 'money', true);
   setOptionalText(byId('funding-source'), textValue(evidence?.funding_source));
   value('fee-rate', evidence?.fee_rate_bps, 'bps');
   setOptionalText(byId('fee-source'), textValue(evidence?.fee_source));
-  value('close-quantity', close?.quantity);
+  value('realised-funding', evidence?.realised_funding, 'money', true);
+  value('unrealised-funding', evidence?.unrealised_funding, 'money', true);
+  value('session-fees', evidence?.session_fees, 'money');
+  value('entry-price', evidence?.average_entry_price, 'money');
+  value('close-quantity', close?.quantity ?? evidence?.whole_quantity);
   value('close-cost', close?.buy_cost, 'money');
   value('close-fee', close?.fee, 'money');
   value('close-price', close?.average_price, 'money');
@@ -721,6 +727,32 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
       assert.equal(get('proposal').hidden, true);
     });
 
+    test('blocked episode still displays fresh quotes and exchange costs', () => {
+      const doc = shadowTestDocument();
+      const get = (field) => doc.getElementById(`shadow-${field}`);
+      paintShadowExit(doc, shadowTestSnapshot({
+        status: 'blocked', stale: false, reasons: ['History discontinuity'],
+        execution_blockers: [...shadowExecutionBlockers, 'Account fee schedule unverified'],
+        fee_rate_bps: 5, realised_funding: 0.00728605, unrealised_funding: 0.089,
+        session_fees: 2.87, average_entry_price: 47470,
+        whole_close: { quantity: 0.09, buy_cost: 4270, fee: 2.14, average_price: 47444.44, impact_bps: 3 },
+        clip: { average_price: 47444, impact_bps: 1, remaining_inventory: -0.08, post_net_delta: 0.12 },
+      }));
+      assert.equal(get('close-price').textContent, '$47,444.44');
+      assert.equal(get('close-impact').textContent, '3 bps');
+      assert.equal(get('close-fee').textContent, '$2.14');
+      assert.equal(get('clip-price').textContent, '$47,444.00');
+      assert.equal(get('clip-impact').textContent, '1 bps');
+      assert.equal(get('session-fees').textContent, '$2.87');
+      assert.equal(get('entry-price').textContent, '$47,470.00');
+      assert.notEqual(get('realised-funding').textContent, UNAVAILABLE);
+      assert.notEqual(get('unrealised-funding').textContent, UNAVAILABLE);
+      assert.equal(get('funding').textContent, UNAVAILABLE);
+      assert.equal(get('clip-pnl').textContent, UNAVAILABLE);
+      assert.equal(get('proposal').hidden, true);
+      assert.equal(get('blocker-list').children.length, 4);
+    });
+
     test('shadow exit clears proposal and amounts when its evidence goes stale', () => {
       const doc = shadowTestDocument();
       const get = (field) => doc.getElementById(`shadow-${field}`);
@@ -728,8 +760,9 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
         status: 'proposed', stale: false, shadow_only: true, orders_enabled: false, basis: 'observed_only',
         clip_quantity: 0.01, net_pnl: 52, net_liquidation_pnl: 46, recovery_target: 45, provisional_recovery: 49,
         funding: 0, funding_source: 'Observed funding', fee_rate_bps: 3.5, fee_source: 'Operator-configured shadow estimate',
+        realised_funding: 0.01, unrealised_funding: 0.02, session_fees: 2, average_entry_price: 93000,
         whole_close: { quantity: 0.1, buy_cost: 9200, fee: 3.22, average_price: 92000, impact_bps: 2 },
-        clip: { quantity: 0.01, buy_cost: 920, fee: 0.32, incremental_pnl: 5.21, remaining_inventory: -0.09, post_net_delta: 0.025 },
+        clip: { quantity: 0.01, average_price: 92000, impact_bps: 2, buy_cost: 920, fee: 0.32, incremental_pnl: 5.21, remaining_inventory: -0.09, post_net_delta: 0.025 },
         margin: { required: 1200, available: 1200, equity: 2400, post_required: 1100, post_available: 1200, post_equity: 2300, status: 'blocked' },
         proposal: { quantity: 0.01, side: 'Buy', reduce_only: true, reason: 'Recovery target crossed' },
       };
@@ -760,8 +793,8 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
         paintShadowExit(doc, staleSnapshot, transportFailed);
         assert.equal(get('status').textContent, 'Stale');
         for (const field of ['net-pnl', 'liquidation-pnl', 'recovery-target', 'provisional-recovery', 'clip-quantity', 'clip-pnl',
-          'clip-remaining', 'clip-delta', 'clip-cost', 'clip-fee', 'funding', 'fee-rate', 'close-quantity', 'close-cost', 'close-fee',
-          'close-price', 'close-impact', 'margin-equity', 'margin-required', 'margin-available', 'post-equity', 'post-required', 'post-available']) {
+          'clip-remaining', 'clip-delta', 'clip-cost', 'clip-fee', 'clip-price', 'clip-impact', 'funding', 'fee-rate', 'close-quantity', 'close-cost', 'close-fee',
+          'close-price', 'close-impact', 'realised-funding', 'unrealised-funding', 'session-fees', 'entry-price', 'margin-equity', 'margin-required', 'margin-available', 'post-equity', 'post-required', 'post-available']) {
           assert.equal(get(field).textContent, UNAVAILABLE, field);
         }
         assert.equal(get('fee-source').hidden, true);
