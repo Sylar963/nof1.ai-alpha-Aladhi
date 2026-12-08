@@ -10,10 +10,14 @@ use crate::thalex_profit::atoms;
 const MAX_BOOK_LEVELS: usize = 4_096;
 const QUOTE_PLACES: i32 = 6;
 const BASE_PLACES: i32 = 9;
-const FUNDING_PLACES: i32 = 18;
+const QUOTE_ATTO_PLACES: i32 = 18;
 const NS_PER_HOUR: u64 = 3_600_000_000_000;
 const NS_PER_DAY: u64 = 24 * NS_PER_HOUR;
 const SETTLEMENT_OFFSET_NS: u64 = 8 * NS_PER_HOUR;
+const MAX_OBSERVATION_AGE_NS: u64 = 15_000_000_000;
+const QUOTE_ATTOS_PER_MICRO: i128 = 1_000_000_000_000;
+const PUBLISHED_TRADE_FEE_MINIMUM_QUOTE_MICROS: i64 = 100;
+const SHADOW_FEE_QUANTUM_QUOTE_MICROS: i64 = 100;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,7 +32,10 @@ pub(crate) enum ExitEvidenceReason {
     PostFillMarginUnverified,
     PerpetualFundingRowMissing,
     PerpetualFundingRowInvalid,
+    PerpetualFundingReceiptsStale,
+    PerpetualFundingSessionMismatch,
     PerpetualFundingPrecisionUnavailable,
+    FlatFundingBaseline,
     EpisodeFundingRequiresFlatBaseline,
 }
 
@@ -39,6 +46,12 @@ pub(crate) struct ExitEvidence {
     pub(crate) book: Result<ExitBook, ExitEvidenceReason>,
     pub(crate) instrument: Result<ExitInstrument, ExitEvidenceReason>,
     pub(crate) funding: ExitFundingEvidence,
+    /// BTC/USD index price at the last ticker mark, rounded up to quote micros.
+    pub(crate) fee_basis_price_quote: Option<i64>,
+    /// The published minimum per trade, independent of the account's fee tier.
+    pub(crate) fee_minimum_quote_micros: i64,
+    /// Conservative rounding increment for the shadow estimate.
+    pub(crate) fee_quantum_quote_micros: i64,
     pub(crate) close_fee_rate_ppm: Option<u64>,
     pub(crate) close_fee_reason: ExitEvidenceReason,
     pub(crate) post_fill_margin_reason: ExitEvidenceReason,
@@ -78,6 +91,7 @@ pub(crate) struct ExitInstrument {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExitFundingEvidence {
     pub(crate) account_received_wall_ns: u64,
+    pub(crate) portfolio_received_wall_ns: Option<u64>,
     /// The scheduled 08:00 UTC session boundary corresponding to account receipt.
     pub(crate) session_start_wall_ns: Option<u64>,
     pub(crate) position_base_nanos: Option<i64>,
@@ -128,7 +142,7 @@ pub(crate) fn normalize_snapshot(snapshot: &ThalexSnapshot) -> ExitEvidence {
             (source_wall_ns <= snapshot.account_received_wall_ns).then(|| ExitFundingSettlement {
                 source_wall_ns,
                 received_ns,
-                realised_funding_quote_attos: funding_attos(&row["realized_funding_pnl"]),
+                realised_funding_quote_attos: quote_attos(&row["realized_funding_pnl"]),
             })
         })
         .max_by_key(|mark| mark.source_wall_ns);
@@ -136,11 +150,10 @@ pub(crate) fn normalize_snapshot(snapshot: &ThalexSnapshot) -> ExitEvidence {
         as_of_wall_ns,
         book,
         instrument,
-        funding: normalize_funding(
-            snapshot.perp_position.as_ref(),
-            snapshot.account_received_wall_ns,
-            latest_settlement,
-        ),
+        funding: normalize_funding(snapshot, latest_settlement),
+        fee_basis_price_quote: normalize_fee_basis(snapshot),
+        fee_minimum_quote_micros: PUBLISHED_TRADE_FEE_MINIMUM_QUOTE_MICROS,
+        fee_quantum_quote_micros: SHADOW_FEE_QUANTUM_QUOTE_MICROS,
         close_fee_rate_ppm: None,
         close_fee_reason: ExitEvidenceReason::AccountTakerFeeScheduleUnverified,
         // private/required_margin_for_order models inserting an open order.
@@ -152,7 +165,32 @@ fn wall_at_completion(completed_ns: u64, received_ns: u64, received_wall_ns: u64
     received_wall_ns.checked_add(completed_ns.checked_sub(received_ns)?)
 }
 
-fn normalize_instrument(
+fn normalize_fee_basis(snapshot: &ThalexSnapshot) -> Option<i64> {
+    let ticker = snapshot.perp_ticker.as_ref()?;
+    if ticker
+        .value
+        .get("instrument_name")
+        .is_some_and(|name| name != PERP_INSTRUMENT)
+    {
+        return None;
+    }
+    // The ticker's index is sampled at mark_timestamp, regardless of receipt time.
+    let source_wall_ns = unix_time_ns(&ticker.value["mark_timestamp"])?;
+    if source_wall_ns == 0 || source_wall_ns > ticker.received_wall_ns {
+        return None;
+    }
+    let completed_wall_ns = wall_at_completion(
+        snapshot.completed_received_ns,
+        ticker.received_ns,
+        ticker.received_wall_ns,
+    )?;
+    if completed_wall_ns.checked_sub(source_wall_ns)? > MAX_OBSERVATION_AGE_NS {
+        return None;
+    }
+    quote_micros(&ticker.value["index"], true).filter(|price| *price > 0)
+}
+
+pub(crate) fn normalize_instrument(
     raw: Option<&ThalexRpcObservation>,
 ) -> Result<ExitInstrument, ExitEvidenceReason> {
     let instrument = &raw.ok_or(ExitEvidenceReason::InstrumentUnavailable)?.value;
@@ -160,11 +198,12 @@ fn normalize_instrument(
     if instrument["instrument_name"] != PERP_INSTRUMENT {
         return Err(malformed);
     }
-    let lot_base_nanos = positive_atoms(&instrument["volume_tick_size"], BASE_PLACES)
-        .ok_or(malformed)?;
+    let lot_base_nanos =
+        positive_atoms(&instrument["volume_tick_size"], BASE_PLACES).ok_or(malformed)?;
     let min_base_nanos =
         positive_atoms(&instrument["min_order_amount"], BASE_PLACES).ok_or(malformed)?;
-    let tick_quote_micros = positive_atoms(&instrument["tick_size"], QUOTE_PLACES).ok_or(malformed)?;
+    let tick_quote_micros =
+        positive_atoms(&instrument["tick_size"], QUOTE_PLACES).ok_or(malformed)?;
     if min_base_nanos < lot_base_nanos || min_base_nanos % lot_base_nanos != 0 {
         return Err(malformed);
     }
@@ -177,7 +216,7 @@ fn normalize_instrument(
     })
 }
 
-fn normalize_book(
+pub(crate) fn normalize_book(
     raw: Option<&ThalexRpcObservation>,
     as_of_wall_ns: Option<u64>,
     instrument: Option<&ExitInstrument>,
@@ -199,8 +238,14 @@ fn normalize_book(
         .ok_or(ExitEvidenceReason::BookTimestampInvalid)?;
     let bids = book_levels(&book.value["bids"], false, instrument)?;
     let mut asks = book_levels(&book.value["asks"], true, instrument)?;
-    let best_bid_quote_micros = bids.first().ok_or(ExitEvidenceReason::BookEmpty)?.price_quote_micros;
-    let best_ask_quote_micros = asks.first().ok_or(ExitEvidenceReason::BookEmpty)?.price_quote_micros;
+    let best_bid_quote_micros = bids
+        .first()
+        .ok_or(ExitEvidenceReason::BookEmpty)?
+        .price_quote_micros;
+    let best_ask_quote_micros = asks
+        .first()
+        .ok_or(ExitEvidenceReason::BookEmpty)?
+        .price_quote_micros;
     if best_bid_quote_micros >= best_ask_quote_micros {
         return Err(malformed);
     }
@@ -262,7 +307,15 @@ fn positive_atoms(value: &Value, places: i32) -> Option<i64> {
     atoms(value, places).filter(|value| *value > 0)
 }
 
-fn funding_attos(value: &Value) -> Option<i128> {
+/// Converts an exact signed wire decimal to quote micros with directional rounding.
+pub(crate) fn quote_micros(value: &Value, ceil: bool) -> Option<i64> {
+    let attos = quote_attos(value)?;
+    let micros = attos.div_euclid(QUOTE_ATTOS_PER_MICRO);
+    let round_up = ceil && attos.rem_euclid(QUOTE_ATTOS_PER_MICRO) != 0;
+    i64::try_from(micros + i128::from(round_up)).ok()
+}
+
+fn quote_attos(value: &Value) -> Option<i128> {
     let wire_number;
     let text = match value {
         Value::String(text) => text.as_str(),
@@ -280,7 +333,7 @@ fn funding_attos(value: &Value) -> Option<i128> {
         None => (unsigned, 0),
     };
     let (whole, fraction) = decimal_parts(coefficient)?;
-    let places = FUNDING_PLACES.checked_add(exponent)?;
+    let places = QUOTE_ATTO_PLACES.checked_add(exponent)?;
     let unsigned_attos = if let Ok(places) = u32::try_from(places) {
         scaled_integer(whole, fraction, places)?
     } else {
@@ -296,39 +349,399 @@ fn funding_attos(value: &Value) -> Option<i128> {
 }
 
 fn normalize_funding(
-    position: Option<&Value>,
-    account_received_wall_ns: u64,
+    snapshot: &ThalexSnapshot,
     latest_settlement: Option<ExitFundingSettlement>,
 ) -> ExitFundingEvidence {
-    let session_start_wall_ns = account_received_wall_ns
-        .checked_sub(SETTLEMENT_OFFSET_NS)
-        .map(|since_epoch_offset| {
-            account_received_wall_ns - (since_epoch_offset % NS_PER_DAY)
-        });
-    let perpetual = position.filter(|row| row["instrument_name"] == PERP_INSTRUMENT);
-    let position_base_nanos = perpetual.and_then(|row| atoms(&row["position"], BASE_PLACES));
-    let realised_perpetual_funding_quote_attos =
-        perpetual.and_then(|row| funding_attos(&row["realised_perpetual_funding"]));
-    // The account-breakdown schema separates this component from positional P&L.
-    let unrealised_perpetual_funding_quote_attos =
-        perpetual.and_then(|row| funding_attos(&row["unrealised_pnl_perpetual"]));
-    let reason = match (position, perpetual, position_base_nanos) {
-        (None, _, _) => ExitEvidenceReason::PerpetualFundingRowMissing,
-        (_, None, _) | (_, _, None) => ExitEvidenceReason::PerpetualFundingRowInvalid,
-        _ if realised_perpetual_funding_quote_attos.is_none()
-            || unrealised_perpetual_funding_quote_attos.is_none() =>
-        {
-            ExitEvidenceReason::PerpetualFundingPrecisionUnavailable
-        }
-        _ => ExitEvidenceReason::EpisodeFundingRequiresFlatBaseline,
-    };
+    let position_base_nanos = snapshot.perp_position.as_ref().and_then(perp_quantity);
+    let (realised_perpetual_funding_quote_attos, unrealised_perpetual_funding_quote_attos, reason) =
+        match current_funding(snapshot, position_base_nanos) {
+            Ok((realised, unrealised, reason)) => (Some(realised), Some(unrealised), reason),
+            Err(reason) => (None, None, reason),
+        };
     ExitFundingEvidence {
-        account_received_wall_ns,
-        session_start_wall_ns,
+        account_received_wall_ns: snapshot.account_received_wall_ns,
+        portfolio_received_wall_ns: snapshot
+            .perp_funding
+            .as_ref()
+            .map(|portfolio| portfolio.received_wall_ns),
+        session_start_wall_ns: settlement_session_start(snapshot.account_received_wall_ns),
         position_base_nanos,
         realised_perpetual_funding_quote_attos,
         unrealised_perpetual_funding_quote_attos,
         latest_settlement,
         reason,
+    }
+}
+
+fn current_funding(
+    snapshot: &ThalexSnapshot,
+    position_base_nanos: Option<i64>,
+) -> Result<(i128, i128, ExitEvidenceReason), ExitEvidenceReason> {
+    let missing = ExitEvidenceReason::PerpetualFundingRowMissing;
+    let invalid = ExitEvidenceReason::PerpetualFundingRowInvalid;
+    let breakdown = snapshot.perp_position.as_ref().ok_or(missing)?;
+    let position_base_nanos = position_base_nanos.ok_or(invalid)?;
+    let portfolio = snapshot.perp_funding.as_ref();
+    let portfolio_receipt = if let Some(portfolio) = portfolio {
+        if perp_quantity(&portfolio.value) != Some(position_base_nanos) {
+            return Err(invalid);
+        }
+        if portfolio.received_ns < snapshot.account_received_ns
+            || portfolio.received_wall_ns < snapshot.account_received_wall_ns
+        {
+            return Err(ExitEvidenceReason::PerpetualFundingReceiptsStale);
+        }
+        Some((portfolio.received_ns, portfolio.received_wall_ns))
+    } else {
+        // The portfolio can omit a flat instrument even while the breakdown
+        // retains its previously realised funding for this settlement session.
+        let flat_without_accrual = position_base_nanos == 0
+            && [
+                "unrealised_pnl",
+                "unrealised_pnl_positional",
+                "unrealised_pnl_perpetual",
+            ]
+            .iter()
+            .all(|field| quote_attos(&breakdown[*field]) == Some(0));
+        if !flat_without_accrual {
+            return Err(missing);
+        }
+        None
+    };
+    let account_session = settlement_session_start(snapshot.account_received_wall_ns)
+        .ok_or(ExitEvidenceReason::PerpetualFundingSessionMismatch)?;
+    for (received_ns, received_wall_ns) in [
+        Some((
+            snapshot.account_received_ns,
+            snapshot.account_received_wall_ns,
+        )),
+        portfolio_receipt,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let stale = ExitEvidenceReason::PerpetualFundingReceiptsStale;
+        let completed_wall_ns = wall_at_completion(
+            snapshot.completed_received_ns,
+            received_ns,
+            received_wall_ns,
+        )
+        .filter(|completed| completed - received_wall_ns <= MAX_OBSERVATION_AGE_NS)
+        .ok_or(stale)?;
+        if settlement_session_start(received_wall_ns) != Some(account_session)
+            || settlement_session_start(completed_wall_ns) != Some(account_session)
+        {
+            return Err(ExitEvidenceReason::PerpetualFundingSessionMismatch);
+        }
+    }
+    let precision = ExitEvidenceReason::PerpetualFundingPrecisionUnavailable;
+    let realised = quote_attos(&breakdown["realised_perpetual_funding"]).ok_or(precision)?;
+    let Some(portfolio) = portfolio else {
+        return Ok((realised, 0, ExitEvidenceReason::FlatFundingBaseline));
+    };
+    let unrealised =
+        quote_attos(&portfolio.value["unrealised_perpetual_funding"]).ok_or(precision)?;
+    Ok((
+        realised,
+        unrealised,
+        ExitEvidenceReason::EpisodeFundingRequiresFlatBaseline,
+    ))
+}
+
+fn perp_quantity(row: &Value) -> Option<i64> {
+    if row["instrument_name"] != PERP_INSTRUMENT {
+        return None;
+    }
+    atoms(&row["position"], BASE_PLACES)
+}
+
+fn settlement_session_start(wall_ns: u64) -> Option<u64> {
+    let since_epoch_offset = wall_ns.checked_sub(SETTLEMENT_OFFSET_NS)?;
+    Some(wall_ns - since_epoch_offset % NS_PER_DAY)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::dashboard_state::demo_snapshot;
+
+    const SECOND: u64 = 1_000_000_000;
+    const SESSION_START: u64 = 100 * NS_PER_DAY + SETTLEMENT_OFFSET_NS;
+
+    fn observation(value: Value, received_ns: u64, received_wall_ns: u64) -> ThalexRpcObservation {
+        ThalexRpcObservation {
+            value,
+            received_ns,
+            received_wall_ns,
+            mark: None,
+        }
+    }
+
+    fn funding_snapshot() -> ThalexSnapshot {
+        let mut snapshot = demo_snapshot();
+        snapshot.account_received_ns = SECOND;
+        snapshot.account_received_wall_ns = SESSION_START + SECOND;
+        snapshot.completed_received_ns = 3 * SECOND;
+        snapshot.perp_position = Some(json!({
+            "instrument_name": PERP_INSTRUMENT,
+            "position": "-0.010000000",
+            "realised_perpetual_funding": "0.000000000000000001",
+            "unrealised_pnl_perpetual": "100.5",
+        }));
+        snapshot.perp_funding = Some(observation(
+            json!({
+                "instrument_name": PERP_INSTRUMENT,
+                "position": -0.01,
+                "unrealised_perpetual_funding": "-15011001e-18",
+            }),
+            2 * SECOND,
+            SESSION_START + 2 * SECOND,
+        ));
+        snapshot
+    }
+
+    fn flat_funding_snapshot_without_portfolio_row() -> ThalexSnapshot {
+        let mut snapshot = funding_snapshot();
+        snapshot.perp_position = Some(json!({
+            "instrument_name": PERP_INSTRUMENT,
+            "position": 0,
+            "unrealised_pnl": 0,
+            "unrealised_pnl_positional": "0.000000000000000000",
+            "unrealised_pnl_perpetual": "-0",
+            "realised_perpetual_funding": "0.00815115",
+        }));
+        snapshot.perp_funding = None;
+        snapshot
+    }
+
+    #[test]
+    fn funding_uses_native_fields_for_the_matching_perpetual() {
+        let snapshot = funding_snapshot();
+        let funding = normalize_snapshot(&snapshot).funding;
+        assert_eq!(funding.session_start_wall_ns, Some(SESSION_START));
+        assert_eq!(
+            funding.portfolio_received_wall_ns,
+            Some(SESSION_START + 2 * SECOND)
+        );
+        assert_eq!(funding.position_base_nanos, Some(-10_000_000));
+        assert_eq!(funding.realised_perpetual_funding_quote_attos, Some(1));
+        assert_eq!(
+            funding.unrealised_perpetual_funding_quote_attos,
+            Some(-15_011_001)
+        );
+        assert_eq!(
+            funding.reason,
+            ExitEvidenceReason::EpisodeFundingRequiresFlatBaseline
+        );
+    }
+
+    #[test]
+    fn funding_rejects_account_totals_and_positional_pnl_fallbacks() {
+        let mut snapshot = funding_snapshot();
+        snapshot.raw_account["realised_perpetual_funding"] = json!(25);
+        snapshot.perp_position.as_mut().unwrap()["realised_perpetual_funding"] = Value::Null;
+        snapshot.perp_funding.as_mut().unwrap().value["unrealised_perpetual_funding"] = Value::Null;
+        let funding = normalize_snapshot(&snapshot).funding;
+        assert_eq!(
+            funding.reason,
+            ExitEvidenceReason::PerpetualFundingPrecisionUnavailable
+        );
+        assert_eq!(funding.realised_perpetual_funding_quote_attos, None);
+        assert_eq!(funding.unrealised_perpetual_funding_quote_attos, None);
+    }
+
+    #[test]
+    fn explicit_flat_rows_preserve_realised_funding_for_the_episode_baseline() {
+        let mut snapshot = funding_snapshot();
+        snapshot.perp_position = Some(
+            serde_json::from_str(
+                r#"{
+            "instrument_name": "BTC-PERPETUAL",
+            "position": 0,
+            "realised_perpetual_funding": 0.008151150000000001
+        }"#,
+            )
+            .unwrap(),
+        );
+        let portfolio = snapshot.perp_funding.as_mut().unwrap();
+        portfolio.value["position"] = json!(0);
+        portfolio.value["unrealised_perpetual_funding"] = json!(0);
+        let funding = normalize_snapshot(&snapshot).funding;
+        assert_eq!(funding.position_base_nanos, Some(0));
+        assert_eq!(
+            funding.realised_perpetual_funding_quote_attos,
+            Some(8_151_150_000_000_001)
+        );
+        assert_eq!(funding.unrealised_perpetual_funding_quote_attos, Some(0));
+    }
+
+    #[test]
+    fn flat_breakdown_with_explicit_zero_components_supplies_the_funding_baseline() {
+        let snapshot = flat_funding_snapshot_without_portfolio_row();
+        let funding = normalize_snapshot(&snapshot).funding;
+        assert_eq!(funding.reason, ExitEvidenceReason::FlatFundingBaseline);
+        assert_eq!(funding.portfolio_received_wall_ns, None);
+        assert_eq!(funding.position_base_nanos, Some(0));
+        assert_eq!(
+            funding.realised_perpetual_funding_quote_attos,
+            Some(8_151_150_000_000_000)
+        );
+        assert_eq!(funding.unrealised_perpetual_funding_quote_attos, Some(0));
+    }
+
+    #[test]
+    fn flat_funding_baseline_requires_all_zero_components_and_explicit_realised_funding() {
+        for field in [
+            "unrealised_pnl",
+            "unrealised_pnl_positional",
+            "unrealised_pnl_perpetual",
+        ] {
+            let mut snapshot = flat_funding_snapshot_without_portfolio_row();
+            let breakdown = snapshot.perp_position.as_mut().unwrap();
+            breakdown.as_object_mut().unwrap().remove(field);
+            assert_eq!(
+                normalize_snapshot(&snapshot)
+                    .funding
+                    .unrealised_perpetual_funding_quote_attos,
+                None
+            );
+
+            snapshot.perp_position.as_mut().unwrap()[field] = json!("1e-18");
+            assert_eq!(
+                normalize_snapshot(&snapshot)
+                    .funding
+                    .unrealised_perpetual_funding_quote_attos,
+                None
+            );
+        }
+        let mut snapshot = flat_funding_snapshot_without_portfolio_row();
+        snapshot.perp_position.as_mut().unwrap()["realised_perpetual_funding"] = Value::Null;
+        assert_eq!(
+            normalize_snapshot(&snapshot).funding.reason,
+            ExitEvidenceReason::PerpetualFundingPrecisionUnavailable
+        );
+    }
+
+    #[test]
+    fn all_zero_pnl_on_an_active_position_cannot_replace_portfolio_funding() {
+        let mut snapshot = flat_funding_snapshot_without_portfolio_row();
+        snapshot.perp_position.as_mut().unwrap()["position"] = json!("-0.001");
+        let funding = normalize_snapshot(&snapshot).funding;
+        assert_eq!(
+            funding.reason,
+            ExitEvidenceReason::PerpetualFundingRowMissing
+        );
+        assert_eq!(funding.unrealised_perpetual_funding_quote_attos, None);
+    }
+
+    #[test]
+    fn funding_journal_round_trips_amounts_larger_than_u64_without_losing_attos() {
+        let mut snapshot = funding_snapshot();
+        snapshot.perp_position.as_mut().unwrap()["realised_perpetual_funding"] =
+            json!("127.000000000000000001");
+        let evidence = normalize_snapshot(&snapshot);
+        let encoded = serde_json::to_value(&evidence).unwrap();
+        let decoded: ExitEvidence = serde_json::from_value(encoded).unwrap();
+        assert_eq!(
+            decoded.funding.realised_perpetual_funding_quote_attos,
+            Some(127_000_000_000_000_000_001),
+        );
+    }
+
+    #[test]
+    fn funding_rejects_position_mismatches_and_sub_atto_amounts() {
+        let mut snapshot = funding_snapshot();
+        snapshot.perp_funding.as_mut().unwrap().value["position"] = json!(-0.05);
+        assert_eq!(
+            normalize_snapshot(&snapshot).funding.reason,
+            ExitEvidenceReason::PerpetualFundingRowInvalid,
+        );
+        let mut snapshot = funding_snapshot();
+        snapshot.perp_funding.as_mut().unwrap().value["unrealised_perpetual_funding"] =
+            json!("1e-19");
+        assert_eq!(
+            normalize_snapshot(&snapshot).funding.reason,
+            ExitEvidenceReason::PerpetualFundingPrecisionUnavailable,
+        );
+    }
+
+    #[test]
+    fn funding_rejects_stale_receipts_and_settlement_rollover() {
+        let mut snapshot = funding_snapshot();
+        snapshot.completed_received_ns = snapshot.account_received_ns + MAX_OBSERVATION_AGE_NS + 1;
+        assert_eq!(
+            normalize_snapshot(&snapshot).funding.reason,
+            ExitEvidenceReason::PerpetualFundingReceiptsStale,
+        );
+        let mut snapshot = funding_snapshot();
+        snapshot.account_received_wall_ns = SESSION_START - SECOND;
+        snapshot.perp_funding.as_mut().unwrap().received_wall_ns = SESSION_START;
+        assert_eq!(
+            normalize_snapshot(&snapshot).funding.reason,
+            ExitEvidenceReason::PerpetualFundingSessionMismatch,
+        );
+    }
+
+    #[test]
+    fn fee_basis_uses_fresh_index_and_rounds_up_to_quote_micros() {
+        let mut snapshot = funding_snapshot();
+        snapshot.perp_ticker = Some(observation(
+            json!({
+                "index": "45000.123456000000000001",
+                "mark_price": 55_000,
+                "mark_timestamp": SESSION_START / SECOND,
+            }),
+            2 * SECOND,
+            SESSION_START + 2 * SECOND,
+        ));
+        let evidence = normalize_snapshot(&snapshot);
+        assert_eq!(evidence.fee_basis_price_quote, Some(45_000_123_457));
+        assert_eq!(evidence.close_fee_rate_ppm, None);
+
+        snapshot.completed_received_ns = MAX_OBSERVATION_AGE_NS + 1;
+        assert_eq!(normalize_snapshot(&snapshot).fee_basis_price_quote, None);
+    }
+
+    #[test]
+    fn quote_micros_round_signed_wire_decimals_in_the_requested_direction() {
+        for (wire, floor, ceil) in [
+            ("1e-18", 0, 1),
+            ("-1e-18", -1, 0),
+            ("75482.00456251077", 75_482_004_562, 75_482_004_563),
+            ("-75482.00456251077", -75_482_004_563, -75_482_004_562),
+            ("1.000001", 1_000_001, 1_000_001),
+        ] {
+            let value = serde_json::from_str(wire).unwrap();
+            assert_eq!(quote_micros(&value, false), Some(floor));
+            assert_eq!(quote_micros(&value, true), Some(ceil));
+        }
+        assert_eq!(quote_micros(&json!("1e-19"), true), None);
+        assert_eq!(quote_micros(&json!("9223372036854.7758071"), true), None);
+    }
+
+    #[test]
+    fn exit_book_excludes_implied_amounts_and_retains_venue_timing() {
+        let mut snapshot = funding_snapshot();
+        snapshot.perp_book = Some(observation(
+            json!({
+                "time": SESSION_START / SECOND,
+                "bids": [[100, 0.02, 0.02]],
+                "asks": [[101, 0.04, 0], [102, 0.03, 0.01]],
+            }),
+            2 * SECOND,
+            SESSION_START + 2 * SECOND,
+        ));
+        let book = normalize_snapshot(&snapshot).book.unwrap();
+        assert_eq!(book.age_ns, 3 * SECOND);
+        assert_eq!(book.best_ask_quote_micros, 101_000_000);
+        assert_eq!(
+            book.asks,
+            vec![ExitBookLevel {
+                price_quote_micros: 102_000_000,
+                quantity_base_nanos: 10_000_000,
+            }]
+        );
     }
 }

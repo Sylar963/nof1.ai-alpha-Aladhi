@@ -528,6 +528,36 @@ impl DashboardState {
                     json!("The hedge mark has expired; waiting for a fresh valuation.");
             }
         }
+        let shadow_reason = if !account_live || !activity_live {
+            Some("Account or activity feed is not live.")
+        } else if pending {
+            Some("The latest hedge evidence is waiting for durable acknowledgment.")
+        } else if hedge["journal_status"] != "durable" {
+            Some("The episode journal is not available.")
+        } else if inventory.is_some_and(|inventory| inventory != 0.0) && !mark_current {
+            Some("The hedge mark is no longer fresh.")
+        } else {
+            None
+        };
+        if hedge.get("shadow_exit").is_none() {
+            hedge["shadow_exit"] =
+                crate::shadow_runtime::unavailable("Waiting for shadow evidence.");
+        }
+        if let Some(shadow) = hedge.get_mut("shadow_exit") {
+            let elapsed = shadow["publication_ms"]
+                .as_u64()
+                .and_then(|published| now_ms.checked_sub(published));
+            let expired = elapsed
+                .is_none_or(|elapsed| elapsed >= shadow["fresh_for_ms"].as_u64().unwrap_or(0));
+            if let Some(reason) = shadow_reason {
+                crate::shadow_runtime::expire(shadow, reason);
+            } else if expired {
+                crate::shadow_runtime::expire(
+                    shadow,
+                    "Shadow book or account evidence has expired.",
+                );
+            }
+        }
         let journal_durable = hedge["journal_status"] == "durable";
         let error = self
             .account
@@ -962,6 +992,7 @@ pub(crate) fn demo_snapshot() -> ThalexSnapshot {
             &perp,
         ]}),
         perp_position: Some(perp),
+        perp_funding: None,
         perp_instrument: None,
         perp_ticker: Some(ticker(75_100.0)),
         perp_book: None,
@@ -1232,5 +1263,23 @@ mod tests {
         let view = state.view(1_000);
         assert_eq!(view["hedge"]["journal_status"], "error");
         assert!(view["hedge"]["worst_pnl"].is_null());
+    }
+    #[test]
+    fn shadow_quotes_expire_without_new_revision_and_are_hidden_while_pending() {
+        let mut state = DashboardState::demo(1_000);
+        let account = demo_snapshot().observation.account;
+        let value = json!({"journal_status":"durable","receipt_sequence":1,"shadow_exit":{"stale":false,"publication_ms":1000,"fresh_for_ms":100,"clip":{"quantity":0.01},"proposal":{"quantity":0.01},"execution_blockers":["No execution"]}});
+        state.episode_update(Some(account.clone()), value.clone());
+        let fresh = state.view(1099);
+        assert_eq!(fresh["hedge"]["shadow_exit"]["stale"], false);
+        let expired = state.view(1100);
+        assert_eq!(fresh["revision"], expired["revision"]);
+        assert!(expired["hedge"]["shadow_exit"]["proposal"].is_null());
+        state.episode_pending(2);
+        let pending = state.view(1000);
+        assert!(pending["hedge"]["shadow_exit"]["clip"].is_null());
+        state.episode_error("Storage error");
+        let error = state.view(1000);
+        assert_eq!(error["hedge"]["shadow_exit"]["stale"], true);
     }
 }

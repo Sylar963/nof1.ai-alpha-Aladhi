@@ -3,8 +3,9 @@
 This workspace implements offline measurement and the first read-only public
 feed capture slice of the Rust migration, plus a shadow-only short-hedge profit
 observer. Explicit account commands can load Thalex testnet credentials for
-read-only access; the executable cannot submit orders and has no Python FFI or
-LLM dependency. The read-only live browser dashboard is served by Rust; existing replay assets
+read-only access. The separate `testnet-cover-once` command can submit one fixed
+reduce-only testnet market buy; the browser never submits orders. The executable
+has no Python FFI or LLM dependency. The read-only live browser dashboard is served by Rust; existing replay assets
 and running Python collectors remain separate.
 
 ## Launch the live dashboard
@@ -116,6 +117,79 @@ frontend checks run with `node src/gui/live_web/app.js --self-test` from the
 repository root. NiceGUI remains deprecated; the launcher for that compatibility
 application is `run-desktop.sh`.
 
+## Cost-aware observed exit advisor
+
+The browser's **Shadow exit advisor** assesses a hypothetical 0.01 BTC buyback
+against the current observed FIFO short. It reports marked and liquidation P&L,
+the worst observed net loss/recovery amount, whole-short and clip cost estimates,
+remaining inventory and post-cover delta. It records at most one sampled crossing
+per episode and requires new below-to-above evidence after manual fills. A clip
+that would lose money after the estimated exit fee does not become a profit
+proposal even when the aggregate episode is profitable.
+
+The journal preserves snapshot-bound book, funding, portfolio and fee-assumption
+evidence so replay uses the same inputs. Quotes expire at their original account,
+mark/index and book lifetimes; stream updates and repeated GETs cannot renew them.
+Replayed data, stale feeds, queue loss and missing costs suppress proposals.
+
+There is no verified account-fee RPC in this adapter. The default fee is unknown,
+which blocks fee-dependent proposals. An operator can explicitly choose a rate
+for **shadow estimation**, separately from any order command:
+
+```bash
+./run-bot.sh --shadow-taker-fee-bps 5
+```
+
+This example is 5 bps per side, matching the published standard Delta 1 tier; it
+is an operator assumption, not an account-rate certificate. Clearing is included
+in that schedule. Estimates use the higher of the fresh index and swept ask,
+native lot fragmentation, the published minimum fee and a conservative rounding
+allowance. The 22 bps cap measures worst swept outright ask versus the visible
+best outright ask; it is not a future market-fill guarantee.
+
+Episode funding uses scoped native realized and unrealized funding counters,
+with a flat baseline and both funding receipts preceding the episode. An omitted
+flat portfolio row is usable only with explicit zero position and all zero native
+unrealized P&L components. Funding remains unknown across a gap, absent source,
+position mismatch, mid-episode startup or the 08:00 UTC settlement boundary.
+Account-wide funding and unknown amounts are never substituted as zero.
+
+Every advisor proposal remains `shadow_only` with orders disabled. Certified fill
+history, operator execution limits and candidate-bound post-fill margin remain
+separate blockers. The venue's `required_margin_for_order` models an inserted
+order and is not presented as margin after a filled buyback.
+
+## One-shot Thalex testnet cover
+
+The operator-initiated execution test is a separate command:
+
+```bash
+rust/target/release/paradex-hedger testnet-cover-once \
+  --env-file "$PWD/.env" \
+  --output "$PWD/data/hedger/testnet-cover-001.ndjson"
+```
+
+Run from the project root after building with `./run-bot.sh` or the Cargo build
+instructions below. It uses Thalex testnet only and has no venue/side/quantity
+overrides. It requires an existing BTC perpetual short of at least 0.01 BTC,
+no scoped open/conditional orders, compatible lot rules and fresh outright depth.
+A flat account is refused without creating an intent or sending an order.
+
+The only insert is **buy 0.01 BTC, market, immediate-or-cancel, reduce-only,
+collar clamp**. It writes and syncs an owner-only intent receipt before sending,
+then records the acknowledgment, available fill evidence and checked post-order
+position. IOC partial fills are recorded. Existing receipt paths are refused.
+A timeout, disconnect or malformed acknowledgment is recorded as an unknown
+submission outcome and is never automatically retried. Resolve an unknown outcome
+against the venue/order identifiers before initiating another test.
+
+The preflight 22 bps sweep threshold does not impose a hard market execution
+price; Thalex's market collar protects the submitted market order. This manual
+operator-sized test does not assess profitability or post-fill portfolio margin,
+and does not arm automated advisor execution. The trader still controls entries.
+The read-only dashboard observes resulting venue facts; uncorrelated fill origins
+remain unknown rather than being guessed from a label.
+
 ## Architecture
 
 ```text
@@ -143,8 +217,8 @@ in each behavior-bearing source file. Missing public API docs fail library build
 
 Prices and quantities in this measurement slice use validated finite binary64,
 matching the Python measurement engine. Exact wire-decimal trade identities are
-retained for deduplication. Exact tick/lot order quantities belong to the future
-execution adapter; this executable cannot submit orders.
+retained for deduplication. The isolated testnet cover command validates native lot increments before its
+fixed order; public capture/replay commands never submit orders.
 
 ## Build and test
 

@@ -27,13 +27,19 @@ const hedgeBadges = {
   blocked: ['Blocked', 'red'],
 };
 const shadowBadges = {
-  flat: ['Flat', 'neutral'],
+  awaiting_episode: ['Awaiting short episode', 'neutral'],
   blocked: ['Blocked', 'red'],
-  waiting: ['Waiting', 'amber'],
-  recovering: ['Recovering', 'amber'],
-  crossed: ['Target crossed', 'green'],
+  awaiting_loss: ['Awaiting observed loss', 'amber'],
+  below_target: ['Below recovery target', 'amber'],
+  awaiting_fresh_crossing: ['Awaiting fresh crossing', 'amber'],
   proposed: ['Clip proposed', 'green'],
+  already_proposed: ['Clip already proposed', 'neutral'],
 };
+const shadowExecutionBlockers = [
+  'Fill history is uncertified.',
+  'Operator execution limits are unverified.',
+  'Post-trade margin is unverified.',
+];
 const historyBadges = {
   awaiting_flat: ['Awaiting flat', 'amber'],
   flat: ['Flat', 'neutral'],
@@ -267,10 +273,14 @@ function paintShadowReasons(element, reasons) {
   listVersions.set(element, signature);
 }
 
-function paintShadowExit(doc, shadow, transportFailed = false) {
+function paintShadowExit(doc, snapshot, transportFailed = false) {
   const byId = (field) => doc.getElementById(`shadow-${field}`);
   const value = (field, input, kind, signed) => setValue(byId(field), input, kind, signed);
-  const stale = shadow && (transportFailed || shadow.stale === true);
+  const hedge = snapshot?.hedge;
+  const shadow = hedge?.shadow_exit;
+  const stale = shadow && (transportFailed || shadow.stale !== false ||
+    snapshot.connection?.account !== 'live' || snapshot.connection?.activity !== 'live' ||
+    hedge.journal_status === 'error' || hedge.journal_status === 'starting');
   const evidence = stale ? null : shadow;
   const clip = evidence?.clip;
   const close = evidence?.whole_close;
@@ -284,17 +294,22 @@ function paintShadowExit(doc, shadow, transportFailed = false) {
   const reasons = stale ? ['Waiting for fresh advisor data.'] : evidence ? evidence.reasons : ['Waiting for advisor data.'];
   paintShadowReasons(byId('reasons'), reasons);
   const blockerList = byId('blocker-list');
-  paintShadowReasons(blockerList, evidence?.execution_blockers);
+  const blockers = evidence?.execution_blockers;
+  paintShadowReasons(blockerList, Array.isArray(blockers) && blockers.length === shadowExecutionBlockers.length &&
+    blockers.every(textValue) ? blockers : shadowExecutionBlockers);
   byId('blockers').hidden = blockerList.hidden;
 
-  const proposal = evidence?.stale === false && evidence.shadow_only === true && evidence.orders_enabled === false &&
-    evidence.basis === 'observed_only' && evidence.proposal?.reduce_only === true ? evidence.proposal : null;
+  const candidate = evidence?.proposal;
+  const proposal = evidence?.shadow_only === true && evidence.orders_enabled === false && evidence.basis === 'observed_only' &&
+    (evidence.status === 'proposed' || evidence.status === 'already_proposed') && candidate?.reduce_only === true &&
+    textValue(candidate.side).toLowerCase() === 'buy' && hasNumber(candidate.quantity) && candidate.quantity > 0 &&
+    candidate.quantity === evidence.clip_quantity ? candidate : null;
   byId('proposal').hidden = !proposal;
-  const order = proposal ? `${formatNumber(proposal.quantity)} · ${textValue(proposal.side) || UNAVAILABLE} · Reduce only` : '';
+  const order = proposal ? `Buy ${formatNumber(proposal.quantity)} BTC · Market · Reduce only` : '';
   setText(byId('proposal-order'), order);
   setOptionalText(byId('proposal-reason'), textValue(proposal?.reason));
 
-  value('clip-quantity', clip?.quantity);
+  value('clip-quantity', evidence?.clip_quantity);
   value('clip-pnl', clip?.incremental_pnl, 'money', true);
   byId('clip-note').hidden = !hasNumber(clip?.incremental_pnl);
   value('clip-remaining', clip?.remaining_inventory);
@@ -351,7 +366,7 @@ function startDashboard(doc) {
     const hedgeFreshness = freshnessBadge(accountFeed, hasHedgeData);
     badge('hedge-freshness', hedgeFreshness === feedBadges.stale ? hedgeFreshness : null);
     badge('hedge-valuation', episodeValuationBadge(hedge, transportError));
-    paintShadowExit(doc, hedge?.shadow_exit, Boolean(transportError));
+    paintShadowExit(doc, snapshot, Boolean(transportError));
     badge('readiness-freshness', transportError ? freshnessBadge(accountFeed, snapshot?.readiness.length > 0) : null);
   }
 
@@ -451,6 +466,7 @@ function startDashboard(doc) {
     }
   }
 
+  paintShadowExit(doc, null);
   poll();
 }
 
@@ -481,6 +497,13 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
       };
       for (const [, id] of html.matchAll(/id="(shadow-[^"]+)"/g)) elements.set(id, doc.createElement());
       return doc;
+    }
+
+    function shadowTestSnapshot(shadow) {
+      return {
+        connection: { account: 'live', activity: 'live' },
+        hedge: { journal_status: 'durable', shadow_exit: shadow },
+      };
     }
 
     test('missing or invalid values stay unavailable and zero remains a measurement', () => {
@@ -528,31 +551,48 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
     test('shadow exit keeps missing evidence unavailable and execution blockers separate', () => {
       const doc = shadowTestDocument();
       const get = (field) => doc.getElementById(`shadow-${field}`);
-      paintShadowExit(doc, {
+      paintShadowExit(doc, shadowTestSnapshot({
         status: 'blocked', stale: false, net_pnl: null, net_liquidation_pnl: null, funding: null, fee_rate_bps: null,
+        clip_quantity: 0.01,
         reasons: ['Funding history unavailable', 'Taker fee unavailable'],
-        execution_blockers: ['Portfolio delta unavailable'],
-      });
+        execution_blockers: shadowExecutionBlockers,
+      }));
       assert.equal(get('status').textContent, 'Blocked');
+      assert.equal(get('clip-quantity').textContent, '0.01');
+      assert.equal(get('clip-cost').textContent, UNAVAILABLE);
       assert.equal(get('funding').textContent, UNAVAILABLE);
       assert.equal(get('fee-rate').textContent, UNAVAILABLE);
       assert.equal(get('liquidation-pnl').textContent, UNAVAILABLE);
       assert.deepEqual(get('reasons').children.map((item) => item.textContent), ['Funding history unavailable', 'Taker fee unavailable']);
-      assert.deepEqual(get('blocker-list').children.map((item) => item.textContent), ['Portfolio delta unavailable']);
+      assert.deepEqual(get('blocker-list').children.map((item) => item.textContent), shadowExecutionBlockers);
       assert.equal(get('blockers').hidden, false);
       assert.equal(get('proposal').hidden, true);
     });
 
-    test('shadow exit renders server clip fields and clears them on stale or failed snapshots', () => {
+    test('shadow exit clears proposal and amounts when its evidence goes stale', () => {
       const doc = shadowTestDocument();
       const get = (field) => doc.getElementById(`shadow-${field}`);
-      const snapshot = {
+      const shadow = {
         status: 'proposed', stale: false, shadow_only: true, orders_enabled: false, basis: 'observed_only',
-        net_pnl: 52, net_liquidation_pnl: 46, recovery_target: 45, funding: 0, fee_rate_bps: 3.5,
-        clip: { quantity: 0.01, incremental_pnl: 5.21, remaining_inventory: -0.09, post_net_delta: 0.025 },
+        clip_quantity: 0.01, net_pnl: 52, net_liquidation_pnl: 46, recovery_target: 45, provisional_recovery: 49,
+        funding: 0, funding_source: 'Observed funding', fee_rate_bps: 3.5, fee_source: 'Operator-configured shadow estimate',
+        whole_close: { quantity: 0.1, buy_cost: 9200, fee: 3.22, average_price: 92000, impact_bps: 2 },
+        clip: { quantity: 0.01, buy_cost: 920, fee: 0.32, incremental_pnl: 5.21, remaining_inventory: -0.09, post_net_delta: 0.025 },
+        margin: { required: 1200, available: 1200, equity: 2400, post_required: 1100, post_available: 1200, post_equity: 2300, status: 'blocked' },
         proposal: { quantity: 0.01, side: 'Buy', reduce_only: true, reason: 'Recovery target crossed' },
       };
-      for (const [evidence, transportFailed] of [[{ ...snapshot, stale: true }, false], [snapshot, true]]) {
+      const snapshot = shadowTestSnapshot(shadow);
+      const withJournalStatus = (journal_status) => ({ ...snapshot, hedge: { ...snapshot.hedge, journal_status } });
+      const staleSnapshots = [
+        [shadowTestSnapshot({ ...shadow, stale: true })],
+        [shadowTestSnapshot({ ...shadow, stale: undefined })],
+        [snapshot, true],
+        [{ ...snapshot, connection: { ...snapshot.connection, account: 'stale' } }],
+        [{ ...snapshot, connection: { ...snapshot.connection, activity: 'disconnected' } }],
+        [withJournalStatus('error')],
+        [withJournalStatus('starting')],
+      ];
+      for (const [staleSnapshot, transportFailed] of staleSnapshots) {
         paintShadowExit(doc, snapshot);
         assert.equal(get('status').textContent, 'Clip proposed');
         assert.equal(get('clip-quantity').textContent, '0.01');
@@ -560,14 +600,22 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
         assert.equal(get('clip-remaining').textContent, '-0.09');
         assert.equal(get('clip-delta').textContent, '0.025');
         assert.equal(get('fee-rate').textContent, '3.5 bps');
+        assert.equal(get('fee-source').textContent, shadow.fee_source);
         assert.equal(get('funding').textContent, '$0.00');
         assert.equal(get('proposal').hidden, false);
-        assert.equal(get('proposal-order').textContent, '0.01 · Buy · Reduce only');
+        assert.equal(get('proposal-order').textContent, 'Buy 0.01 BTC · Market · Reduce only');
 
-        paintShadowExit(doc, evidence, transportFailed);
+        paintShadowExit(doc, staleSnapshot, transportFailed);
         assert.equal(get('status').textContent, 'Stale');
-        assert.equal(get('clip-quantity').textContent, UNAVAILABLE);
-        assert.equal(get('liquidation-pnl').textContent, UNAVAILABLE);
+        for (const field of ['net-pnl', 'liquidation-pnl', 'recovery-target', 'provisional-recovery', 'clip-quantity', 'clip-pnl',
+          'clip-remaining', 'clip-delta', 'clip-cost', 'clip-fee', 'funding', 'fee-rate', 'close-quantity', 'close-cost', 'close-fee',
+          'close-price', 'close-impact', 'margin-equity', 'margin-required', 'margin-available', 'post-equity', 'post-required', 'post-available']) {
+          assert.equal(get(field).textContent, UNAVAILABLE, field);
+        }
+        assert.equal(get('fee-source').hidden, true);
+        assert.equal(get('funding-source').hidden, true);
+        assert.equal(get('clip-note').hidden, true);
+        assert.deepEqual(get('blocker-list').children.map((item) => item.textContent), shadowExecutionBlockers);
         assert.equal(get('proposal').hidden, true);
         assert.equal(get('proposal-order').textContent, '');
         assert.equal(get('proposal-reason').textContent, '');

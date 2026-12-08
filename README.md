@@ -6,7 +6,9 @@
 > the new Rust hedger. Use [Rust runtime and launch instructions](rust/README.md)
 > and the [canonical migration design](docs/superpowers/specs/2026-11-30-paradex-rust-backend-design.md).
 > Launch the read-only Thalex testnet dashboard with `./run-bot.sh`.
-> It serves the browser directly from Rust; order submission remains disabled.
+> It serves the browser directly from Rust; the dashboard remains read-only.
+> A separate explicit `testnet-cover-once` command tests one fixed reduce-only
+> market buy against an existing testnet short; see the Rust instructions.
 > The features and installation instructions below describe the legacy application.
 > See the [NiceGUI removal inventory](src/gui/DEPRECATED_NICEGUI.md).
 

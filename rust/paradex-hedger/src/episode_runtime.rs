@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::episode_journal::Journal;
+use crate::shadow_runtime::{ShadowConfig, ShadowRecord, ShadowState};
 use crate::thalex_account::{PERP_INSTRUMENT, ThalexSnapshot, trade_identity, unix_time_ns};
 use crate::thalex_profit::atoms;
 
@@ -28,6 +29,8 @@ struct Batch {
     schema_version: u32,
     scope: ProfitScope,
     events: Vec<EpisodeEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shadow: Option<Box<ShadowRecord>>,
 }
 
 struct Queued {
@@ -68,6 +71,7 @@ impl EpisodeSink {
     pub(crate) fn connected(&self, account: &AccountKey) -> Result<u64, &'static str> {
         self.send(Command::Batch(Batch {
             schema_version: 1,
+            shadow: None,
             scope: scope(account),
             events: vec![],
         }))
@@ -101,8 +105,17 @@ impl EpisodeSink {
 }
 
 /// Start one owner of the journal and its replay-derived financial state.
+#[cfg(test)]
 pub(crate) fn start(
     path: PathBuf,
+    publish: impl FnMut(Option<AccountKey>, Value) + Send + 'static,
+) -> std::io::Result<(EpisodeSink, JoinHandle<()>)> {
+    start_with_config(path, ShadowConfig::default(), publish)
+}
+
+pub(crate) fn start_with_config(
+    path: PathBuf,
+    config: ShadowConfig,
     mut publish: impl FnMut(Option<AccountKey>, Value) + Send + 'static,
 ) -> std::io::Result<(EpisodeSink, JoinHandle<()>)> {
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
@@ -113,11 +126,17 @@ pub(crate) fn start(
         .spawn(move || {
             let mut last_scope = None;
             let mut last_view = json!({});
-            let result = run(&path, &receiver, &worker_failed, &mut |account, view| {
-                last_scope = account.clone();
-                last_view = view.clone();
-                publish(account, view);
-            });
+            let result = run(
+                &path,
+                config,
+                &receiver,
+                &worker_failed,
+                &mut |account, view| {
+                    last_scope = account.clone();
+                    last_view = view.clone();
+                    publish(account, view);
+                },
+            );
             if let Err(error) = result {
                 worker_failed.store(true, Ordering::Release);
                 if error.contains("scope") {
@@ -144,6 +163,7 @@ pub(crate) fn start(
 
 fn run(
     path: &std::path::Path,
+    config: ShadowConfig,
     receiver: &mpsc::Receiver<Queued>,
     failed: &AtomicBool,
     publish: &mut impl FnMut(Option<AccountKey>, Value),
@@ -160,6 +180,7 @@ fn run(
     if let Some(scope) = state.scope.clone() {
         let batch = Batch {
             schema_version: 1,
+            shadow: None,
             scope,
             events: vec![EpisodeEvent::Gap {
                 reason: "observer_restart".into(),
@@ -187,10 +208,15 @@ fn run(
                         return Err(error);
                     }
                 };
+                let shadow = ShadowRecord::from_snapshot(&snapshot, config);
                 events
                     .chunks(BATCH_EVENTS)
                     .map(|events| Batch {
                         schema_version: 1,
+                        shadow: events
+                            .iter()
+                            .any(|event| matches!(event, EpisodeEvent::Snapshot(_)))
+                            .then(|| Box::new(shadow.clone())),
                         scope: scope(&snapshot.observation.account),
                         events: events.to_vec(),
                     })
@@ -210,6 +236,7 @@ fn run(
                 };
                 vec![Batch {
                     schema_version: 1,
+                    shadow: None,
                     scope: scope(&account),
                     events: vec![EpisodeEvent::Fill(fill)],
                 }]
@@ -223,6 +250,7 @@ fn run(
                 };
                 vec![Batch {
                     schema_version: 1,
+                    shadow: None,
                     scope,
                     events: vec![EpisodeEvent::Gap {
                         reason: "connection_interrupted".into(),
@@ -253,6 +281,13 @@ fn run(
         }
         let mut view = state.view();
         view["receipt_sequence"] = json!(queued.sequence);
+        if let Some(shadow) = view.get_mut("shadow_exit") {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok());
+            crate::shadow_runtime::age_quote(shadow, now);
+        }
         // One acknowledgment covers every chunk of this source observation.
         publish(
             state.scope.as_ref().map(|scope| scope.account.clone()),
@@ -270,6 +305,7 @@ fn persist_gap(
     if let Some(scope) = state.scope.clone() {
         let batch = Batch {
             schema_version: 1,
+            shadow: None,
             scope,
             events: vec![EpisodeEvent::Gap {
                 reason: reason.into(),
@@ -299,12 +335,14 @@ fn check_input(
 struct Replay {
     scope: Option<ProfitScope>,
     tracker: Option<ObservedEpisode>,
+    shadow: ShadowState,
 }
 
 impl Replay {
     fn validate_account(&self, account: &AccountKey) -> Result<(), &'static str> {
         self.validate_scope(&Batch {
             schema_version: 1,
+            shadow: None,
             scope: scope(account),
             events: vec![],
         })
@@ -323,6 +361,28 @@ impl Replay {
                 .is_some_and(|scope| scope != &batch.scope)
         {
             return Err("Hedge journal account or market scope mismatch");
+        }
+        if let Some(record) = &batch.shadow {
+            let snapshots: Vec<_> = batch
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    EpisodeEvent::Snapshot(snapshot) => Some(snapshot),
+                    _ => None,
+                })
+                .collect();
+            if snapshots.len() != 1
+                || snapshots[0].source_wall_ns != record.account_wall_ns
+                || record.evidence.funding.account_received_wall_ns != record.account_wall_ns
+                || record.mark_price_quote.is_some()
+                    && (!snapshots[0].mark_fresh
+                        || snapshots[0].mark_price_quote != record.mark_price_quote)
+                || record
+                    .taker_fee_ppb
+                    .is_some_and(|rate| !(0..=1_000_000_000).contains(&rate))
+            {
+                return Err("Shadow evidence is not bound to its account snapshot");
+            }
         }
         for event in &batch.events {
             let scope = match event {
@@ -348,7 +408,12 @@ impl Replay {
             // The domain quarantines rejected evidence; replay must reproduce the
             // rejection rather than prevent later independently observed flat recovery.
             let _ = tracker.apply(event);
+            if matches!(event, EpisodeEvent::Gap { .. }) {
+                self.shadow.gap();
+            }
         }
+        self.shadow
+            .update(tracker, &batch.scope, batch.shadow.as_deref());
         Ok(())
     }
 
@@ -404,12 +469,13 @@ impl Replay {
             "reason":format!("Observed accounting: {}. Funding and exit costs are unverified; no profit exit is armed.", reason),
             "target":null,"candidate":null,"funding":null,"close_cost":null,
             "last_episode":last_episode,
+            "shadow_exit":self.shadow.view(),
         })
     }
 }
 
 pub(crate) fn error_view(reason: &'static str) -> Value {
-    json!({"state":"blocked","journal_status":"error","history_status":"incomplete","history_continuous":false,"reconciled":false,"valuation_fresh":false,"reason":reason,"target":null,"candidate":null,"unrealized_pnl":null})
+    json!({"shadow_exit":crate::shadow_runtime::unavailable(reason),"state":"blocked","journal_status":"error","history_status":"incomplete","history_continuous":false,"reconciled":false,"valuation_fresh":false,"reason":reason,"target":null,"candidate":null,"unrealized_pnl":null})
 }
 
 fn scope(account: &AccountKey) -> ProfitScope {
@@ -471,7 +537,9 @@ fn normalize_snapshot(snapshot: &ThalexSnapshot) -> Result<Vec<EpisodeEvent>, &'
         position_base,
         outstanding_orders: orders,
         mark_price_quote: ticker
-            .and_then(|ticker| atoms(&ticker.value["mark_price"], 6))
+            .and_then(|ticker| {
+                crate::thalex_exit_evidence::quote_micros(&ticker.value["mark_price"], true)
+            })
             .filter(|value| *value > 0),
         mark_fresh: ticker
             .and_then(|ticker| ticker.mark.as_ref())
@@ -557,6 +625,7 @@ mod tests {
     fn batch(events: Vec<EpisodeEvent>) -> Batch {
         Batch {
             schema_version: 1,
+            shadow: None,
             scope: scope(&account()),
             events,
         }
@@ -644,6 +713,7 @@ mod tests {
         wrong.account.account = "another-synthetic-account".into();
         sink.send(Command::Batch(Batch {
             schema_version: 1,
+            shadow: None,
             scope: wrong,
             events: vec![],
         }))
@@ -852,5 +922,38 @@ mod tests {
         assert_eq!(view["last_episode"]["after_fees_pnl"], -1.362);
         assert_eq!(view["last_episode"]["max_inventory"], 0.05);
         assert_eq!(view["last_episode"]["history_continuous"], true);
+    }
+    #[test]
+    fn shadow_evidence_roundtrips_with_legacy_journal_and_is_bound_to_one_snapshot() {
+        let native = crate::dashboard_state::demo_snapshot();
+        let record = ShadowRecord::from_snapshot(
+            &native,
+            ShadowConfig {
+                taker_fee_ppb: Some(500_000),
+            },
+        );
+        let events = normalize_snapshot(&native).unwrap();
+        let mut batch = Batch {
+            schema_version: 1,
+            scope: scope(&native.observation.account),
+            events,
+            shadow: Some(Box::new(record)),
+        };
+        let mut replay = Replay::default();
+        replay.apply(&batch).unwrap();
+        let encoded = serde_json::to_value(&batch).unwrap();
+        let decoded: Batch = serde_json::from_value(encoded).unwrap();
+        let mut restored = Replay::default();
+        restored.apply(&decoded).unwrap();
+        assert_eq!(replay.view()["shadow_exit"], restored.view()["shadow_exit"]);
+        assert_eq!(restored.view()["shadow_exit"]["fee_rate_bps"], 5.0);
+        assert_eq!(restored.view()["shadow_exit"]["orders_enabled"], false);
+        batch.shadow.as_mut().unwrap().account_wall_ns += 1;
+        assert!(replay.validate_scope(&batch).is_err());
+        let old = serde_json::from_value::<Batch>(
+            json!({"schema_version":1,"scope":batch.scope,"events":[]}),
+        )
+        .unwrap();
+        assert!(old.shadow.is_none());
     }
 }

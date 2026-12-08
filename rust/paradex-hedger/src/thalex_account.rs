@@ -324,6 +324,7 @@ fn elapsed_ns(origin: Instant) -> Result<u64, ThalexPrivateError> {
 enum Method {
     Login,
     AccountBreakdown,
+    Portfolio,
     OpenOrders,
     Ticker,
     Book,
@@ -337,6 +338,7 @@ impl Method {
         match self {
             Self::Login => "public/login",
             Self::AccountBreakdown => "private/account_breakdown",
+            Self::Portfolio => "private/portfolio",
             Self::OpenOrders => "private/open_orders",
             Self::Ticker => "public/ticker",
             Self::Book => "public/book",
@@ -550,6 +552,11 @@ impl Client {
             .flatten()
             .find(|row| row["instrument_name"] == PERP_INSTRUMENT)
             .cloned();
+        let perp_funding = match self.call(Method::Portfolio, json!({}), deadline).await {
+            Ok(portfolio) => perpetual_portfolio_row(portfolio.observation),
+            Err(ThalexPrivateError::Rejected(_, _)) => None,
+            Err(error) => return Err(error),
+        };
         let orders = self
             .call(Method::OpenOrders, json!({}), deadline)
             .await?
@@ -682,6 +689,7 @@ impl Client {
             open_orders,
             raw_account: account.value,
             perp_position,
+            perp_funding,
             perp_instrument,
             perp_ticker,
             perp_book,
@@ -690,6 +698,26 @@ impl Client {
             daily_marks,
         })
     }
+}
+
+fn perpetual_portfolio_row(mut portfolio: ThalexRpcObservation) -> Option<ThalexRpcObservation> {
+    let Value::Array(rows) = portfolio.value else {
+        return None;
+    };
+    let mut perpetual = None;
+    for row in rows {
+        let instrument = row["instrument_name"]
+            .as_str()
+            .filter(|name| valid_symbol(name))?;
+        if instrument == PERP_INSTRUMENT {
+            if perpetual.is_some() {
+                return None;
+            }
+            perpetual = Some(row);
+        }
+    }
+    portfolio.value = perpetual?;
+    Some(portfolio)
 }
 
 fn rpc_deadline(overall: Instant) -> Instant {
@@ -1159,6 +1187,8 @@ pub(crate) struct ThalexSnapshot {
     pub(crate) open_orders: Vec<Value>,
     pub(crate) raw_account: Value,
     pub(crate) perp_position: Option<Value>,
+    /// The BTC perpetual row from the separate authenticated portfolio read.
+    pub(crate) perp_funding: Option<ThalexRpcObservation>,
     pub(crate) perp_instrument: Option<ThalexRpcObservation>,
     pub(crate) perp_ticker: Option<ThalexRpcObservation>,
     pub(crate) perp_book: Option<ThalexRpcObservation>,
@@ -1422,6 +1452,30 @@ mod tests {
             decode_response(r#"{"id":1,"result":[]}"#, 1, Method::OpenOrders.name()).unwrap(),
             json!([])
         );
+    }
+
+    #[test]
+    fn portfolio_funding_keeps_only_the_unique_btc_perpetual_with_original_receipt() {
+        let row = json!({
+            "instrument_name": PERP_INSTRUMENT,
+            "position": "-0.001",
+            "unrealised_perpetual_funding": "-0.000000000000003"
+        });
+        let observation = |value| ThalexRpcObservation {
+            value,
+            received_ns: 10,
+            received_wall_ns: 100,
+            mark: None,
+        };
+        let response = observation(json!([
+            {"instrument_name": "ETH-PERPETUAL", "position": 1},
+            &row,
+        ]));
+        let evidence = perpetual_portfolio_row(response).unwrap();
+        assert_eq!(evidence.value, row);
+        assert_eq!((evidence.received_ns, evidence.received_wall_ns), (10, 100));
+        assert!(perpetual_portfolio_row(observation(json!([&row, &row]))).is_none());
+        assert!(perpetual_portfolio_row(observation(json!([]))).is_none());
     }
 
     #[test]

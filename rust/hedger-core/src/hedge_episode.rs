@@ -571,7 +571,11 @@ impl ObservedEpisode {
         self.latest_fill_ns
     }
 
-    pub(crate) fn shadow_marked_net_quote(&self, mark_quote: i64, funding_quote: i64) -> Option<i64> {
+    pub(crate) fn shadow_marked_net_quote(
+        &self,
+        mark_quote: i64,
+        funding_quote: i64,
+    ) -> Option<i64> {
         let episode = self.reconciled_episode()?;
         let unrealized = episode
             .lots

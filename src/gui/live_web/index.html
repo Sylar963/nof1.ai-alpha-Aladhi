@@ -130,9 +130,9 @@
           </div>
           <dl class="shadow-metrics">
             <div class="metric"><dt>Net marked P&amp;L</dt><dd id="shadow-net-pnl" class="unavailable">Unavailable</dd></div>
-            <div class="metric"><dt>Net P&amp;L after full close</dt><dd id="shadow-liquidation-pnl" class="unavailable">Unavailable</dd></div>
-            <div class="metric"><dt>Recovery target</dt><dd id="shadow-recovery-target" class="unavailable">Unavailable</dd></div>
-            <div class="metric"><dt>Provisional recovery</dt><dd id="shadow-provisional-recovery" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Estimated net P&amp;L after full close</dt><dd id="shadow-liquidation-pnl" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Recovery target (worst net loss)</dt><dd id="shadow-recovery-target" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Provisional target before funding</dt><dd id="shadow-provisional-recovery" class="unavailable">Unavailable</dd></div>
           </dl>
           <ul id="shadow-reasons" class="shadow-reasons" aria-label="Economic signal details">
             <li>Waiting for advisor data.</li>
@@ -147,10 +147,10 @@
             <p id="shadow-proposal-reason" class="candidate-reason" hidden></p>
           </div>
           <dl class="shadow-metrics">
-            <div class="metric"><dt>Buyback clip</dt><dd id="shadow-clip-quantity" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Buyback clip (BTC)</dt><dd id="shadow-clip-quantity" class="unavailable">Unavailable</dd></div>
             <div class="metric"><dt>Incremental clip P&amp;L</dt><dd id="shadow-clip-pnl" class="unavailable" aria-describedby="shadow-clip-note">Unavailable</dd></div>
-            <div class="metric"><dt>Remaining inventory</dt><dd id="shadow-clip-remaining" class="unavailable">Unavailable</dd></div>
-            <div class="metric"><dt>Post-clip net delta</dt><dd id="shadow-clip-delta" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Remaining inventory (BTC)</dt><dd id="shadow-clip-remaining" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Post-clip net delta (BTC)</dt><dd id="shadow-clip-delta" class="unavailable">Unavailable</dd></div>
           </dl>
           <p id="shadow-clip-note" class="shadow-note" hidden>Incremental clip P&amp;L excludes previously booked fees and funding.</p>
           <details class="shadow-evidence">
@@ -164,7 +164,7 @@
             </dl>
             <h3>Estimated full close</h3>
             <dl class="shadow-metrics shadow-close-metrics">
-              <div class="metric"><dt>Quantity</dt><dd id="shadow-close-quantity" class="unavailable">Unavailable</dd></div>
+              <div class="metric"><dt>Quantity (BTC)</dt><dd id="shadow-close-quantity" class="unavailable">Unavailable</dd></div>
               <div class="metric"><dt>Buy cost</dt><dd id="shadow-close-cost" class="unavailable">Unavailable</dd></div>
               <div class="metric"><dt>Exit fee</dt><dd id="shadow-close-fee" class="unavailable">Unavailable</dd></div>
               <div class="metric"><dt>Average buy price</dt><dd id="shadow-close-price" class="unavailable">Unavailable</dd></div>

@@ -1,0 +1,570 @@
+//! Journalable snapshot evidence and observed-only shadow advisor presentation.
+
+use hedger_core::hedge_episode::{EpisodeStatus, ObservedEpisode};
+use hedger_core::hedge_policy::{BASE_ATOMS_PER_UNIT, QUOTE_ATOMS_PER_UNIT};
+use hedger_core::hedge_profit::ProfitScope;
+use hedger_core::portfolio::Portfolio;
+use hedger_core::shadow_exit::{
+    AskLevel, CloseEstimate, ShadowAdvisor, ShadowAssessment, ShadowEvidence,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::thalex_account::ThalexSnapshot;
+use crate::thalex_exit_evidence::{
+    self, ExitEvidence, ExitEvidenceReason, ExitFundingEvidence, quote_micros,
+};
+use crate::thalex_profit::atoms;
+
+const FRESH_NS: u64 = 15_000_000_000;
+const SHADOW_CLIP_BASE: i64 = 10_000_000;
+const MAX_SLIPPAGE_BPS: u32 = 22;
+const ATTOS_PER_MICRO: i128 = 1_000_000_000_000;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ShadowConfig {
+    /// Explicit operator assumption for simulation; never an account-rate certificate.
+    pub(crate) taker_fee_ppb: Option<i64>,
+}
+
+pub(crate) fn parse_fee_bps(value: &str) -> Result<i64, &'static str> {
+    atoms(&Value::String(value.into()), 5)
+        .filter(|value| (0..=1_000_000_000).contains(value))
+        .ok_or("--shadow-taker-fee-bps requires an exact nonnegative rate up to 10000 bps")
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ShadowRecord {
+    pub(crate) evidence: ExitEvidence,
+    pub(crate) mark_price_quote: Option<i64>,
+    pub(crate) mark_age_ns: Option<u64>,
+    pub(crate) net_delta: Option<f64>,
+    pub(crate) required_margin_quote: Option<i64>,
+    pub(crate) available_margin_quote: Option<i64>,
+    pub(crate) margin_equity_quote: Option<i64>,
+    pub(crate) taker_fee_ppb: Option<i64>,
+    pub(crate) account_wall_ns: u64,
+}
+
+impl ShadowRecord {
+    pub(crate) fn from_snapshot(snapshot: &ThalexSnapshot, config: ShadowConfig) -> Self {
+        let mut portfolio = Portfolio::default();
+        let net_delta = portfolio
+            .apply(snapshot.observation.clone())
+            .ok()
+            .and_then(|_| {
+                portfolio
+                    .account(
+                        &snapshot.observation.account,
+                        snapshot.completed_received_ns,
+                        FRESH_NS,
+                    )
+                    .and_then(|view| view.greeks("BTC").delta)
+            });
+        Self {
+            evidence: thalex_exit_evidence::normalize_snapshot(snapshot),
+            mark_price_quote: snapshot.perp_ticker.as_ref().and_then(|ticker| {
+                ticker
+                    .mark
+                    .as_ref()
+                    .filter(|mark| mark.fresh)
+                    .and_then(|_| quote_micros(&ticker.value["mark_price"], true))
+            }),
+            mark_age_ns: snapshot
+                .perp_ticker
+                .as_ref()
+                .and_then(|ticker| ticker.mark.as_ref())
+                .and_then(|mark| mark.source_age_ns),
+            net_delta,
+            // Margin is conservatively quantized for diagnostic display only.
+            // Values beyond the quote quantum remain unavailable rather than guessed.
+            required_margin_quote: quote_micros(&snapshot.raw_account["required_margin"], true),
+            available_margin_quote: quote_micros(&snapshot.raw_account["remaining_margin"], false),
+            margin_equity_quote: quote_micros(&snapshot.raw_account["margin"], false),
+            taker_fee_ppb: config.taker_fee_ppb,
+            account_wall_ns: snapshot.account_received_wall_ns,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FundingBaseline {
+    session_start_ns: u64,
+    wall_ns: u64,
+    total_attos: i128,
+}
+
+pub(crate) struct ShadowState {
+    advisor: ShadowAdvisor,
+    baseline: Option<FundingBaseline>,
+    record: Option<ShadowRecord>,
+    assessment: Option<ShadowAssessment>,
+    revision: u64,
+    funding_reason: &'static str,
+}
+
+impl Default for ShadowState {
+    fn default() -> Self {
+        Self {
+            advisor: ShadowAdvisor::new(SHADOW_CLIP_BASE, MAX_SLIPPAGE_BPS),
+            baseline: None,
+            record: None,
+            assessment: None,
+            revision: 0,
+            funding_reason: "Waiting for an observed flat funding baseline.",
+        }
+    }
+}
+
+impl ShadowState {
+    pub(crate) fn gap(&mut self) {
+        self.baseline = None;
+        self.record = None;
+        self.assessment = None;
+        self.funding_reason = "Funding continuity lost; a new observed flat baseline is required.";
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        episode: &ObservedEpisode,
+        scope: &ProfitScope,
+        record: Option<&ShadowRecord>,
+    ) {
+        if let Some(record) = record {
+            self.record = Some(record.clone());
+        }
+        let Some(record) = &self.record else { return };
+        let view = episode.view();
+        let current = (view.observed_source_wall_ns == Some(record.account_wall_ns))
+            .then(|| funding_total(&record.evidence.funding))
+            .flatten();
+        if view.status == EpisodeStatus::Flat && view.active.is_none() && view.reconciled {
+            self.baseline = current
+                .filter(|_| record.evidence.funding.position_base_nanos == Some(0))
+                .map(|(session_start_ns, wall_ns, total_attos)| FundingBaseline {
+                    session_start_ns,
+                    wall_ns,
+                    total_attos,
+                });
+        }
+        let funding = self
+            .baseline
+            .zip(current)
+            .and_then(|(baseline, (session, wall, total))| {
+                let same_position =
+                    record.evidence.funding.position_base_nanos == view.observed_position_base;
+                let start_precedes_episode = view
+                    .active
+                    .as_ref()
+                    .is_none_or(|active| baseline.wall_ns < active.id);
+                (session == baseline.session_start_ns
+                    && wall >= baseline.wall_ns
+                    && same_position
+                    && start_precedes_episode)
+                    .then(|| total.checked_sub(baseline.total_attos))
+                    .flatten()
+                    .and_then(|delta| i64::try_from(delta.div_euclid(ATTOS_PER_MICRO)).ok())
+            });
+        self.funding_reason = if funding.is_some() {
+            "Observed BTC perpetual funding delta since flat in the current 08:00 UTC session."
+        } else {
+            "Episode funding is not attributable across the required baseline, positions and funding session."
+        };
+        let book = record.evidence.book.as_ref().ok();
+        let instrument = record.evidence.instrument.as_ref().ok();
+        let as_of = record
+            .evidence
+            .as_of_wall_ns
+            .unwrap_or(record.account_wall_ns);
+        let evidence = ShadowEvidence {
+            scope: scope.clone(),
+            as_of_wall_ns: as_of,
+            book_source_wall_ns: book.map(|book| book.source_wall_ns),
+            book_age_ns: book.map(|book| book.age_ns),
+            book_fresh: book.is_some_and(|book| book.age_ns <= FRESH_NS),
+            best_bid_price_quote: book.map(|book| book.best_bid_quote_micros),
+            asks: book.map_or_else(Vec::new, |book| {
+                book.asks
+                    .iter()
+                    .map(|level| AskLevel {
+                        price_quote: level.price_quote_micros,
+                        quantity_base: level.quantity_base_nanos,
+                    })
+                    .collect()
+            }),
+            mark_price_quote: record.mark_price_quote,
+            taker_fee_ppb: record.taker_fee_ppb,
+            // This is sufficient only for an observed simulation under a named
+            // operator assumption; execution retains a separate explicit blocker.
+            fee_verified: record.taker_fee_ppb.is_some(),
+            fee_basis_price_quote: record.evidence.fee_basis_price_quote,
+            minimum_fee_quote: Some(record.evidence.fee_minimum_quote_micros),
+            fee_quantum_quote: Some(record.evidence.fee_quantum_quote_micros),
+            lot_step_base: instrument.map(|instrument| instrument.lot_base_nanos),
+            min_order_base: instrument.map(|instrument| instrument.min_base_nanos),
+            funding_quote: funding,
+            funding_verified: funding.is_some(),
+            current_net_delta: record.net_delta,
+            current_required_margin_quote: record.required_margin_quote,
+            current_available_margin_quote: record.available_margin_quote,
+            current_margin_equity_quote: record.margin_equity_quote,
+            projected_required_margin_quote: None,
+            projected_available_margin_quote: None,
+            projected_margin_equity_quote: None,
+        };
+        self.revision = self.revision.saturating_add(1);
+        self.assessment = Some(self.advisor.observe(episode, &evidence, self.revision));
+    }
+
+    pub(crate) fn view(&self) -> Value {
+        let (Some(record), Some(assessment)) = (&self.record, &self.assessment) else {
+            return unavailable("Waiting for fresh, durably recorded shadow cost evidence.");
+        };
+        let quote =
+            |value: Option<i64>| value.map(|value| value as f64 / QUOTE_ATOMS_PER_UNIT as f64);
+        let base = |value: i64| value as f64 / BASE_ATOMS_PER_UNIT as f64;
+        let close = |estimate: CloseEstimate| {
+            json!({
+                "quantity":base(estimate.quantity_base),"buy_cost":quote(Some(estimate.notional_quote)),
+                "fee":quote(estimate.taker_fee_quote),"average_price":quote(Some(estimate.average_price_quote)),
+                "impact_bps":estimate.worst_impact_bps,
+                "incremental_pnl":quote(estimate.pnl_after_taker_fee_quote),
+                "remaining_inventory":-base(estimate.remaining_short_base),
+                "post_net_delta":estimate.post_cover_net_delta,
+            })
+        };
+        let proposal = assessment.proposal.as_ref().map(|proposal| json!({
+            "id":format!("{}:{}",proposal.episode_id,proposal.revision),
+            "quantity":base(proposal.quantity_base),"side":"buy","reduce_only":true,
+            "reason":"Observed net liquidation P&L crossed the recorded loss-recovery amount. Shadow observation only; execution checks remain blocked.",
+        }));
+        let account_age = assessment
+            .as_of_wall_ns
+            .saturating_sub(record.account_wall_ns);
+        let fresh_ns = FRESH_NS
+            .saturating_sub(account_age)
+            .min(FRESH_NS.saturating_sub(assessment.book_age_ns.unwrap_or(0)))
+            .min(FRESH_NS.saturating_sub(record.mark_age_ns.unwrap_or(FRESH_NS)));
+        let mut reasons = labels(&assessment.reasons);
+        if assessment.funding_quote.is_none() && assessment.episode_id.is_some() {
+            reasons.push(self.funding_reason.into());
+        }
+        if record.taker_fee_ppb.is_none() {
+            reasons.push("Configure an explicit taker fee assumption for shadow estimates.".into());
+        }
+        let mut execution_blockers = labels(&assessment.execution_blockers);
+        execution_blockers.push(
+            "Account fee schedule is not verified; configured fees are simulation assumptions."
+                .into(),
+        );
+        json!({
+            "status":assessment.status,"reasons":reasons,"execution_blockers":execution_blockers,
+            "shadow_only":true,"orders_enabled":false,"basis":"observed_only","stale":false,
+            "clip_quantity":base(assessment.clip_base),"max_slippage_bps":assessment.max_slippage_bps,
+            "net_pnl":quote(assessment.net_pnl_quote),"net_liquidation_pnl":quote(assessment.net_liquidation_quote),
+            "recovery_target":quote(assessment.recovery_target_quote),"provisional_recovery":quote(assessment.provisional_recovery_quote),
+            "funding":quote(assessment.funding_quote),"funding_source":self.funding_reason,
+            "fee_rate_bps":record.taker_fee_ppb.map(|rate| rate as f64 / 100_000.0),
+            "fee_source":if record.taker_fee_ppb.is_some() { "Operator-configured shadow estimate. Account fee schedule unverified." } else { "Account taker fee not configured." },
+            "whole_close":assessment.whole_close.map(close),"clip":assessment.clip.map(close),
+            "proposal":proposal,"as_of_wall_ns":assessment.as_of_wall_ns,"fresh_for_ms":fresh_ns/1_000_000,
+            "margin":{"required":quote(assessment.current_required_margin_quote),"available":quote(assessment.current_available_margin_quote),
+                "equity":quote(assessment.current_margin_equity_quote),"post_required":null,"post_available":null,"post_equity":null,"status":"waiting"},
+        })
+    }
+}
+
+fn funding_total(funding: &ExitFundingEvidence) -> Option<(u64, u64, i128)> {
+    let portfolio_wall = match funding.portfolio_received_wall_ns {
+        Some(wall) => wall,
+        None if funding.reason == ExitEvidenceReason::FlatFundingBaseline
+            && funding.position_base_nanos == Some(0)
+            && funding.unrealised_perpetual_funding_quote_attos == Some(0) =>
+        {
+            funding.account_received_wall_ns
+        }
+        None => return None,
+    };
+    Some((
+        funding.session_start_wall_ns?,
+        funding.account_received_wall_ns.max(portfolio_wall),
+        funding
+            .realised_perpetual_funding_quote_attos?
+            .checked_add(funding.unrealised_perpetual_funding_quote_attos?)?,
+    ))
+}
+
+fn labels(value: &impl Serialize) -> Vec<String> {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_array().cloned())
+        .map_or_else(Vec::new, |rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .map(|text| text.replace('_', " "))
+                .collect()
+        })
+}
+
+pub(crate) fn unavailable(reason: &str) -> Value {
+    json!({"status":"blocked","reasons":[reason],"execution_blockers":["Fill history is uncertified.","Operator execution limits are unverified.","Post-trade margin is unverified."],
+        "shadow_only":true,"orders_enabled":false,"basis":"observed_only","stale":true,"clip_quantity":0.01,
+        "net_pnl":null,"net_liquidation_pnl":null,"recovery_target":null,"provisional_recovery":null,"funding":null,"whole_close":null,"clip":null,"proposal":null,
+        "margin":{"required":null,"available":null,"equity":null,"post_required":null,"post_available":null,"post_equity":null,"status":"waiting"}})
+}
+
+pub(crate) fn expire(view: &mut Value, reason: &str) {
+    if !view.is_object() {
+        *view = unavailable(reason);
+        return;
+    }
+    view["stale"] = json!(true);
+    view["status"] = json!("blocked");
+    view["reasons"] = json!([reason]);
+    for name in [
+        "net_pnl",
+        "net_liquidation_pnl",
+        "recovery_target",
+        "funding",
+        "whole_close",
+        "clip",
+        "proposal",
+    ] {
+        view[name] = Value::Null;
+    }
+}
+
+/// Decay against the original snapshot completion, including later stream events
+/// and queue/disk delay. A clock anomaly expires rather than renews a quote.
+pub(crate) fn age_quote(view: &mut Value, now_wall_ns: Option<u64>) {
+    let remaining = view["fresh_for_ms"].as_u64().unwrap_or(0);
+    let age = view["as_of_wall_ns"]
+        .as_u64()
+        .zip(now_wall_ns)
+        .and_then(|(then, now)| now.checked_sub(then))
+        .map(|age| age / 1_000_000);
+    let remaining = age.map_or(0, |age| remaining.saturating_sub(age));
+    view["fresh_for_ms"] = json!(remaining);
+    if remaining == 0 {
+        expire(
+            view,
+            "Shadow evidence has expired; waiting for a fresh snapshot.",
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::thalex_exit_evidence::{
+        ExitBook, ExitBookLevel, ExitEvidenceReason, ExitInstrument,
+    };
+    use hedger_core::hedge_episode::{EpisodeEvent, EpisodeFill, EpisodeSnapshot};
+    use hedger_core::hedge_ledger::FillAttribution;
+    use hedger_core::hedge_policy::HedgeSide;
+    use hedger_core::portfolio::AccountKey;
+
+    const ORIGIN: u64 = 1_800_000_000_000_000_000;
+    const SECOND: u64 = 1_000_000_000;
+    fn scope() -> ProfitScope {
+        ProfitScope {
+            account: AccountKey {
+                venue: "thalex-testnet".into(),
+                account: "synthetic-shadow".into(),
+            },
+            market: "BTC-PERPETUAL".into(),
+            quote_currency: "USD".into(),
+        }
+    }
+    fn position(t: u64, quantity: i64, mark: i64) -> EpisodeEvent {
+        EpisodeEvent::Snapshot(EpisodeSnapshot {
+            scope: scope(),
+            position_base: quantity,
+            outstanding_orders: 0,
+            mark_price_quote: Some(mark * QUOTE_ATOMS_PER_UNIT),
+            mark_fresh: true,
+            source_wall_ns: ORIGIN + t * SECOND,
+        })
+    }
+    fn sell(t: u64) -> EpisodeEvent {
+        EpisodeEvent::Fill(EpisodeFill {
+            scope: scope(),
+            id: format!("sell-{t}"),
+            side: HedgeSide::Sell,
+            quantity_base: 100_000_000,
+            price_quote: 100_000 * QUOTE_ATOMS_PER_UNIT,
+            fee_quote: Some(QUOTE_ATOMS_PER_UNIT),
+            source_ns: ORIGIN + t * SECOND,
+            origin: FillAttribution::Unknown,
+        })
+    }
+    fn record(t: u64, position: i64, mark: i64) -> ShadowRecord {
+        let wall = ORIGIN + t * SECOND;
+        ShadowRecord {
+            evidence: ExitEvidence {
+                as_of_wall_ns: Some(wall + 100_000_000),
+                book: Ok(ExitBook {
+                    asks: vec![ExitBookLevel {
+                        price_quote_micros: mark * QUOTE_ATOMS_PER_UNIT,
+                        quantity_base_nanos: BASE_ATOMS_PER_UNIT,
+                    }],
+                    best_bid_quote_micros: (mark - 1) * QUOTE_ATOMS_PER_UNIT,
+                    best_ask_quote_micros: mark * QUOTE_ATOMS_PER_UNIT,
+                    source_wall_ns: wall + 50_000_000,
+                    received_wall_ns: wall + 80_000_000,
+                    received_ns: 80_000_000,
+                    age_ns: 50_000_000,
+                }),
+                instrument: Ok(ExitInstrument {
+                    lot_base_nanos: 100_000,
+                    min_base_nanos: 100_000,
+                    tick_quote_micros: QUOTE_ATOMS_PER_UNIT,
+                    max_base_nanos: None,
+                }),
+                funding: ExitFundingEvidence {
+                    account_received_wall_ns: wall,
+                    portfolio_received_wall_ns: Some(wall + 1),
+                    session_start_wall_ns: Some(ORIGIN - SECOND),
+                    position_base_nanos: Some(position),
+                    realised_perpetual_funding_quote_attos: Some(8_000_000_000_000_000),
+                    unrealised_perpetual_funding_quote_attos: Some(0),
+                    latest_settlement: None,
+                    reason: ExitEvidenceReason::EpisodeFundingRequiresFlatBaseline,
+                },
+                close_fee_rate_ppm: None,
+                close_fee_reason: ExitEvidenceReason::AccountTakerFeeScheduleUnverified,
+                post_fill_margin_reason: ExitEvidenceReason::PostFillMarginUnverified,
+                fee_basis_price_quote: Some(mark * QUOTE_ATOMS_PER_UNIT),
+                fee_minimum_quote_micros: 100,
+                fee_quantum_quote_micros: 100,
+            },
+            mark_price_quote: Some(mark * QUOTE_ATOMS_PER_UNIT),
+            mark_age_ns: Some(100_000_000),
+            net_delta: Some(0.2),
+            required_margin_quote: Some(10_000 * QUOTE_ATOMS_PER_UNIT),
+            available_margin_quote: Some(90_000 * QUOTE_ATOMS_PER_UNIT),
+            margin_equity_quote: Some(100_000 * QUOTE_ATOMS_PER_UNIT),
+            taker_fee_ppb: Some(500_000),
+            account_wall_ns: wall,
+        }
+    }
+
+    #[test]
+    fn attributed_funding_and_costs_produce_only_one_observed_shadow_crossing() {
+        let mut tracker = ObservedEpisode::new(scope());
+        let mut shadow = ShadowState::default();
+        tracker.apply(&position(10, 0, 100_000)).unwrap();
+        shadow.update(&tracker, &scope(), Some(&record(10, 0, 100_000)));
+        tracker.apply(&sell(20)).unwrap();
+        shadow.update(&tracker, &scope(), None);
+        tracker.apply(&position(30, -100_000_000, 100_440)).unwrap();
+        shadow.update(&tracker, &scope(), Some(&record(30, -100_000_000, 100_440)));
+        let below = shadow.view();
+        assert_eq!(below["recovery_target"], 45.0);
+        assert_eq!(below["funding"], 0.0);
+        assert!(below["proposal"].is_null());
+        tracker.apply(&position(40, -100_000_000, 99_000)).unwrap();
+        shadow.update(&tracker, &scope(), Some(&record(40, -100_000_000, 99_000)));
+        let crossed = shadow.view();
+        assert_eq!(crossed["status"], "proposed");
+        assert_eq!(crossed["proposal"]["quantity"], 0.01);
+        assert_eq!(crossed["clip"]["remaining_inventory"], -0.09);
+        assert_eq!(crossed["clip"]["post_net_delta"], 0.21000000000000002);
+        assert_eq!(crossed["orders_enabled"], false);
+        assert!(!crossed["execution_blockers"].as_array().unwrap().is_empty());
+        assert!(crossed["margin"]["post_required"].is_null());
+        shadow.update(&tracker, &scope(), Some(&record(40, -100_000_000, 99_000)));
+        assert!(shadow.view()["proposal"].is_null());
+    }
+
+    #[test]
+    fn funding_cannot_be_adopted_mid_episode_or_across_settlement_or_snapshot_mismatch() {
+        let mut tracker = ObservedEpisode::new(scope());
+        let mut shadow = ShadowState::default();
+        tracker.apply(&position(10, 0, 100_000)).unwrap();
+        tracker.apply(&sell(20)).unwrap();
+        tracker.apply(&position(30, -100_000_000, 100_440)).unwrap();
+        shadow.update(&tracker, &scope(), Some(&record(30, -100_000_000, 100_440)));
+        assert!(shadow.view()["funding"].is_null());
+        assert!(shadow.view()["proposal"].is_null());
+        let mut tracker = ObservedEpisode::new(scope());
+        let mut shadow = ShadowState::default();
+        tracker.apply(&position(10, 0, 100_000)).unwrap();
+        shadow.update(&tracker, &scope(), Some(&record(10, 0, 100_000)));
+        tracker.apply(&sell(20)).unwrap();
+        tracker.apply(&position(30, -100_000_000, 100_440)).unwrap();
+        let mut next = record(30, -100_000_000, 100_440);
+        next.evidence.funding.session_start_wall_ns = Some(ORIGIN + SECOND);
+        shadow.update(&tracker, &scope(), Some(&next));
+        assert!(shadow.view()["funding"].is_null());
+        let wrong = record(29, -100_000_000, 100_440);
+        shadow.update(&tracker, &scope(), Some(&wrong));
+        assert!(shadow.view()["funding"].is_null());
+        shadow.gap();
+        shadow.update(&tracker, &scope(), Some(&record(30, -100_000_000, 100_440)));
+        assert!(shadow.view()["funding"].is_null());
+    }
+
+    #[test]
+    fn funding_quantization_is_conservative_for_both_signs_and_both_receipts_precede_entry() {
+        let mut tracker = ObservedEpisode::new(scope());
+        let mut shadow = ShadowState::default();
+        tracker.apply(&position(10, 0, 100_000)).unwrap();
+        let mut baseline = record(10, 0, 100_000);
+        baseline.evidence.funding.portfolio_received_wall_ns = Some(ORIGIN + 25 * SECOND);
+        shadow.update(&tracker, &scope(), Some(&baseline));
+        tracker.apply(&sell(20)).unwrap();
+        tracker.apply(&position(30, -100_000_000, 100_440)).unwrap();
+        shadow.update(&tracker, &scope(), Some(&record(30, -100_000_000, 100_440)));
+        assert!(shadow.view()["funding"].is_null());
+        let mut tracker = ObservedEpisode::new(scope());
+        let mut shadow = ShadowState::default();
+        tracker.apply(&position(10, 0, 100_000)).unwrap();
+        shadow.update(&tracker, &scope(), Some(&record(10, 0, 100_000)));
+        tracker.apply(&sell(20)).unwrap();
+        tracker.apply(&position(30, -100_000_000, 100_440)).unwrap();
+        let mut debit = record(30, -100_000_000, 100_440);
+        debit
+            .evidence
+            .funding
+            .unrealised_perpetual_funding_quote_attos = Some(-1);
+        shadow.update(&tracker, &scope(), Some(&debit));
+        assert_eq!(shadow.view()["funding"], -0.000001);
+    }
+
+    #[test]
+    fn missing_explicit_fee_setting_blocks_economics_without_assuming_zero() {
+        assert_eq!(parse_fee_bps("5").unwrap(), 500_000);
+        assert_eq!(parse_fee_bps("0").unwrap(), 0);
+        assert!(parse_fee_bps("-1").is_err());
+        assert!(parse_fee_bps("NaN").is_err());
+        let mut tracker = ObservedEpisode::new(scope());
+        let mut shadow = ShadowState::default();
+        tracker.apply(&position(10, 0, 100_000)).unwrap();
+        shadow.update(&tracker, &scope(), Some(&record(10, 0, 100_000)));
+        tracker.apply(&sell(20)).unwrap();
+        tracker.apply(&position(30, -100_000_000, 100_440)).unwrap();
+        let mut input = record(30, -100_000_000, 100_440);
+        input.taker_fee_ppb = None;
+        shadow.update(&tracker, &scope(), Some(&input));
+        let view = shadow.view();
+        assert_eq!(view["status"], "blocked");
+        assert!(view["fee_rate_bps"].is_null());
+        assert!(view["clip"]["fee"].is_null());
+        assert!(view["proposal"].is_null());
+    }
+
+    #[test]
+    fn old_quote_cannot_be_renewed_by_a_later_event_or_clock_rollback() {
+        let mut quote = json!({"as_of_wall_ns":ORIGIN,"fresh_for_ms":15000,"proposal":{"quantity":0.01},"clip":{"quantity":0.01},"stale":false});
+        age_quote(&mut quote, Some(ORIGIN + 20 * SECOND));
+        assert_eq!(quote["stale"], true);
+        assert!(quote["proposal"].is_null());
+        assert!(quote["clip"].is_null());
+        let mut quote = json!({"as_of_wall_ns":ORIGIN,"fresh_for_ms":15000,"proposal":{"quantity":0.01},"stale":false});
+        age_quote(&mut quote, Some(ORIGIN - 1));
+        assert_eq!(quote["fresh_for_ms"], 0);
+        assert!(quote["proposal"].is_null());
+    }
+}

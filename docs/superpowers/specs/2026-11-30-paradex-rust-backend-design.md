@@ -124,6 +124,13 @@ post-trade margin remain unresolved. Connected private subscriptions do not sati
 those requirements. No order endpoint or implicit live-trading authorization is
 introduced.
 
+On 2026-12-08 the user authorized cost-aware observed shadow exits and then an
+explicit one-shot Thalex testnet execution test. The separate
+`testnet-cover-once` command can buy 0.01 BTC reduce-only against an existing
+manual short; it cannot create entries, trade options, override its venue/size,
+or arm automatic advisor execution. See [validation](../reports/2026-12-08-shadow-exits-and-testnet-cover.md).
+The browser remains read-only and production/numbered-phase gates remain intact.
+
 The user buys options manually. Automated execution is limited to authorized
 Paradex perpetual hedges. The current Hyperliquid/Thalex application remains a
 separate legacy system; migrating its unrelated features is outside this scope.

@@ -1,4 +1,4 @@
-//! Offline replay and measurement benchmarks for closed public market-data captures.
+//! Rust capture/replay, read-only account dashboard, and explicit one-shot testnet cover.
 
 mod account_cli;
 mod account_profit;
@@ -21,9 +21,12 @@ mod paradex_public;
 mod paradex_shadow;
 mod public_transport;
 mod shadow_capture;
+mod shadow_runtime;
 mod shared_books;
+mod testnet_cover;
 mod thalex_account;
 mod thalex_activity;
+mod thalex_exit_evidence;
 mod thalex_option_greeks;
 mod thalex_profit;
 mod thalex_public;
@@ -44,7 +47,8 @@ use std::time::Instant;
 
 const USAGE: &str = "\
 Usage:
-  paradex-hedger serve [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--demo] [--no-open] [--duration N] [--episode-journal FILE]
+  paradex-hedger testnet-cover-once --env-file FILE --output NEW_PRIVATE_FILE
+  paradex-hedger serve [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--demo] [--no-open] [--duration N] [--episode-journal FILE] [--shadow-taker-fee-bps N]
   paradex-hedger replay --capture DIR [--config FILE] [--checkpoints FILE] --output FILE
   paradex-hedger bench --capture DIR [--config FILE] --iterations N --output FILE
   paradex-hedger decode-frame --source SOURCE --input FILE [--format text|binary]
@@ -94,7 +98,9 @@ struct ReplayRow {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let command = if args.first().is_some_and(|arg| arg == "serve") {
+    let command = if args.first().is_some_and(|arg| arg == "testnet-cover-once") {
+        testnet_cover::run(args.into_iter().skip(1))
+    } else if args.first().is_some_and(|arg| arg == "serve") {
         dashboard_server::run(args.into_iter().skip(1))
     } else if args.first().is_some_and(|arg| {
         arg == "account-credentials"

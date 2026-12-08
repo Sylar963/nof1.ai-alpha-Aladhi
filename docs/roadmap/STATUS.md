@@ -91,6 +91,15 @@ before showing current values. Reconnect/restart gaps preserve observed history
 without asserting continuity; certified fill completeness and trade authorization
 remain unresolved. See [episode ledger validation](../superpowers/reports/2026-12-07-live-hedge-ledger.md).
 
+On 2026-12-08 the cost-aware observed shadow advisor gained scoped funding,
+conservative book/fee estimates, snapshot-bound replay inputs and fresh-crossing
+signals. The user then explicitly requested actual testnet order testing and
+agreed to one 0.01 BTC reduce-only market buy against an existing manual short.
+`testnet-cover-once` provides that isolated operator-triggered path with durable
+intent/outcome receipts and no automatic retry. Live validation found the account
+flat and correctly sent no order. Automatic advisor execution, production trading
+and numbered phase acceptance remain disabled/unaccepted.
+
 ## How to maintain this file
 
 During the active phase, record completed work, current blockers and evidence

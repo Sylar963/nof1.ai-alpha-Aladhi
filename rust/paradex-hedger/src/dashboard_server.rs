@@ -26,7 +26,7 @@ use crate::thalex_account::{
 };
 use crate::thalex_activity::{self, ActivityEvent, EmitError};
 
-const HELP: &str = "Usage: paradex-hedger serve [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--demo] [--no-open] [--duration N] [--episode-journal FILE]\nRead-only Thalex testnet dashboard. No order routes. Bind address must be loopback.";
+const HELP: &str = "Usage: paradex-hedger serve [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--demo] [--no-open] [--duration N] [--episode-journal FILE] [--shadow-taker-fee-bps N]\nRead-only Thalex testnet dashboard. No order routes. Bind address must be loopback.";
 const INDEX: &str = include_str!("../../../src/gui/live_web/index.html");
 const SCRIPT: &str = include_str!("../../../src/gui/live_web/app.js");
 const STYLE: &str = include_str!("../../../src/gui/live_web/style.css");
@@ -36,6 +36,7 @@ struct Options {
     listen: SocketAddr,
     env_file: Option<PathBuf>,
     episode_journal: PathBuf,
+    shadow_config: crate::shadow_runtime::ShadowConfig,
     poll: Duration,
     demo: bool,
     open: bool,
@@ -46,6 +47,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> crate::Result<Option<Optio
     let mut options = Options {
         listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787),
         env_file: None,
+        shadow_config: crate::shadow_runtime::ShadowConfig::default(),
         episode_journal: PathBuf::from("data/hedger/episode-journal.ndjson"),
         poll: Duration::from_secs(2),
         demo: false,
@@ -75,6 +77,14 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> crate::Result<Option<Optio
             }
             "--env-file" => {
                 options.env_file = Some(args.next().ok_or("--env-file requires a path")?.into());
+            }
+            "--shadow-taker-fee-bps" => {
+                let value = args
+                    .next()
+                    .ok_or("--shadow-taker-fee-bps requires a rate")?;
+                options.shadow_config.taker_fee_ppb = Some(crate::shadow_runtime::parse_fee_bps(
+                    value.to_str().ok_or("Invalid fee rate")?,
+                )?);
             }
             "--episode-journal" => {
                 options.episode_journal = args
@@ -152,12 +162,20 @@ async fn serve(options: Options) -> crate::Result<()> {
         (None, None)
     } else {
         let store = service.store.clone();
-        let (sink, worker) =
-            episode_runtime::start(options.episode_journal, move |account, view| {
+        let origin = service.origin;
+        let (sink, worker) = episode_runtime::start_with_config(
+            options.episode_journal,
+            options.shadow_config,
+            move |account, mut view| {
+                if let Some(shadow) = view.get_mut("shadow_exit") {
+                    shadow["publication_ms"] =
+                        json!(u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX));
+                }
                 if let Ok(mut store) = store.lock() {
                     store.episode_update(account, view);
                 }
-            })?;
+            },
+        )?;
         (Some(sink), Some(worker))
     };
     let (stop, stopped) = watch::channel(false);
