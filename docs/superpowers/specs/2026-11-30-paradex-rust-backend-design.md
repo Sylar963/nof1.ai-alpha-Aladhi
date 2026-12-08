@@ -72,6 +72,58 @@ The user selected: "Entire new Paradex backend in Rust; keep the browser UI
 state, measurement, hedge policy, risk enforcement, execution, replay, reports
 and the API serving the existing browser interface.
 
+### Single authoritative runtime and NiceGUI deprecation
+
+On 2026-12-07 the user required a single source of truth and explicitly asked
+to mark NiceGUI deprecated for future trimming. The project's NiceGUI app and
+desktop launcher are now **DEPRECATED**. The replacement is one shared Rust
+backend with one browser UI; the current browser cutover remains unfinished.
+This is a project decision, not upstream-library lifecycle guidance.
+
+- The venue supplies authoritative executions, positions, balances and native
+  margin facts, scoped by venue/account/instrument.
+- The Rust domain reconciles those facts into one application state and owns
+  measurements, calculated Greeks, hedge episodes, proposals and risk decisions.
+  The same core functions serve live observations and offline replay.
+- The immutable event journal preserves evidence and provenance. Read models and
+  UI caches are derived and rebuildable, not independent financial truth.
+- The browser renders backend values and sends commands to that backend. It
+  must not recalculate financial state or implement a second hedge/risk engine.
+- Credentials and effective runtime configuration are resolved and validated
+  backend-side. Environment/config input files may be separate; the UI consumes
+  one sanitized effective configuration and cannot maintain competing defaults.
+- Legacy Python/NiceGUI stays outside the new runtime. Frozen Python references
+  and replay compatibility can remain during migration, without silently serving
+  as the live bot or a fallback in the new launch path.
+
+The [deprecation/removal inventory](../../../src/gui/DEPRECATED_NICEGUI.md)
+identifies entry points and modules to trim after replacement and dependency
+checks. It explicitly preserves browser replay assets, user data and reference
+fixtures. The existing legacy launcher still functions and is marked deprecated;
+no duplicate Rust/NiceGUI live dashboard or second policy implementation is to
+be introduced as a migration shortcut. No trading activation follows from this
+deprecation decision.
+
+The first read-only dashboard slice (2026-12-07) uses `run-bot.sh` to launch
+`paradex-hedger serve`, embedding `src/gui/live_web/` without a Python process.
+One Rust projection owns account/position/Greek presentation and bounded recent
+activity. Full Thalex testnet snapshots and a separate authenticated trade/order
+subscription retain independent connection state. The HTTP interface is GET-only,
+loopback-only, with exact Host/Origin checks and no trading controls. Browser
+polls consume a schema version, per-process instance ID and monotonic revision;
+financial calculations remain backend-side. See [runtime instructions](../../../rust/README.md)
+and [validation evidence](../reports/2026-12-07-live-dashboard.md).
+
+The subsequent observed-episode slice adds a bounded private event journal,
+restart replay, FIFO short accounting, and durable publication acknowledgments.
+It preserves recorded drawdown through additions and partial closes while
+suspending valuation after gaps; it does not certify unknown trades or offline
+P&L. See [observed ledger validation](../reports/2026-12-07-live-hedge-ledger.md).
+Certified fill continuity, episode costs/funding, operator limits and projected
+post-trade margin remain unresolved. Connected private subscriptions do not satisfy
+those requirements. No order endpoint or implicit live-trading authorization is
+introduced.
+
 The user buys options manually. Automated execution is limited to authorized
 Paradex perpetual hedges. The current Hyperliquid/Thalex application remains a
 separate legacy system; migrating its unrelated features is outside this scope.

@@ -1,5 +1,15 @@
 # nof1.ai alpha arena
 
+> **Current development: Rust multi-venue hedge backend + browser UI.**
+> The Python/NiceGUI application and its desktop launcher are **DEPRECATED in this
+> project** and retained for compatibility and future removal. They do not launch
+> the new Rust hedger. Use [Rust runtime and launch instructions](rust/README.md)
+> and the [canonical migration design](docs/superpowers/specs/2026-11-30-paradex-rust-backend-design.md).
+> Launch the read-only Thalex testnet dashboard with `./run-bot.sh`.
+> It serves the browser directly from Rust; order submission remains disabled.
+> The features and installation instructions below describe the legacy application.
+> See the [NiceGUI removal inventory](src/gui/DEPRECATED_NICEGUI.md).
+
 nof1.ai trading bot is an open-source autonomous trading system built by [nof1.ai](https://nof1.ai) as part of the Alpha Arena experiment. It trades real crypto on Hyperliquid using deep reinforcement learning, live market signals, and adaptive AI-driven strategy optimization.
 ### 🌍Language
 <div align="left">
@@ -182,9 +192,10 @@ The system can **dynamically switch the active AI model** if:
 
 > On first run, the bot will prompt to connect API keys, select a model, and set trading limits.
 
-### Run From Source on Linux / WSL
+### Deprecated legacy launcher on Linux / WSL
 
-If you are running the repo locally instead of using the packaged release, use the GTK-backed launcher prepared for this workspace:
+The legacy Python/NiceGUI application can still be run with its GTK-backed
+launcher. This path is deprecated and does not control the Rust hedger:
 
 ```bash
 ./run-desktop.sh

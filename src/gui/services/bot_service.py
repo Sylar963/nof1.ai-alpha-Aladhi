@@ -1,5 +1,7 @@
 """
-Bot Service - Manages bot lifecycle and provides data access for GUI
+DEPRECATED: legacy Python bot lifecycle/data service for NiceGUI.
+Retained for future trimming; audit shared callers before removal.
+See ../DEPRECATED_NICEGUI.md; the Rust hedger owns the new runtime.
 """
 
 import asyncio

@@ -1,0 +1,856 @@
+//! Durable observed hedge accounting on a bounded worker, independent of the UI loop.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::thread::JoinHandle;
+
+use hedger_core::hedge_episode::{EpisodeEvent, EpisodeFill, EpisodeSnapshot, ObservedEpisode};
+use hedger_core::hedge_ledger::FillAttribution;
+use hedger_core::hedge_policy::{BASE_ATOMS_PER_UNIT, HedgeSide, QUOTE_ATOMS_PER_UNIT};
+use hedger_core::hedge_profit::ProfitScope;
+use hedger_core::portfolio::AccountKey;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::episode_journal::Journal;
+use crate::thalex_account::{PERP_INSTRUMENT, ThalexSnapshot, trade_identity, unix_time_ns};
+use crate::thalex_profit::atoms;
+
+const QUEUE_CAPACITY: usize = 16;
+const BATCH_EVENTS: usize = 32;
+const MAX_INPUT_FILLS: usize = 16_384;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    schema_version: u32,
+    scope: ProfitScope,
+    events: Vec<EpisodeEvent>,
+}
+
+struct Queued {
+    sequence: u64,
+    command: Command,
+}
+
+enum Command {
+    Batch(Batch),
+    Gap,
+    Snapshot(Box<ThalexSnapshot>),
+    Trade { account: AccountKey, row: Value },
+}
+
+/// Producer handles never perform filesystem I/O or wait for the journal worker.
+#[derive(Clone)]
+pub(crate) struct EpisodeSink {
+    sender: SyncSender<Queued>,
+    sequence: Arc<AtomicU64>,
+    failed: Arc<AtomicBool>,
+}
+
+impl EpisodeSink {
+    fn send(&self, command: Command) -> Result<u64, &'static str> {
+        let sequence = self
+            .sequence
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if self.failed.load(Ordering::Acquire)
+            || self.sender.try_send(Queued { sequence, command }).is_err()
+        {
+            self.failed.store(true, Ordering::Release);
+            return Err("Hedge journal unavailable or overloaded; episode continuity lost");
+        }
+        Ok(sequence)
+    }
+
+    pub(crate) fn connected(&self, account: &AccountKey) -> Result<u64, &'static str> {
+        self.send(Command::Batch(Batch {
+            schema_version: 1,
+            scope: scope(account),
+            events: vec![],
+        }))
+    }
+
+    pub(crate) fn gap(&self) -> Result<u64, &'static str> {
+        self.send(Command::Gap)
+    }
+
+    pub(crate) fn trade(
+        &self,
+        account: &AccountKey,
+        row: &Value,
+    ) -> Result<Option<u64>, &'static str> {
+        if row["instrument_name"]
+            .as_str()
+            .is_some_and(|name| name != PERP_INSTRUMENT)
+        {
+            return Ok(None);
+        }
+        self.send(Command::Trade {
+            account: account.clone(),
+            row: row.clone(),
+        })
+        .map(Some)
+    }
+
+    pub(crate) fn snapshot(&self, snapshot: Box<ThalexSnapshot>) -> Result<u64, &'static str> {
+        self.send(Command::Snapshot(snapshot))
+    }
+}
+
+/// Start one owner of the journal and its replay-derived financial state.
+pub(crate) fn start(
+    path: PathBuf,
+    mut publish: impl FnMut(Option<AccountKey>, Value) + Send + 'static,
+) -> std::io::Result<(EpisodeSink, JoinHandle<()>)> {
+    let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+    let failed = Arc::new(AtomicBool::new(false));
+    let worker_failed = failed.clone();
+    let worker = std::thread::Builder::new()
+        .name("hedge-episode-journal".into())
+        .spawn(move || {
+            let mut last_scope = None;
+            let mut last_view = json!({});
+            let result = run(&path, &receiver, &worker_failed, &mut |account, view| {
+                last_scope = account.clone();
+                last_view = view.clone();
+                publish(account, view);
+            });
+            if let Err(error) = result {
+                worker_failed.store(true, Ordering::Release);
+                if error.contains("scope") {
+                    publish(None, error_view(error));
+                    return;
+                }
+                if let (Some(previous), Some(error)) =
+                    (last_view.as_object_mut(), error_view(error).as_object())
+                {
+                    previous.extend(error.clone());
+                }
+                publish(last_scope, last_view);
+            }
+        })?;
+    Ok((
+        EpisodeSink {
+            sender,
+            failed,
+            sequence: Arc::new(AtomicU64::new(0)),
+        },
+        worker,
+    ))
+}
+
+fn run(
+    path: &std::path::Path,
+    receiver: &mpsc::Receiver<Queued>,
+    failed: &AtomicBool,
+    publish: &mut impl FnMut(Option<AccountKey>, Value),
+) -> Result<(), &'static str> {
+    let (mut journal, records) =
+        Journal::open(path).map_err(|_| "Hedge journal could not be opened or validated")?;
+    let mut state = Replay::default();
+    for record in records {
+        let batch: Batch =
+            serde_json::from_value(record).map_err(|_| "Invalid hedge journal event schema")?;
+        state.apply(&batch)?;
+    }
+    // A restart cannot establish what happened while the observer was offline.
+    if let Some(scope) = state.scope.clone() {
+        let batch = Batch {
+            schema_version: 1,
+            scope,
+            events: vec![EpisodeEvent::Gap {
+                reason: "observer_restart".into(),
+            }],
+        };
+        journal
+            .append(&serde_json::to_value(&batch).map_err(|_| "Hedge event serialization failed")?)
+            .map_err(|_| "Hedge restart gap could not be persisted")?;
+        state.apply(&batch)?;
+    }
+    publish(
+        state.scope.as_ref().map(|scope| scope.account.clone()),
+        state.view(),
+    );
+    while let Ok(queued) = receiver.recv() {
+        check_input(failed, &mut state, &mut journal)?;
+        let batches = match queued.command {
+            Command::Batch(batch) => vec![batch],
+            Command::Snapshot(snapshot) => {
+                state.validate_account(&snapshot.observation.account)?;
+                let events = match normalize_snapshot(&snapshot) {
+                    Ok(events) => events,
+                    Err(error) => {
+                        persist_gap(&mut state, &mut journal, "invalid_snapshot_input")?;
+                        return Err(error);
+                    }
+                };
+                events
+                    .chunks(BATCH_EVENTS)
+                    .map(|events| Batch {
+                        schema_version: 1,
+                        scope: scope(&snapshot.observation.account),
+                        events: events.to_vec(),
+                    })
+                    .collect()
+            }
+            Command::Trade { account, row } => {
+                state.validate_account(&account)?;
+                let normalized = match normalize_fill(&account, &row) {
+                    Ok(fill) => fill,
+                    Err(error) => {
+                        persist_gap(&mut state, &mut journal, "invalid_trade_input")?;
+                        return Err(error);
+                    }
+                };
+                let Some(fill) = normalized else {
+                    continue;
+                };
+                vec![Batch {
+                    schema_version: 1,
+                    scope: scope(&account),
+                    events: vec![EpisodeEvent::Fill(fill)],
+                }]
+            }
+            Command::Gap => {
+                let Some(scope) = state.scope.clone() else {
+                    let mut view = state.view();
+                    view["receipt_sequence"] = json!(queued.sequence);
+                    publish(None, view);
+                    continue;
+                };
+                vec![Batch {
+                    schema_version: 1,
+                    scope,
+                    events: vec![EpisodeEvent::Gap {
+                        reason: "connection_interrupted".into(),
+                    }],
+                }]
+            }
+        };
+        for mut batch in batches {
+            check_input(failed, &mut state, &mut journal)?;
+            state.validate_scope(&batch)?;
+            batch.events.retain(|event| match event {
+                EpisodeEvent::Fill(fill) => !state
+                    .tracker
+                    .as_ref()
+                    .is_some_and(|tracker| tracker.can_skip_fill(fill)),
+                _ => true,
+            });
+            if batch.events.is_empty() && state.scope.is_some() {
+                continue;
+            }
+            let value =
+                serde_json::to_value(&batch).map_err(|_| "Hedge event serialization failed")?;
+            journal
+                .append(&value)
+                .map_err(|_| "Hedge journal write failed")?;
+            state.apply(&batch)?;
+            check_input(failed, &mut state, &mut journal)?;
+        }
+        let mut view = state.view();
+        view["receipt_sequence"] = json!(queued.sequence);
+        // One acknowledgment covers every chunk of this source observation.
+        publish(
+            state.scope.as_ref().map(|scope| scope.account.clone()),
+            view,
+        );
+    }
+    Ok(())
+}
+
+fn persist_gap(
+    state: &mut Replay,
+    journal: &mut Journal,
+    reason: &str,
+) -> Result<(), &'static str> {
+    if let Some(scope) = state.scope.clone() {
+        let batch = Batch {
+            schema_version: 1,
+            scope,
+            events: vec![EpisodeEvent::Gap {
+                reason: reason.into(),
+            }],
+        };
+        journal
+            .append(&serde_json::to_value(&batch).map_err(|_| "Hedge event serialization failed")?)
+            .map_err(|_| "Hedge gap persistence failed")?;
+        state.apply(&batch)?;
+    }
+    Ok(())
+}
+
+fn check_input(
+    failed: &AtomicBool,
+    state: &mut Replay,
+    journal: &mut Journal,
+) -> Result<(), &'static str> {
+    if failed.load(Ordering::Acquire) {
+        persist_gap(state, journal, "input_overflow_or_invalid")?;
+        return Err("Hedge input lost; restart the observer after checking its journal");
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Replay {
+    scope: Option<ProfitScope>,
+    tracker: Option<ObservedEpisode>,
+}
+
+impl Replay {
+    fn validate_account(&self, account: &AccountKey) -> Result<(), &'static str> {
+        self.validate_scope(&Batch {
+            schema_version: 1,
+            scope: scope(account),
+            events: vec![],
+        })
+    }
+
+    fn validate_scope(&self, batch: &Batch) -> Result<(), &'static str> {
+        if batch.schema_version != 1
+            || batch.events.len() > BATCH_EVENTS
+            || batch.scope.account.venue != "thalex-testnet"
+            || batch.scope.account.account.trim().is_empty()
+            || batch.scope.market != PERP_INSTRUMENT
+            || batch.scope.quote_currency != "USD"
+            || self
+                .scope
+                .as_ref()
+                .is_some_and(|scope| scope != &batch.scope)
+        {
+            return Err("Hedge journal account or market scope mismatch");
+        }
+        for event in &batch.events {
+            let scope = match event {
+                EpisodeEvent::Fill(fill) => Some(&fill.scope),
+                EpisodeEvent::Snapshot(snapshot) => Some(&snapshot.scope),
+                EpisodeEvent::Gap { .. } => None,
+            };
+            if scope.is_some_and(|scope| scope != &batch.scope) {
+                return Err("Hedge event scope mismatch");
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, batch: &Batch) -> Result<(), &'static str> {
+        self.validate_scope(batch)?;
+        if self.scope.is_none() {
+            self.scope = Some(batch.scope.clone());
+            self.tracker = Some(ObservedEpisode::new(batch.scope.clone()));
+        }
+        let tracker = self.tracker.as_mut().ok_or("Hedge tracker unavailable")?;
+        for event in &batch.events {
+            // The domain quarantines rejected evidence; replay must reproduce the
+            // rejection rather than prevent later independently observed flat recovery.
+            let _ = tracker.apply(event);
+        }
+        Ok(())
+    }
+
+    fn view(&self) -> Value {
+        let Some(tracker) = &self.tracker else {
+            return json!({"state":"awaiting_sync","journal_status":"durable","history_status":"awaiting_flat","reconciled":false,"valuation_fresh":false,"reason":"Waiting for the first account observation and an observed flat baseline.","target":null,"candidate":null});
+        };
+        let view = tracker.view();
+        let active = view.active.as_ref();
+        let as_quote =
+            |value: Option<i64>| value.map(|value| value as f64 / QUOTE_ATOMS_PER_UNIT as f64);
+        let max_inventory =
+            active.map(|episode| episode.max_short_base as f64 / BASE_ATOMS_PER_UNIT as f64);
+        let last_episode = view.archived.as_ref().map(|episode| {
+            let after_fees = episode.history_continuous
+                .then(|| episode.realized_gross_quote.zip(episode.fees_quote))
+                .flatten()
+                .and_then(|(gross, fees)| gross.checked_sub(fees));
+            json!({
+                "id":episode.id,
+                "realized_pnl":as_quote(episode.history_continuous.then_some(episode.realized_gross_quote).flatten()),
+                "fees":as_quote(episode.history_continuous.then_some(episode.fees_quote).flatten()),
+                "history_continuous":episode.history_continuous,
+                "after_fees_pnl":as_quote(after_fees),
+                "worst_pnl":as_quote(episode.worst_observed_pnl_quote),
+                "max_inventory":episode.max_short_base as f64 / BASE_ATOMS_PER_UNIT as f64,
+            })
+        });
+        let active_state = if active.is_some() {
+            "observing"
+        } else if view.reconciled {
+            "flat"
+        } else {
+            "awaiting_sync"
+        };
+        let reason = serde_json::to_value(view.reason)
+            .ok()
+            .and_then(|value| value.as_str().map(|value| value.replace('_', " ")))
+            .unwrap_or_else(|| "fills match the observed account position".into());
+        json!({
+            "state":active_state,
+            "journal_status":"durable",
+            "history_status":view.status,
+            "history_continuous":active.is_some_and(|episode| episode.history_continuous),
+            "reconciled":view.reconciled,
+            "valuation_fresh":view.valuation_fresh,
+            "max_inventory":max_inventory,
+            "realized_pnl":as_quote(active.and_then(|episode| episode.realized_gross_quote)),
+            "unrealized_pnl":as_quote(view.valuation_fresh.then(|| active.and_then(|episode| episode.unrealized_gross_quote)).flatten()),
+            "fees":as_quote(active.and_then(|episode| episode.fees_quote)),
+            "worst_pnl":as_quote(active.and_then(|episode| episode.worst_observed_pnl_quote)),
+            "observed_recovery_amount":as_quote(active.and_then(|episode| episode.provisional_recovery_quote)),
+            "reason":format!("Observed accounting: {}. Funding and exit costs are unverified; no profit exit is armed.", reason),
+            "target":null,"candidate":null,"funding":null,"close_cost":null,
+            "last_episode":last_episode,
+        })
+    }
+}
+
+pub(crate) fn error_view(reason: &'static str) -> Value {
+    json!({"state":"blocked","journal_status":"error","history_status":"incomplete","history_continuous":false,"reconciled":false,"valuation_fresh":false,"reason":reason,"target":null,"candidate":null,"unrealized_pnl":null})
+}
+
+fn scope(account: &AccountKey) -> ProfitScope {
+    ProfitScope {
+        account: account.clone(),
+        market: PERP_INSTRUMENT.into(),
+        quote_currency: "USD".into(),
+    }
+}
+
+fn normalize_fill(account: &AccountKey, row: &Value) -> Result<Option<EpisodeFill>, &'static str> {
+    match row["instrument_name"].as_str() {
+        Some(PERP_INSTRUMENT) => {}
+        Some(_) => return Ok(None),
+        None => return Err("Trade activity has no instrument scope"),
+    }
+    Ok(Some(EpisodeFill {
+        scope: scope(account),
+        id: trade_identity(row).ok_or("Invalid hedge trade identity")?,
+        side: match row["direction"].as_str() {
+            Some("buy") => HedgeSide::Buy,
+            Some("sell") => HedgeSide::Sell,
+            _ => return Err("Invalid hedge trade side"),
+        },
+        quantity_base: atoms(&row["amount"], 9)
+            .filter(|value| *value > 0)
+            .ok_or("Invalid hedge trade quantity")?,
+        price_quote: atoms(&row["price"], 6)
+            .filter(|value| *value > 0)
+            .ok_or("Invalid hedge trade price")?,
+        fee_quote: if row["fee"].is_null() {
+            None
+        } else {
+            atoms(&row["fee"], 6)
+        },
+        source_ns: unix_time_ns(&row["time"]).ok_or("Invalid hedge trade timestamp")?,
+        origin: FillAttribution::Unknown,
+    }))
+}
+
+fn normalize_snapshot(snapshot: &ThalexSnapshot) -> Result<Vec<EpisodeEvent>, &'static str> {
+    let scope = scope(&snapshot.observation.account);
+    let position_base = snapshot.perp_position.as_ref().map_or(Ok(0), |row| {
+        atoms(&row["position"], 9).ok_or("Inexact hedge position")
+    })?;
+    let mut orders = 0_u32;
+    for row in &snapshot.open_orders {
+        match row["instrument_name"].as_str() {
+            Some(PERP_INSTRUMENT) => {
+                orders = orders.checked_add(1).ok_or("Too many hedge orders")?
+            }
+            Some(_) => {}
+            None => return Err("Open order instrument unavailable"),
+        }
+    }
+    let ticker = snapshot.perp_ticker.as_ref();
+    let account_event = EpisodeEvent::Snapshot(EpisodeSnapshot {
+        scope,
+        position_base,
+        outstanding_orders: orders,
+        mark_price_quote: ticker
+            .and_then(|ticker| atoms(&ticker.value["mark_price"], 6))
+            .filter(|value| *value > 0),
+        mark_fresh: ticker
+            .and_then(|ticker| ticker.mark.as_ref())
+            .is_some_and(|mark| mark.fresh),
+        source_wall_ns: snapshot.account_received_wall_ns,
+    });
+    if snapshot.recent_trades.rows.len() > MAX_INPUT_FILLS {
+        return Err("Hedge history exceeds the input limit");
+    }
+    let mut fills = Vec::new();
+    for row in &snapshot.recent_trades.rows {
+        if let Some(fill) = normalize_fill(&snapshot.observation.account, row)?
+            && fill.source_ns <= snapshot.account_received_wall_ns
+        {
+            fills.push(fill);
+        }
+    }
+    fills.sort_by(|left, right| {
+        left.source_ns
+            .cmp(&right.source_ns)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let mut events: Vec<_> = fills.into_iter().map(EpisodeEvent::Fill).collect();
+    events.push(account_event);
+    Ok(events)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    struct Temp(std::path::PathBuf);
+    impl Temp {
+        fn new() -> Self {
+            Self(std::env::temp_dir().join(format!(
+                    "hedge-runtime-{}-{}",
+                    std::process::id(),
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                )))
+        }
+        fn journal(&self) -> PathBuf {
+            self.0.join("events.ndjson")
+        }
+    }
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn account() -> AccountKey {
+        AccountKey {
+            venue: "thalex-testnet".into(),
+            account: "synthetic-episode-test".into(),
+        }
+    }
+    fn fill(id: &str, source_ns: u64, side: HedgeSide, quantity: i64, price: i64) -> EpisodeEvent {
+        EpisodeEvent::Fill(EpisodeFill {
+            scope: scope(&account()),
+            id: id.into(),
+            side,
+            quantity_base: quantity,
+            price_quote: price * QUOTE_ATOMS_PER_UNIT,
+            fee_quote: Some(QUOTE_ATOMS_PER_UNIT),
+            source_ns,
+            origin: FillAttribution::Unknown,
+        })
+    }
+    fn snapshot(source_ns: u64, position: i64, mark: i64) -> EpisodeEvent {
+        EpisodeEvent::Snapshot(EpisodeSnapshot {
+            scope: scope(&account()),
+            source_wall_ns: source_ns,
+            position_base: position,
+            outstanding_orders: 0,
+            mark_price_quote: Some(mark * QUOTE_ATOMS_PER_UNIT),
+            mark_fresh: true,
+        })
+    }
+    fn batch(events: Vec<EpisodeEvent>) -> Batch {
+        Batch {
+            schema_version: 1,
+            scope: scope(&account()),
+            events,
+        }
+    }
+    fn receive(receiver: &mpsc::Receiver<Value>, predicate: impl Fn(&Value) -> bool) -> Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let view = receiver
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap();
+            if predicate(&view) {
+                return view;
+            }
+        }
+    }
+
+    #[test]
+    fn durable_actor_replays_drawdown_without_claiming_offline_continuity() {
+        let temp = Temp::new();
+        let (tx, rx) = mpsc::channel();
+        let (sink, worker) = start(temp.journal(), move |_, value| {
+            let _ = tx.send(value);
+        })
+        .unwrap();
+        sink.send(Command::Batch(batch(vec![snapshot(100, 0, 100_000)])))
+            .unwrap();
+        sink.send(Command::Batch(batch(vec![
+            fill("short", 200, HedgeSide::Sell, 100_000_000, 100_000),
+            snapshot(300, -100_000_000, 100_400),
+        ])))
+        .unwrap();
+        let loss = receive(&rx, |value| value["worst_pnl"] == -41.0);
+        assert_eq!(loss["observed_recovery_amount"], 41.0);
+        let sequence = sink
+            .send(Command::Batch(batch(vec![
+                fill("add", 400, HedgeSide::Sell, 100_000_000, 100_200),
+                snapshot(500, -200_000_000, 100_100),
+                fill("partial", 600, HedgeSide::Buy, 100_000_000, 99_900),
+                snapshot(700, -100_000_000, 99_900),
+            ])))
+            .unwrap();
+        let partial = receive(&rx, |value| value["receipt_sequence"] == sequence);
+        assert_eq!(partial["realized_pnl"], 10.0);
+        assert_eq!(partial["unrealized_pnl"], 30.0);
+        assert_eq!(partial["max_inventory"], 0.2);
+        assert_eq!(partial["fees"], 3.0);
+        assert_eq!(partial["worst_pnl"], -41.0);
+        assert!(partial["target"].is_null() && partial["candidate"].is_null());
+        drop(sink);
+        worker.join().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (sink, worker) = start(temp.journal(), move |_, value| {
+            let _ = tx.send(value);
+        })
+        .unwrap();
+        let restored = receive(&rx, |value| value["worst_pnl"] == -41.0);
+        assert_eq!(restored["history_status"], "incomplete");
+        assert_eq!(restored["realized_pnl"], 10.0);
+        assert!(restored["unrealized_pnl"].is_null());
+        assert_eq!(restored["valuation_fresh"], false);
+        drop(sink);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn duplicate_history_is_not_appended_and_scope_error_is_visible_without_foreign_pnl() {
+        let temp = Temp::new();
+        let (tx, rx) = mpsc::channel();
+        let (sink, worker) = start(temp.journal(), move |account, value| {
+            let _ = tx.send((account, value));
+        })
+        .unwrap();
+        let events = vec![
+            snapshot(100, 0, 100_000),
+            fill("short", 200, HedgeSide::Sell, 100_000_000, 100_000),
+            snapshot(300, -100_000_000, 100_400),
+        ];
+        sink.send(Command::Batch(batch(events))).unwrap();
+        let repeated = fill("short", 200, HedgeSide::Sell, 100_000_000, 100_000);
+        for _ in 0..5 {
+            sink.send(Command::Batch(batch(vec![repeated.clone()])))
+                .unwrap();
+        }
+        let mut wrong = scope(&account());
+        wrong.account.account = "another-synthetic-account".into();
+        sink.send(Command::Batch(Batch {
+            schema_version: 1,
+            scope: wrong,
+            events: vec![],
+        }))
+        .unwrap();
+        drop(sink);
+        worker.join().unwrap();
+        let (journal, records) = Journal::open(&temp.journal()).unwrap();
+        assert_eq!(records.len(), 1);
+        drop(journal);
+        let (account, error) = rx.try_iter().last().unwrap();
+        assert!(account.is_none());
+        assert_eq!(error["journal_status"], "error");
+        assert!(error["worst_pnl"].is_null());
+    }
+
+    #[test]
+    fn overflow_is_latched_and_persists_a_gap_before_any_more_financial_publication() {
+        let temp = Temp::new();
+        let (tx, rx) = mpsc::channel();
+        let (sink, worker) = start(temp.journal(), move |_, value| {
+            let _ = tx.send(value);
+        })
+        .unwrap();
+        sink.send(Command::Batch(batch(vec![snapshot(100, 0, 100_000)])))
+            .unwrap();
+        receive(&rx, |value| value["state"] == "flat");
+        sink.failed.store(true, Ordering::Release);
+        sink.sender
+            .send(Queued {
+                sequence: 2,
+                command: Command::Gap,
+            })
+            .unwrap();
+        let error = receive(&rx, |value| value["journal_status"] == "error");
+        assert_eq!(error["history_continuous"], false);
+        assert_eq!(error["valuation_fresh"], false);
+        assert!(sink.connected(&account()).is_err());
+        drop(sink);
+        worker.join().unwrap();
+        let (journal, records) = Journal::open(&temp.journal()).unwrap();
+        assert_eq!(records.last().unwrap()["events"][0]["type"], "gap");
+        drop(journal);
+    }
+
+    #[test]
+    fn normalization_keeps_signed_rebates_and_unknown_subatom_fees_and_excludes_options() {
+        let row = json!({"instrument_name":PERP_INSTRUMENT,"trade_id":"t1","order_id":"o1","direction":"sell","amount":"0.1","price":"100000.10","fee":"-0.25","time":"1796600000.500000001"});
+        let fill = normalize_fill(&account(), &row).unwrap().unwrap();
+        assert_eq!(fill.quantity_base, 100_000_000);
+        assert_eq!(fill.price_quote, 100_000_100_000);
+        assert_eq!(fill.fee_quote, Some(-250_000));
+        assert_eq!(fill.source_ns, 1_796_600_000_500_000_001);
+        assert_eq!(fill.origin, FillAttribution::Unknown);
+        let mut tiny_fee = row.clone();
+        tiny_fee["fee"] = json!("8.250000000000000001e-7");
+        assert!(
+            normalize_fill(&account(), &tiny_fee)
+                .unwrap()
+                .unwrap()
+                .fee_quote
+                .is_none()
+        );
+        let mut option = row;
+        option["instrument_name"] = json!("BTC-26MAR27-75000-C");
+        assert!(normalize_fill(&account(), &option).unwrap().is_none());
+    }
+
+    #[test]
+    fn history_fills_are_before_account_reconciliation_and_never_from_its_future() {
+        let mut native = crate::dashboard_state::demo_snapshot();
+        native.account_received_wall_ns = 300;
+        native.open_orders = vec![json!({"instrument_name":"BTC-26MAR27-75000-C"})];
+        native.recent_trades.rows = vec![
+            json!({"instrument_name":PERP_INSTRUMENT,"trade_id":"future","order_id":"o1","direction":"sell","amount":"0.1","price":"100000","fee":"1","time":"0.000000301"}),
+            json!({"instrument_name":PERP_INSTRUMENT,"trade_id":"past","order_id":"o2","direction":"sell","amount":"0.1","price":"100000","fee":"1","time":"0.000000200"}),
+        ];
+        let events = normalize_snapshot(&native).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], EpisodeEvent::Fill(fill) if fill.source_ns == 200));
+        assert!(
+            matches!(&events[1], EpisodeEvent::Snapshot(snapshot) if snapshot.outstanding_orders == 0)
+        );
+    }
+    #[test]
+    fn pending_fill_hides_the_preceding_marked_value() {
+        let mut state = Replay::default();
+        state
+            .apply(&batch(vec![
+                snapshot(100, 0, 100_000),
+                fill("short", 200, HedgeSide::Sell, 100_000_000, 100_000),
+                snapshot(300, -100_000_000, 100_400),
+            ]))
+            .unwrap();
+        assert_eq!(state.view()["unrealized_pnl"], -40.0);
+        state
+            .apply(&batch(vec![fill(
+                "add",
+                400,
+                HedgeSide::Sell,
+                100_000_000,
+                100_100,
+            )]))
+            .unwrap();
+        let pending = state.view();
+        assert!(pending["unrealized_pnl"].is_null());
+        assert_eq!(pending["worst_pnl"], -41.0);
+        assert_eq!(pending["valuation_fresh"], false);
+    }
+
+    #[test]
+    fn rejected_native_input_records_a_gap_and_foreign_scope_wins_before_normalization() {
+        for foreign in [false, true] {
+            let temp = Temp::new();
+            let (tx, rx) = mpsc::channel();
+            let (sink, worker) = start(temp.journal(), move |account, value| {
+                let _ = tx.send((account, value));
+            })
+            .unwrap();
+            sink.send(Command::Batch(batch(vec![snapshot(100, 0, 100_000)])))
+                .unwrap();
+            let mut native = crate::dashboard_state::demo_snapshot();
+            native.observation.account = account();
+            if foreign {
+                native.observation.account.account = "foreign-synthetic".into();
+            }
+            native.perp_position.as_mut().unwrap()["position"] = json!("inexact");
+            sink.snapshot(Box::new(native)).unwrap();
+            drop(sink);
+            worker.join().unwrap();
+            let (scope, error) = rx.try_iter().last().unwrap();
+            assert_eq!(error["journal_status"], "error");
+            let (journal, records) = Journal::open(&temp.journal()).unwrap();
+            if foreign {
+                assert!(scope.is_none());
+                assert_eq!(records.len(), 1);
+                assert!(error["reason"].as_str().unwrap().contains("scope"));
+            } else {
+                assert_eq!(records.last().unwrap()["events"][0]["type"], "gap");
+            }
+            drop(journal);
+        }
+    }
+    #[test]
+    fn interrupted_archive_does_not_present_partial_realized_pnl_as_a_final_result() {
+        let mut state = Replay::default();
+        state
+            .apply(&batch(vec![
+                snapshot(100, 0, 100_000),
+                fill("short", 200, HedgeSide::Sell, 100_000_000, 100_000),
+                snapshot(300, -100_000_000, 100_400),
+                EpisodeEvent::Gap {
+                    reason: "offline".into(),
+                },
+                snapshot(400, 0, 100_000),
+            ]))
+            .unwrap();
+        let last = &state.view()["last_episode"];
+        assert_eq!(last["history_continuous"], false);
+        assert!(last["realized_pnl"].is_null() && last["fees"].is_null());
+        assert!(last["after_fees_pnl"].is_null());
+        assert_eq!(last["worst_pnl"], -41.0);
+    }
+    #[test]
+    fn closed_hedge_result_separates_gross_gain_from_fees_and_remains_visible_at_flat() {
+        let mut state = Replay::default();
+        let fills = [
+            ("s1", 200, HedgeSide::Sell, 16_400_000, 100_002, 387_000),
+            ("s2", 200, HedgeSide::Sell, 33_600_000, 100_001, 792_800),
+            ("b1", 400, HedgeSide::Buy, 2_900_000, 99_960, 68_400),
+            ("b2", 400, HedgeSide::Buy, 13_500_000, 99_982, 318_300),
+            ("b3", 400, HedgeSide::Buy, 33_600_000, 99_983, 792_100),
+        ];
+        state
+            .apply(&batch(vec![snapshot(100, 0, 100_000)]))
+            .unwrap();
+        for (id, at, side, quantity, price, fee) in &fills[..2] {
+            let mut event = fill(id, *at, *side, *quantity, *price);
+            if let EpisodeEvent::Fill(fill) = &mut event {
+                fill.fee_quote = Some(*fee);
+            }
+            state.apply(&batch(vec![event])).unwrap();
+        }
+        // An old account state can arrive just after the stream executions.
+        state
+            .apply(&batch(vec![snapshot(201, 0, 100_000)]))
+            .unwrap();
+        assert_eq!(state.view()["reconciled"], false);
+        state
+            .apply(&batch(vec![snapshot(300, -50_000_000, 100_000)]))
+            .unwrap();
+        for (id, at, side, quantity, price, fee) in &fills[2..] {
+            let mut event = fill(id, *at, *side, *quantity, *price);
+            if let EpisodeEvent::Fill(fill) = &mut event {
+                fill.fee_quote = Some(*fee);
+            }
+            state.apply(&batch(vec![event])).unwrap();
+        }
+        state
+            .apply(&batch(vec![snapshot(500, 0, 100_000)]))
+            .unwrap();
+        let view = state.view();
+        assert_eq!(view["state"], "flat");
+        assert!(view["realized_pnl"].is_null());
+        assert_eq!(view["last_episode"]["realized_pnl"], 0.9966);
+        assert_eq!(view["last_episode"]["fees"], 2.3586);
+        assert_eq!(view["last_episode"]["after_fees_pnl"], -1.362);
+        assert_eq!(view["last_episode"]["max_inventory"], 0.05);
+        assert_eq!(view["last_episode"]["history_continuous"], true);
+    }
+}

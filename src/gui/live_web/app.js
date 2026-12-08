@@ -1,0 +1,598 @@
+'use strict';
+
+const UNAVAILABLE = 'Unavailable';
+const POLL_INTERVAL_MS = 1000;
+const REQUEST_TIMEOUT_MS = 4000;
+const MAX_REVISION = 18446744073709551615n;
+const numberFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 6 });
+const moneyFormat = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+const percentFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
+const listVersions = new WeakMap();
+
+const feedBadges = {
+  connecting: ['Connecting', 'amber'],
+  live: ['Live', 'green'],
+  stale: ['Stale', 'amber'],
+  disconnected: ['Disconnected', 'red'],
+  error: ['Error', 'red'],
+};
+const greekBadges = {
+  ready: ['Ready', 'green'], partial: ['Partial', 'amber'], unavailable: [UNAVAILABLE, 'neutral'],
+};
+const hedgeBadges = {
+  flat: ['Flat', 'neutral'],
+  awaiting_sync: ['Awaiting sync', 'amber'],
+  observing: ['Observing', 'amber'],
+  candidate: ['Candidate', 'green'],
+  blocked: ['Blocked', 'red'],
+};
+const shadowBadges = {
+  flat: ['Flat', 'neutral'],
+  blocked: ['Blocked', 'red'],
+  waiting: ['Waiting', 'amber'],
+  recovering: ['Recovering', 'amber'],
+  crossed: ['Target crossed', 'green'],
+  proposed: ['Clip proposed', 'green'],
+};
+const historyBadges = {
+  awaiting_flat: ['Awaiting flat', 'amber'],
+  flat: ['Flat', 'neutral'],
+  pending_reconciliation: ['Pending reconciliation', 'amber'],
+  mark_unavailable: ['Mark unavailable', 'amber'],
+  observing: ['Observing', 'neutral'],
+  incomplete: ['Incomplete', 'amber'],
+};
+const journalBadges = {
+  starting: ['Starting', 'amber'],
+  durable: ['Durable', 'green'],
+  error: ['Error', 'red'],
+  demo: ['Demo', 'neutral'],
+};
+const readinessBadges = {
+  pass: ['Pass', 'green'], waiting: ['Waiting', 'amber'], blocked: ['Blocked', 'red'],
+};
+const greekSources = {
+  linear_perpetual: 'Linear perpetual',
+  venue_and_calculated_forward_black76: 'Venue + Black ’76',
+  venue: 'Venue',
+  portfolio_with_calculated_forward_black76: 'Portfolio + Black ’76',
+  portfolio: 'Portfolio',
+  unavailable: UNAVAILABLE,
+};
+
+function hasNumber(value) {
+  return Number.isFinite(value);
+}
+
+function formatNumber(value, kind = 'number') {
+  if (!hasNumber(value)) return UNAVAILABLE;
+  const normalized = value === 0 ? 0 : value;
+  const magnitude = Math.abs(normalized);
+  if (kind === 'percent') return `${percentFormat.format(normalized)}%`;
+  if (kind === 'money') {
+    if (magnitude > 0 && magnitude < 0.01) {
+      const sign = normalized < 0 ? '−' : '';
+      return `${sign}$${magnitude.toExponential(3)}`;
+    }
+    return moneyFormat.format(normalized);
+  }
+  const number = magnitude > 0 && magnitude < 0.0001 ? normalized.toExponential(3) : numberFormat.format(normalized);
+  return kind === 'bps' ? `${number} bps` : number;
+}
+
+function formatAge(value) {
+  if (!hasNumber(value) || value < 0) return UNAVAILABLE;
+  if (value < 1000) return `${numberFormat.format(value)} ms`;
+  const seconds = value / 1000;
+  return seconds < 60 ? `${seconds.toFixed(1)} s` : `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`;
+}
+
+function textValue(value) {
+  return typeof value === 'string' && value.trim() !== '' ? value : '';
+}
+
+function greekSource(value) {
+  return Object.hasOwn(greekSources, value) ? greekSources[value] : textValue(value);
+}
+
+function setText(element, text) {
+  if (element.textContent !== text) element.textContent = text;
+}
+
+function setOptionalText(element, text) {
+  element.hidden = !text;
+  setText(element, text);
+}
+
+function setValue(element, value, kind, signed = false) {
+  setText(element, formatNumber(value, kind));
+  element.classList.toggle('unavailable', !hasNumber(value));
+  element.classList.toggle('positive', signed && hasNumber(value) && value > 0);
+  element.classList.toggle('negative', signed && hasNumber(value) && value < 0);
+}
+
+function setBadge(element, badge) {
+  element.hidden = !badge;
+  if (badge) {
+    setText(element, badge[0]);
+    element.dataset.tone = badge[1];
+  }
+}
+
+function badgeFor(badges, status) {
+  return Object.hasOwn(badges, status) ? badges[status] : [UNAVAILABLE, 'neutral'];
+}
+
+function freshnessBadge(feed, hasData) {
+  if (feed === 'live') return null;
+  if (feed === 'stale' || hasData) return feedBadges.stale;
+  return [UNAVAILABLE, 'neutral'];
+}
+
+function episodeValuationBadge(hedge, transportError) {
+  if (hedge?.valuation_fresh === true) return transportError ? feedBadges.stale : ['Fresh', 'green'];
+  if (hedge?.valuation_fresh === false && hedge.history_status !== 'flat') return ['Waiting', 'amber'];
+  return [UNAVAILABLE, 'neutral'];
+}
+
+function feedAfterFailure(hasSnapshot) {
+  return hasSnapshot ? 'stale' : 'disconnected';
+}
+
+function parseSnapshot(body) {
+  // The parse context preserves server revision integers larger than Number can represent.
+  const snapshot = JSON.parse(body, (key, value, context) => {
+    if (key !== 'revision' || !Number.isInteger(value) || value < 0) return value;
+    if (Number.isSafeInteger(value)) return BigInt(value);
+    return /^\d+$/.test(context?.source ?? '') ? BigInt(context.source) : value;
+  });
+  if (!snapshot || snapshot.schema_version !== 1 || snapshot.mode !== 'read_only' || snapshot.orders_enabled !== false ||
+      !textValue(snapshot.instance_id) || typeof snapshot.revision !== 'bigint' || snapshot.revision > MAX_REVISION) {
+    throw new Error('The dashboard received an unsupported snapshot.');
+  }
+  if (!snapshot.connection || !snapshot.summary || !snapshot.greeks || !snapshot.hedge ||
+      !Array.isArray(snapshot.positions) || !Array.isArray(snapshot.activity) || !Array.isArray(snapshot.readiness)) {
+    throw new Error('The dashboard received an incomplete snapshot.');
+  }
+  return snapshot;
+}
+
+function acceptsSnapshot(latest, incoming) {
+  return latest === null || incoming.instance_id !== latest.instance_id || incoming.revision >= latest.revision;
+}
+
+function makeNode(parent, tag, className = '', content = '') {
+  const element = parent.ownerDocument.createElement(tag);
+  element.className = className;
+  setText(element, content);
+  parent.append(element);
+  return element;
+}
+
+function numberCell(row, fields) {
+  const cell = makeNode(row, 'td', 'numeric');
+  for (const [value, kind, signed, label] of fields) {
+    const item = makeNode(cell, 'span', 'cell-line');
+    setValue(item, value, kind, signed);
+    if (label) item.setAttribute('aria-label', `${label}: ${item.textContent}`);
+  }
+  return cell;
+}
+
+function positionRow(fragment, position) {
+  const row = makeNode(fragment, 'tr', position.stale === true ? 'stale-row' : '');
+  const instrument = makeNode(row, 'th', 'instrument');
+  instrument.scope = 'row';
+  makeNode(instrument, 'span', 'cell-line', textValue(position.instrument) || UNAVAILABLE);
+  const metadata = [position.underlying, position.kind].map(textValue).filter(Boolean);
+  if (position.stale === true) metadata.push('Stale');
+  if (metadata.length) makeNode(instrument, 'span', 'cell-line cell-detail', metadata.join(' · '));
+
+  numberCell(row, [[position.quantity]]);
+  numberCell(row, [[position.average_price, 'number', false, 'Average price'], [position.mark_price, 'number', false, 'Mark price']]);
+  numberCell(row, [[position.realized_pnl, 'money', true, 'Realized P&L'], [position.unrealized_pnl, 'money', true, 'Open P&L']]);
+  numberCell(row, [[position.delta, 'number', false, 'Delta'], [position.gamma, 'number', false, 'Gamma']]);
+  numberCell(row, [[position.vega, 'number', false, 'Vega'], [position.theta, 'number', false, 'Theta']]);
+  numberCell(row, [[position.cash_delta, 'money', false, 'Cash delta'], [position.cash_gamma, 'money', false, 'Cash gamma']]);
+  makeNode(row, 'td', 'source-cell greek-source-cell', greekSource(position.greek_source) || UNAVAILABLE);
+}
+
+function tradeRow(fragment, trade) {
+  const row = makeNode(fragment, 'tr');
+  const timeCell = makeNode(row, 'td', 'time-cell');
+  const date = hasNumber(trade.time_ms) ? new Date(trade.time_ms) : null;
+  if (date && hasNumber(date.getTime())) {
+    const iso = date.toISOString();
+    const time = makeNode(timeCell, 'time', '', iso.split('T')[1].slice(0, -1));
+    time.dateTime = iso;
+    time.title = iso;
+  } else {
+    makeNode(timeCell, 'span', 'unavailable', UNAVAILABLE);
+  }
+  makeNode(row, 'td', 'instrument', textValue(trade.instrument) || UNAVAILABLE);
+  const side = textValue(trade.side);
+  const tone = side.toLowerCase() === 'buy' ? ' positive' : side.toLowerCase() === 'sell' ? ' negative' : '';
+  makeNode(row, 'td', `side-cell${tone}`, side || UNAVAILABLE);
+  numberCell(row, [[trade.quantity]]);
+  numberCell(row, [[trade.price]]);
+  numberCell(row, [[trade.fee]]);
+  makeNode(row, 'td', 'source-cell', textValue(trade.origin) || UNAVAILABLE);
+  makeNode(row, 'td', 'source-cell', textValue(trade.source) || UNAVAILABLE);
+}
+
+function paintTable(element, rows, drawRow, emptyMessage) {
+  const signature = rows.length ? JSON.stringify(rows) : emptyMessage;
+  if (listVersions.get(element) === signature) return;
+  const fragment = element.ownerDocument.createDocumentFragment();
+  for (const row of rows) drawRow(fragment, row);
+  if (!rows.length) {
+    const row = makeNode(fragment, 'tr');
+    makeNode(row, 'td', 'empty-row', emptyMessage).colSpan = 8;
+  }
+  element.replaceChildren(fragment);
+  listVersions.set(element, signature);
+}
+
+function paintReadiness(element, checks) {
+  const signature = JSON.stringify(checks);
+  if (listVersions.get(element) === signature) return;
+  const fragment = element.ownerDocument.createDocumentFragment();
+  for (const check of checks) {
+    const item = makeNode(fragment, 'li', 'readiness-item');
+    const line = makeNode(item, 'div', 'readiness-line');
+    makeNode(line, 'strong', '', textValue(check.label) || UNAVAILABLE);
+    setBadge(makeNode(line, 'span', 'badge'), badgeFor(readinessBadges, check.status));
+    const detail = textValue(check.detail);
+    if (detail) makeNode(item, 'p', 'readiness-detail', detail);
+  }
+  if (!checks.length) makeNode(fragment, 'li', 'readiness-empty', 'Readiness checks unavailable');
+  element.replaceChildren(fragment);
+  listVersions.set(element, signature);
+}
+
+function shadowBadge(badges, status) {
+  if (Object.hasOwn(badges, status)) return badges[status];
+  const label = textValue(status).replaceAll('_', ' ').trim();
+  return [label.charAt(0).toUpperCase() + label.slice(1) || UNAVAILABLE, 'neutral'];
+}
+
+function paintShadowReasons(element, reasons) {
+  const items = Array.isArray(reasons) ? reasons.map(textValue).filter(Boolean) : [];
+  element.hidden = items.length === 0;
+  const signature = JSON.stringify(items);
+  if (listVersions.get(element) === signature) return;
+  const fragment = element.ownerDocument.createDocumentFragment();
+  for (const reason of items) makeNode(fragment, 'li', '', reason);
+  element.replaceChildren(fragment);
+  listVersions.set(element, signature);
+}
+
+function paintShadowExit(doc, shadow, transportFailed = false) {
+  const byId = (field) => doc.getElementById(`shadow-${field}`);
+  const value = (field, input, kind, signed) => setValue(byId(field), input, kind, signed);
+  const stale = shadow && (transportFailed || shadow.stale === true);
+  const evidence = stale ? null : shadow;
+  const clip = evidence?.clip;
+  const close = evidence?.whole_close;
+  const margin = evidence?.margin;
+  setBadge(byId('status'), stale ? feedBadges.stale : shadowBadge(shadowBadges, evidence?.status));
+  value('net-pnl', evidence?.net_pnl, 'money', true);
+  value('liquidation-pnl', evidence?.net_liquidation_pnl, 'money', true);
+  value('recovery-target', evidence?.recovery_target, 'money');
+  value('provisional-recovery', evidence?.provisional_recovery, 'money');
+
+  const reasons = stale ? ['Waiting for fresh advisor data.'] : evidence ? evidence.reasons : ['Waiting for advisor data.'];
+  paintShadowReasons(byId('reasons'), reasons);
+  const blockerList = byId('blocker-list');
+  paintShadowReasons(blockerList, evidence?.execution_blockers);
+  byId('blockers').hidden = blockerList.hidden;
+
+  const proposal = evidence?.stale === false && evidence.shadow_only === true && evidence.orders_enabled === false &&
+    evidence.basis === 'observed_only' && evidence.proposal?.reduce_only === true ? evidence.proposal : null;
+  byId('proposal').hidden = !proposal;
+  const order = proposal ? `${formatNumber(proposal.quantity)} · ${textValue(proposal.side) || UNAVAILABLE} · Reduce only` : '';
+  setText(byId('proposal-order'), order);
+  setOptionalText(byId('proposal-reason'), textValue(proposal?.reason));
+
+  value('clip-quantity', clip?.quantity);
+  value('clip-pnl', clip?.incremental_pnl, 'money', true);
+  byId('clip-note').hidden = !hasNumber(clip?.incremental_pnl);
+  value('clip-remaining', clip?.remaining_inventory);
+  value('clip-delta', clip?.post_net_delta, 'number', true);
+  value('clip-cost', clip?.buy_cost, 'money');
+  value('clip-fee', clip?.fee, 'money');
+  value('funding', evidence?.funding, 'money', true);
+  setOptionalText(byId('funding-source'), textValue(evidence?.funding_source));
+  value('fee-rate', evidence?.fee_rate_bps, 'bps');
+  setOptionalText(byId('fee-source'), textValue(evidence?.fee_source));
+  value('close-quantity', close?.quantity);
+  value('close-cost', close?.buy_cost, 'money');
+  value('close-fee', close?.fee, 'money');
+  value('close-price', close?.average_price, 'money');
+  value('close-impact', close?.impact_bps, 'bps');
+
+  setBadge(byId('margin-status'), shadowBadge(readinessBadges, margin?.status));
+  value('margin-equity', margin?.equity, 'money');
+  value('margin-required', margin?.required, 'money');
+  value('margin-available', margin?.available, 'money');
+  value('post-equity', margin?.post_equity, 'money');
+  value('post-required', margin?.post_required, 'money');
+  value('post-available', margin?.post_available, 'money');
+}
+
+function startDashboard(doc) {
+  const byId = (id) => doc.getElementById(id);
+  const value = (id, input, kind, signed) => setValue(byId(id), input, kind, signed);
+  const badge = (id, data) => setBadge(byId(id), data);
+  const optional = (id, text) => setOptionalText(byId(id), text);
+  let latest = null;
+
+  function paintHealth(snapshot, transportError = '') {
+    const connection = snapshot?.connection;
+    const accountFeed = transportError ? feedAfterFailure(Boolean(snapshot)) : connection?.account;
+    const activityFeed = transportError ? feedAfterFailure(Boolean(snapshot)) : connection?.activity;
+    badge('account-feed', badgeFor(feedBadges, accountFeed));
+    badge('activity-feed', badgeFor(feedBadges, activityFeed));
+
+    const accountAge = transportError ? UNAVAILABLE : formatAge(connection?.account_age_ms);
+    setText(byId('account-age'), accountAge);
+    byId('account-age').classList.toggle('unavailable', accountAge === UNAVAILABLE);
+    optional('connection-note', transportError || textValue(connection?.last_error));
+
+    const summary = snapshot?.summary;
+    const greeks = snapshot?.greeks;
+    const hedge = snapshot?.hedge;
+    badge('summary-state', freshnessBadge(accountFeed, summary && Object.values(summary).some(hasNumber)));
+    const greeksFreshness = freshnessBadge(accountFeed, greeks && Object.values(greeks).some(hasNumber));
+    badge('greeks-freshness', greeksFreshness === feedBadges.stale ? greeksFreshness : null);
+    badge('positions-state', freshnessBadge(accountFeed, snapshot?.positions.length > 0));
+    badge('activity-state', freshnessBadge(activityFeed, snapshot?.activity.length > 0));
+    const hasHedgeData = hedge && (hasNumber(hedge.inventory) || hasNumber(hedge.worst_pnl) || hedge.last_episode || hedge.candidate);
+    const hedgeFreshness = freshnessBadge(accountFeed, hasHedgeData);
+    badge('hedge-freshness', hedgeFreshness === feedBadges.stale ? hedgeFreshness : null);
+    badge('hedge-valuation', episodeValuationBadge(hedge, transportError));
+    paintShadowExit(doc, hedge?.shadow_exit, Boolean(transportError));
+    badge('readiness-freshness', transportError ? freshnessBadge(accountFeed, snapshot?.readiness.length > 0) : null);
+  }
+
+  function paintSnapshot(snapshot) {
+    const { summary, greeks, positions, activity, hedge, connection, readiness } = snapshot;
+    paintHealth(snapshot);
+    byId('demo-banner').hidden = snapshot.demo !== true;
+    optional('account-label', textValue(snapshot.account_label));
+    value('equity', summary.equity, 'money');
+    value('unrealized-pnl', summary.unrealized_pnl, 'money', true);
+    value('realized-pnl', summary.realized_pnl, 'money', true);
+    value('margin-utilization', summary.margin_utilization_pct, 'percent');
+    value('margin-equity', summary.margin_equity, 'money');
+    value('available-margin', summary.available_margin, 'money');
+    value('required-margin', summary.required_margin, 'money');
+    value('fees', summary.fees, 'money');
+    value('funding', summary.funding, 'money');
+
+    badge('greeks-state', badgeFor(greekBadges, greeks.status));
+    const source = greekSource(greeks.source);
+    optional('greek-source', [textValue(greeks.underlying), source === UNAVAILABLE ? '' : source].filter(Boolean).join(' · '));
+    value('delta', greeks.delta);
+    value('gamma', greeks.gamma);
+    value('vega', greeks.vega);
+    value('theta', greeks.theta);
+    value('cash-delta', greeks.cash_delta, 'money');
+    value('cash-gamma', greeks.cash_gamma, 'money');
+    value('index-price', greeks.index, 'money');
+
+    const positionsLive = connection.account === 'live';
+    const activityLive = connection.activity === 'live';
+    optional('positions-count', positionsLive || positions.length ? String(positions.length) : '');
+    optional('activity-count', activityLive || activity.length ? String(activity.length) : '');
+    paintTable(byId('positions-body'), positions, positionRow, positionsLive ? 'No open positions' : 'Position data unavailable');
+    paintTable(byId('activity-body'), activity, tradeRow, activityLive ? 'No recent trades' : 'Trade activity unavailable');
+
+    badge('hedge-state', badgeFor(hedgeBadges, hedge.state));
+    badge('hedge-history', badgeFor(historyBadges, hedge.history_status));
+    badge('hedge-journal', badgeFor(journalBadges, hedge.journal_status));
+    const reconciliation = hedge.reconciled === true ? ['Matched', 'green'] :
+      hedge.reconciled === false ? ['Waiting', 'amber'] : [UNAVAILABLE, 'neutral'];
+    badge('hedge-reconciliation', reconciliation);
+    value('hedge-inventory', hedge.inventory);
+    value('hedge-max-inventory', hedge.max_inventory);
+    value('hedge-fees', hedge.fees, 'money');
+    value('hedge-realized', hedge.realized_pnl, 'money', true);
+    value('hedge-unrealized', hedge.unrealized_pnl, 'money', true);
+    value('hedge-worst', hedge.worst_pnl, 'money', true);
+    value('hedge-recovery', hedge.observed_recovery_amount, 'money');
+    value('hedge-target', hedge.target, 'money');
+    optional('hedge-reason', textValue(hedge.reason));
+
+    const lastEpisode = hedge.last_episode;
+    byId('last-episode').hidden = !lastEpisode;
+    if (lastEpisode) {
+      value('last-episode-after-fees', lastEpisode.after_fees_pnl, 'money', true);
+      value('last-episode-realized', lastEpisode.realized_pnl, 'money', true);
+      value('last-episode-fees', lastEpisode.fees, 'money');
+      value('last-episode-worst', lastEpisode.worst_pnl, 'money', true);
+      value('last-episode-max-inventory', lastEpisode.max_inventory);
+      optional('last-episode-history-note', lastEpisode.history_continuous === false ? 'Fill history is incomplete for this hedge.' : '');
+    }
+    byId('hedge-candidate').hidden = !hedge.candidate;
+    if (hedge.candidate) {
+      const side = textValue(hedge.candidate.side) || UNAVAILABLE;
+      setText(byId('candidate-order'), `${side} · ${formatNumber(hedge.candidate.quantity)}`);
+      optional('candidate-reason', textValue(hedge.candidate.reason));
+    }
+    const blocked = readiness.filter((check) => check.status === 'blocked').length;
+    const waiting = readiness.filter((check) => check.status === 'waiting').length;
+    badge('readiness-summary', blocked ? [`${blocked} blocked`, 'red'] : waiting ? [`${waiting} waiting`, 'amber'] : null);
+    paintReadiness(byId('readiness-list'), readiness);
+  }
+
+  async function poll() {
+    const start = performance.now();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    let failure = '';
+    try {
+      const response = await fetch('/api/live/state', { cache: 'no-store', signal: controller.signal });
+      if (!response.ok) throw new Error(`The dashboard endpoint returned HTTP ${response.status}.`);
+      const snapshot = parseSnapshot(await response.text());
+      if (!acceptsSnapshot(latest, snapshot)) {
+        throw new Error('The dashboard received an older snapshot.');
+      }
+      paintSnapshot(snapshot);
+      latest = snapshot;
+    } catch (error) {
+      if (controller.signal.aborted) failure = 'The dashboard connection timed out.';
+      else if (error instanceof TypeError || error instanceof SyntaxError) failure = 'The dashboard could not load account state.';
+      else failure = 'The dashboard could not refresh. ' + textValue(error?.message);
+      paintHealth(latest, latest ? `${failure} Showing the last received snapshot.` : failure);
+    } finally {
+      clearTimeout(timeout);
+      setTimeout(poll, Math.max(0, POLL_INTERVAL_MS - (performance.now() - start)));
+    }
+  }
+
+  poll();
+}
+
+if (typeof document !== 'undefined') startDashboard(document);
+
+if (typeof module !== 'undefined' && typeof require !== 'undefined') {
+  module.exports = { acceptsSnapshot, feedAfterFailure, formatAge, formatNumber, freshnessBadge, parseSnapshot, setText };
+
+  if (require.main === module && process.argv.includes('--self-test')) {
+    const assert = require('node:assert/strict');
+    const { test } = require('node:test');
+
+    function shadowTestDocument() {
+      const html = require('node:fs').readFileSync(require('node:path').join(__dirname, 'index.html'), 'utf8');
+      const elements = new Map();
+      const doc = {
+        getElementById: (id) => elements.get(id),
+        createElement: () => ({
+          ownerDocument: doc,
+          textContent: '',
+          dataset: {},
+          classList: { toggle() {} },
+          children: [],
+          append(child) { this.children.push(child); },
+          replaceChildren(fragment) { this.children = fragment.children; },
+        }),
+        createDocumentFragment: () => doc.createElement(),
+      };
+      for (const [, id] of html.matchAll(/id="(shadow-[^"]+)"/g)) elements.set(id, doc.createElement());
+      return doc;
+    }
+
+    test('missing or invalid values stay unavailable and zero remains a measurement', () => {
+      for (const value of [null, undefined, NaN, Infinity, '0']) assert.equal(formatNumber(value), UNAVAILABLE);
+      assert.equal(formatNumber(0), '0');
+      assert.equal(formatNumber(0, 'money'), '$0.00');
+      assert.equal(formatNumber(-0, 'money'), '$0.00');
+      assert.equal(formatNumber(0, 'percent'), '0%');
+      assert.equal(formatAge(0), '0 ms');
+      assert.equal(formatAge(null), UNAVAILABLE);
+    });
+
+    test('scientific notation preserves small nonzero gamma and dollar amounts', () => {
+      assert.equal(formatNumber(-1.25e-9), '-1.250e-9');
+      assert.equal(formatNumber(1.25e-9, 'money'), '$1.250e-9');
+      assert.equal(formatNumber(-0.00231, 'money'), '−$2.310e-3');
+      assert.equal(formatNumber(null, 'money'), UNAVAILABLE);
+    });
+
+    test('broker strings stay literal DOM text', () => {
+      const payload = `<img src=x onerror=alert(1)> & "quotes"`;
+      const stub = { textContent: '', set innerHTML(_) { assert.fail('HTML parsing must never be used'); } };
+      setText(stub, payload);
+      assert.equal(stub.textContent, payload);
+      assert.doesNotMatch(require('node:fs').readFileSync(__filename, 'utf8').split('if (typeof module')[0], /\.innerHTML\b/);
+    });
+
+    test('feed failures label retained data stale and absent data unavailable', () => {
+      assert.equal(feedAfterFailure(true), 'stale');
+      assert.equal(feedAfterFailure(false), 'disconnected');
+      assert.deepEqual(freshnessBadge('stale', true), ['Stale', 'amber']);
+      assert.deepEqual(freshnessBadge('error', true), ['Stale', 'amber']);
+      assert.deepEqual(freshnessBadge('disconnected', false), [UNAVAILABLE, 'neutral']);
+      assert.equal(freshnessBadge('live', true), null);
+    });
+
+    test('episode valuation reflects server readiness and transport freshness', () => {
+      assert.deepEqual(episodeValuationBadge(undefined, ''), [UNAVAILABLE, 'neutral']);
+      assert.deepEqual(episodeValuationBadge({ valuation_fresh: false, history_status: 'flat' }, ''), [UNAVAILABLE, 'neutral']);
+      assert.deepEqual(episodeValuationBadge({ valuation_fresh: false, history_status: 'pending_reconciliation' }, ''), ['Waiting', 'amber']);
+      assert.deepEqual(episodeValuationBadge({ valuation_fresh: true }, ''), ['Fresh', 'green']);
+      assert.deepEqual(episodeValuationBadge({ valuation_fresh: true }, 'Timed out'), ['Stale', 'amber']);
+    });
+
+    test('shadow exit keeps missing evidence unavailable and execution blockers separate', () => {
+      const doc = shadowTestDocument();
+      const get = (field) => doc.getElementById(`shadow-${field}`);
+      paintShadowExit(doc, {
+        status: 'blocked', stale: false, net_pnl: null, net_liquidation_pnl: null, funding: null, fee_rate_bps: null,
+        reasons: ['Funding history unavailable', 'Taker fee unavailable'],
+        execution_blockers: ['Portfolio delta unavailable'],
+      });
+      assert.equal(get('status').textContent, 'Blocked');
+      assert.equal(get('funding').textContent, UNAVAILABLE);
+      assert.equal(get('fee-rate').textContent, UNAVAILABLE);
+      assert.equal(get('liquidation-pnl').textContent, UNAVAILABLE);
+      assert.deepEqual(get('reasons').children.map((item) => item.textContent), ['Funding history unavailable', 'Taker fee unavailable']);
+      assert.deepEqual(get('blocker-list').children.map((item) => item.textContent), ['Portfolio delta unavailable']);
+      assert.equal(get('blockers').hidden, false);
+      assert.equal(get('proposal').hidden, true);
+    });
+
+    test('shadow exit renders server clip fields and clears them on stale or failed snapshots', () => {
+      const doc = shadowTestDocument();
+      const get = (field) => doc.getElementById(`shadow-${field}`);
+      const snapshot = {
+        status: 'proposed', stale: false, shadow_only: true, orders_enabled: false, basis: 'observed_only',
+        net_pnl: 52, net_liquidation_pnl: 46, recovery_target: 45, funding: 0, fee_rate_bps: 3.5,
+        clip: { quantity: 0.01, incremental_pnl: 5.21, remaining_inventory: -0.09, post_net_delta: 0.025 },
+        proposal: { quantity: 0.01, side: 'Buy', reduce_only: true, reason: 'Recovery target crossed' },
+      };
+      for (const [evidence, transportFailed] of [[{ ...snapshot, stale: true }, false], [snapshot, true]]) {
+        paintShadowExit(doc, snapshot);
+        assert.equal(get('status').textContent, 'Clip proposed');
+        assert.equal(get('clip-quantity').textContent, '0.01');
+        assert.equal(get('clip-pnl').textContent, '$5.21');
+        assert.equal(get('clip-remaining').textContent, '-0.09');
+        assert.equal(get('clip-delta').textContent, '0.025');
+        assert.equal(get('fee-rate').textContent, '3.5 bps');
+        assert.equal(get('funding').textContent, '$0.00');
+        assert.equal(get('proposal').hidden, false);
+        assert.equal(get('proposal-order').textContent, '0.01 · Buy · Reduce only');
+
+        paintShadowExit(doc, evidence, transportFailed);
+        assert.equal(get('status').textContent, 'Stale');
+        assert.equal(get('clip-quantity').textContent, UNAVAILABLE);
+        assert.equal(get('liquidation-pnl').textContent, UNAVAILABLE);
+        assert.equal(get('proposal').hidden, true);
+        assert.equal(get('proposal-order').textContent, '');
+        assert.equal(get('proposal-reason').textContent, '');
+      }
+    });
+
+    test('state ordering preserves exact u64 revisions and accepts equal revisions for age updates', () => {
+      const projection = '{"schema_version":1,"instance_id":"test-run","mode":"read_only","orders_enabled":false,"connection":{},"summary":{},"greeks":{},"hedge":{},"positions":[],"activity":[],"readiness":[],"revision":';
+      assert.equal(parseSnapshot(`${projection}0}`).revision, 0n);
+      assert.equal(parseSnapshot(`${projection}${MAX_REVISION}}`).revision, MAX_REVISION);
+      assert.throws(() => parseSnapshot(`${projection}${MAX_REVISION + 1n}}`), /unsupported/);
+      assert.throws(() => parseSnapshot(`${projection.replace('test-run', '')}0}`), /unsupported/);
+      const latest = parseSnapshot(`${projection}${MAX_REVISION}}`);
+      const older = parseSnapshot(`${projection}${MAX_REVISION - 1n}}`);
+      assert.equal(acceptsSnapshot(null, older), true);
+      assert.equal(acceptsSnapshot(latest, older), false);
+      assert.equal(acceptsSnapshot(latest, latest), true);
+      assert.equal(acceptsSnapshot(older, latest), true);
+    });
+
+    test('a new service instance can restart revision ordering without a failed request', () => {
+      const latest = { instance_id: 'original', revision: 200n };
+      const restarted = { instance_id: 'restarted', revision: 0n };
+      assert.equal(acceptsSnapshot(latest, restarted), true);
+      assert.equal(acceptsSnapshot({ ...restarted, revision: 1n }, restarted), false);
+    });
+  }
+}

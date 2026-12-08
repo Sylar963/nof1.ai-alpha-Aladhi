@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Hedge Desk · Thalex testnet</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <div class="identity">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <div>
+          <h1>Hedge Desk</h1>
+          <p>Thalex testnet <span aria-hidden="true">·</span> Read only</p>
+        </div>
+      </div>
+      <div class="feeds" aria-label="Connection health">
+        <div class="feed">
+          <span class="feed-name">Account feed</span>
+          <span id="account-feed" class="badge" data-tone="amber" role="status">Connecting</span>
+        </div>
+        <div class="feed">
+          <span class="feed-name">Activity feed</span>
+          <span id="activity-feed" class="badge" data-tone="amber" role="status">Connecting</span>
+        </div>
+        <div class="feed account-age">
+          <span class="feed-name">Account data age</span>
+          <span id="account-age" class="age-value unavailable">Unavailable</span>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="dashboard">
+    <p id="demo-banner" class="demo-banner" role="status" hidden><strong>Demo</strong> <span>Synthetic data</span></p>
+    <p id="connection-note" class="connection-note" role="status" hidden></p>
+
+    <section class="panel account-panel" aria-labelledby="account-title">
+      <div class="panel-heading">
+        <div class="heading-group">
+          <h2 id="account-title">Account &amp; margin</h2>
+          <span id="account-label" class="heading-detail" hidden></span>
+        </div>
+        <div class="heading-group">
+          <span id="summary-state" class="badge" hidden></span>
+          <span class="currency-label">USD</span>
+        </div>
+      </div>
+      <dl class="key-metrics">
+        <div class="metric"><dt>Equity</dt><dd id="equity" class="unavailable">Unavailable</dd></div>
+        <div class="metric"><dt>Unrealized P&amp;L</dt><dd id="unrealized-pnl" class="unavailable">Unavailable</dd></div>
+        <div class="metric"><dt>Realized P&amp;L</dt><dd id="realized-pnl" class="unavailable">Unavailable</dd></div>
+        <div class="metric"><dt>Margin utilization</dt><dd id="margin-utilization" class="unavailable">Unavailable</dd></div>
+      </dl>
+      <dl class="secondary-metrics">
+        <div class="metric"><dt>Margin equity</dt><dd id="margin-equity" class="unavailable">Unavailable</dd></div>
+        <div class="metric"><dt>Available margin</dt><dd id="available-margin" class="unavailable">Unavailable</dd></div>
+        <div class="metric"><dt>Required margin</dt><dd id="required-margin" class="unavailable">Unavailable</dd></div>
+        <div class="metric"><dt>Fees</dt><dd id="fees" class="unavailable">Unavailable</dd></div>
+        <div class="metric"><dt>Funding</dt><dd id="funding" class="unavailable">Unavailable</dd></div>
+      </dl>
+    </section>
+
+    <section class="panel greeks-panel" aria-labelledby="greeks-title">
+      <div class="panel-heading">
+        <div class="heading-group">
+          <h2 id="greeks-title">Portfolio Greeks</h2>
+          <span id="greek-source" class="heading-detail" hidden></span>
+        </div>
+        <div class="heading-group">
+          <span id="greeks-freshness" class="badge" hidden></span>
+          <span id="greeks-state" class="badge" data-tone="neutral">Unavailable</span>
+        </div>
+      </div>
+      <dl class="greek-metrics">
+        <div class="metric"><dt>Delta</dt><dd id="delta" class="unavailable">Unavailable</dd></div>
+        <div class="metric"><dt>Gamma</dt><dd id="gamma" class="unavailable">Unavailable</dd></div>
+        <div class="metric"><dt>Vega</dt><dd id="vega" class="unavailable">Unavailable</dd></div>
+        <div class="metric"><dt>Theta</dt><dd id="theta" class="unavailable">Unavailable</dd></div>
+        <div class="metric cash-metric"><dt>Cash delta</dt><dd id="cash-delta" class="unavailable">Unavailable</dd></div>
+        <div class="metric cash-metric"><dt>Cash gamma</dt><dd id="cash-gamma" class="unavailable">Unavailable</dd></div>
+        <div class="metric"><dt>Index price</dt><dd id="index-price" class="unavailable">Unavailable</dd></div>
+      </dl>
+    </section>
+
+    <div class="workspace">
+      <div class="market-panels">
+        <section class="panel positions-panel" aria-labelledby="positions-title">
+          <div class="panel-heading">
+            <div class="heading-group">
+              <h2 id="positions-title">Positions</h2>
+              <span id="positions-count" class="count" hidden></span>
+            </div>
+            <span id="positions-state" class="badge" hidden></span>
+          </div>
+          <div class="table-wrap positions-table" tabindex="0" role="region" aria-label="Positions table">
+            <table>
+              <caption class="visually-hidden">Open positions and instrument-level exposure</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Instrument</th>
+                  <th class="numeric" scope="col">Quantity</th>
+                  <th class="numeric" scope="col">Avg / mark</th>
+                  <th class="numeric" scope="col">Realized / open P&amp;L</th>
+                  <th class="numeric" scope="col">Delta / gamma</th>
+                  <th class="numeric" scope="col">Vega / theta</th>
+                  <th class="numeric" scope="col">Cash delta / gamma</th>
+                  <th scope="col">Greek source</th>
+                </tr>
+              </thead>
+              <tbody id="positions-body">
+                <tr><td class="empty-row" colspan="8">Position data unavailable</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="panel shadow-panel" aria-labelledby="shadow-title">
+          <div class="panel-heading">
+            <h2 id="shadow-title">Shadow exit advisor</h2>
+            <span class="heading-detail">Observed only · Orders disabled</span>
+          </div>
+          <div class="shadow-signal">
+            <span>Economic signal</span>
+            <span id="shadow-status" class="badge" data-tone="neutral" role="status">Unavailable</span>
+          </div>
+          <dl class="shadow-metrics">
+            <div class="metric"><dt>Net marked P&amp;L</dt><dd id="shadow-net-pnl" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Net P&amp;L after full close</dt><dd id="shadow-liquidation-pnl" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Recovery target</dt><dd id="shadow-recovery-target" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Provisional recovery</dt><dd id="shadow-provisional-recovery" class="unavailable">Unavailable</dd></div>
+          </dl>
+          <ul id="shadow-reasons" class="shadow-reasons" aria-label="Economic signal details">
+            <li>Waiting for advisor data.</li>
+          </ul>
+          <div id="shadow-blockers" class="shadow-blockers" hidden>
+            <h3>Execution blockers</h3>
+            <ul id="shadow-blocker-list" class="shadow-reasons"></ul>
+          </div>
+          <div id="shadow-proposal" class="candidate" hidden>
+            <h3>Shadow proposal</h3>
+            <p id="shadow-proposal-order" class="candidate-order"></p>
+            <p id="shadow-proposal-reason" class="candidate-reason" hidden></p>
+          </div>
+          <dl class="shadow-metrics">
+            <div class="metric"><dt>Buyback clip</dt><dd id="shadow-clip-quantity" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Incremental clip P&amp;L</dt><dd id="shadow-clip-pnl" class="unavailable" aria-describedby="shadow-clip-note">Unavailable</dd></div>
+            <div class="metric"><dt>Remaining inventory</dt><dd id="shadow-clip-remaining" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Post-clip net delta</dt><dd id="shadow-clip-delta" class="unavailable">Unavailable</dd></div>
+          </dl>
+          <p id="shadow-clip-note" class="shadow-note" hidden>Incremental clip P&amp;L excludes previously booked fees and funding.</p>
+          <details class="shadow-evidence">
+            <summary>Costs and margin evidence</summary>
+            <h3>Funding and fees</h3>
+            <dl class="shadow-metrics">
+              <div class="metric"><dt>Episode funding</dt><dd id="shadow-funding" class="unavailable">Unavailable</dd><dd id="shadow-funding-source" class="metric-note" hidden></dd></div>
+              <div class="metric"><dt>Taker fee rate</dt><dd id="shadow-fee-rate" class="unavailable">Unavailable</dd><dd id="shadow-fee-source" class="metric-note" hidden></dd></div>
+              <div class="metric"><dt>Clip buy cost</dt><dd id="shadow-clip-cost" class="unavailable">Unavailable</dd></div>
+              <div class="metric"><dt>Clip exit fee</dt><dd id="shadow-clip-fee" class="unavailable">Unavailable</dd></div>
+            </dl>
+            <h3>Estimated full close</h3>
+            <dl class="shadow-metrics shadow-close-metrics">
+              <div class="metric"><dt>Quantity</dt><dd id="shadow-close-quantity" class="unavailable">Unavailable</dd></div>
+              <div class="metric"><dt>Buy cost</dt><dd id="shadow-close-cost" class="unavailable">Unavailable</dd></div>
+              <div class="metric"><dt>Exit fee</dt><dd id="shadow-close-fee" class="unavailable">Unavailable</dd></div>
+              <div class="metric"><dt>Average buy price</dt><dd id="shadow-close-price" class="unavailable">Unavailable</dd></div>
+              <div class="metric"><dt>Price impact</dt><dd id="shadow-close-impact" class="unavailable">Unavailable</dd></div>
+            </dl>
+            <div class="shadow-signal">
+              <h3>Clip margin check</h3>
+              <span id="shadow-margin-status" class="badge" data-tone="neutral">Unavailable</span>
+            </div>
+            <dl class="shadow-metrics shadow-margin-metrics">
+              <div class="metric"><dt>Current equity</dt><dd id="shadow-margin-equity" class="unavailable">Unavailable</dd></div>
+              <div class="metric"><dt>Current required</dt><dd id="shadow-margin-required" class="unavailable">Unavailable</dd></div>
+              <div class="metric"><dt>Current available</dt><dd id="shadow-margin-available" class="unavailable">Unavailable</dd></div>
+              <div class="metric"><dt>Post-clip equity</dt><dd id="shadow-post-equity" class="unavailable">Unavailable</dd></div>
+              <div class="metric"><dt>Post-clip required</dt><dd id="shadow-post-required" class="unavailable">Unavailable</dd></div>
+              <div class="metric"><dt>Post-clip available</dt><dd id="shadow-post-available" class="unavailable">Unavailable</dd></div>
+            </dl>
+          </details>
+        </section>
+
+        <section class="panel activity-panel" aria-labelledby="activity-title">
+          <div class="panel-heading">
+            <div class="heading-group">
+              <h2 id="activity-title">Recent activity</h2>
+              <span id="activity-count" class="count" hidden></span>
+            </div>
+            <span id="activity-state" class="badge" hidden></span>
+          </div>
+          <div class="table-wrap activity-table" tabindex="0" role="region" aria-label="Recent activity table">
+            <table>
+              <caption class="visually-hidden">Recent trades received by the activity feed</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Time (UTC)</th>
+                  <th scope="col">Instrument</th>
+                  <th scope="col">Side</th>
+                  <th class="numeric" scope="col">Quantity</th>
+                  <th class="numeric" scope="col">Price</th>
+                  <th class="numeric" scope="col">Fee</th>
+                  <th scope="col">Origin</th>
+                  <th scope="col">Source</th>
+                </tr>
+              </thead>
+              <tbody id="activity-body">
+                <tr><td class="empty-row" colspan="8">Trade activity unavailable</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <aside class="monitor-panels" aria-label="Hedge monitoring">
+        <section id="last-episode" class="panel last-episode" aria-labelledby="last-episode-title" hidden>
+          <div class="panel-heading">
+            <h2 id="last-episode-title">Last closed hedge</h2>
+          </div>
+          <dl class="hedge-metrics">
+            <div class="metric last-episode-result"><dt>Realized P&amp;L after fees, before funding</dt><dd id="last-episode-after-fees" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Gross realized P&amp;L</dt><dd id="last-episode-realized" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Known fees</dt><dd id="last-episode-fees" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Worst observed P&amp;L after known fees</dt><dd id="last-episode-worst" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Max inventory</dt><dd id="last-episode-max-inventory" class="unavailable">Unavailable</dd></div>
+          </dl>
+          <p id="last-episode-history-note" class="panel-message" hidden></p>
+        </section>
+
+        <section class="panel hedge-panel" aria-labelledby="hedge-title">
+          <div class="panel-heading">
+            <h2 id="hedge-title">Current hedge episode</h2>
+            <div class="heading-group">
+              <span id="hedge-freshness" class="badge" hidden></span>
+              <span id="hedge-state" class="badge" data-tone="neutral">Unavailable</span>
+            </div>
+          </div>
+          <p id="hedge-scope" class="panel-message hedge-scope">Observed P&amp;L excludes funding and exit costs. No automatic exits armed.</p>
+          <dl class="hedge-metrics">
+            <div class="metric"><dt>Inventory</dt><dd id="hedge-inventory" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Max inventory</dt><dd id="hedge-max-inventory" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Known fees</dt><dd id="hedge-fees" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Gross realized P&amp;L</dt><dd id="hedge-realized" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Gross open P&amp;L</dt><dd id="hedge-unrealized" class="unavailable">Unavailable</dd></div>
+            <div class="metric"><dt>Worst observed P&amp;L after known fees</dt><dd id="hedge-worst" class="unavailable">Unavailable</dd></div>
+            <div class="metric hedge-recovery">
+              <dt>Observed loss recovery</dt>
+              <dd id="hedge-recovery" class="unavailable" aria-describedby="hedge-scope hedge-recovery-note">Unavailable</dd>
+              <dd id="hedge-recovery-note" class="metric-note">Provisional</dd>
+            </div>
+            <div class="metric"><dt>P&amp;L target</dt><dd id="hedge-target" class="unavailable">Unavailable</dd></div>
+          </dl>
+          <dl class="hedge-health">
+            <div><dt>Fill history</dt><dd id="hedge-history" class="badge" data-tone="neutral">Unavailable</dd></div>
+            <div><dt>Reconciliation</dt><dd id="hedge-reconciliation" class="badge" data-tone="neutral">Unavailable</dd></div>
+            <div><dt>Valuation</dt><dd id="hedge-valuation" class="badge" data-tone="neutral">Unavailable</dd></div>
+            <div><dt>Journal</dt><dd id="hedge-journal" class="badge" data-tone="neutral">Unavailable</dd></div>
+          </dl>
+          <p id="hedge-reason" class="panel-message" hidden></p>
+          <div id="hedge-candidate" class="candidate" hidden>
+            <h3>Candidate</h3>
+            <p id="candidate-order" class="candidate-order"></p>
+            <p id="candidate-reason" class="candidate-reason" hidden></p>
+          </div>
+        </section>
+
+        <section class="panel readiness-panel" aria-labelledby="readiness-title">
+          <div class="panel-heading">
+            <h2 id="readiness-title">Readiness</h2>
+            <div class="heading-group">
+              <span id="readiness-freshness" class="badge" hidden></span>
+              <span id="readiness-summary" class="badge" hidden></span>
+            </div>
+          </div>
+          <ul id="readiness-list" class="readiness-list">
+            <li class="readiness-empty">Readiness checks unavailable</li>
+          </ul>
+        </section>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>

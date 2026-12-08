@@ -152,7 +152,7 @@ fn normalize_fill(
     })
 }
 
-fn atoms(value: &Value, places: i32) -> Option<i64> {
+pub(crate) fn atoms(value: &Value, places: i32) -> Option<i64> {
     let text = match value {
         Value::String(value) => value.clone(),
         Value::Number(value) => value.to_string(),

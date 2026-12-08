@@ -1,0 +1,611 @@
+//! Loopback-only read-only HTTP dashboard and observer lifecycle.
+
+use std::ffi::OsString;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde_json::json;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+use crate::dashboard_state::{ActivityRow, ActivitySource, ConnectionStatus, DashboardState};
+use crate::episode_runtime::{self, EpisodeSink};
+use crate::thalex_account::{
+    self, ThalexCredentials, ThalexPrivateError, ThalexWatchEvent, WatchOptions,
+};
+use crate::thalex_activity::{self, ActivityEvent, EmitError};
+
+const HELP: &str = "Usage: paradex-hedger serve [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--demo] [--no-open] [--duration N] [--episode-journal FILE]\nRead-only Thalex testnet dashboard. No order routes. Bind address must be loopback.";
+const INDEX: &str = include_str!("../../../src/gui/live_web/index.html");
+const SCRIPT: &str = include_str!("../../../src/gui/live_web/app.js");
+const STYLE: &str = include_str!("../../../src/gui/live_web/style.css");
+
+#[derive(Debug)]
+struct Options {
+    listen: SocketAddr,
+    env_file: Option<PathBuf>,
+    episode_journal: PathBuf,
+    poll: Duration,
+    demo: bool,
+    open: bool,
+    duration: Option<Duration>,
+}
+
+fn parse(mut args: impl Iterator<Item = OsString>) -> crate::Result<Option<Options>> {
+    let mut options = Options {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787),
+        env_file: None,
+        episode_journal: PathBuf::from("data/hedger/episode-journal.ndjson"),
+        poll: Duration::from_secs(2),
+        demo: false,
+        open: true,
+        duration: None,
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(flag) = args.next() {
+        let flag = flag.to_str().ok_or("invalid serve argument")?;
+        if flag == "--help" || flag == "-h" {
+            return Ok(None);
+        }
+        if !seen.insert(flag.to_owned()) {
+            return Err(format!("duplicate serve option {flag}").into());
+        }
+        match flag {
+            "--demo" => options.demo = true,
+            "--no-open" => options.open = false,
+            "--listen" => {
+                options.listen = args
+                    .next()
+                    .and_then(|arg| arg.to_str()?.parse().ok())
+                    .ok_or("--listen requires an IP:port")?;
+                if !options.listen.ip().is_loopback() || options.listen.port() == 0 {
+                    return Err("--listen must use a loopback IP and nonzero port".into());
+                }
+            }
+            "--env-file" => {
+                options.env_file = Some(args.next().ok_or("--env-file requires a path")?.into());
+            }
+            "--episode-journal" => {
+                options.episode_journal = args
+                    .next()
+                    .ok_or("--episode-journal requires a path")?
+                    .into();
+            }
+            "--poll-ms" => {
+                let millis = args
+                    .next()
+                    .and_then(|arg| arg.to_str()?.parse::<u64>().ok())
+                    .filter(|value| (1_000..=60_000).contains(value))
+                    .ok_or("--poll-ms must be between 1000 and 60000")?;
+                options.poll = Duration::from_millis(millis);
+            }
+            "--duration" => {
+                let seconds = args
+                    .next()
+                    .and_then(|arg| arg.to_str()?.parse::<u64>().ok())
+                    .filter(|value| *value > 0 && *value <= 86_400)
+                    .ok_or("--duration must be between 1 and 86400 seconds")?;
+                options.duration = Some(Duration::from_secs(seconds));
+            }
+            _ => return Err(format!("unexpected serve option {flag}").into()),
+        }
+    }
+    Ok(Some(options))
+}
+
+pub(crate) fn run(args: impl Iterator<Item = OsString>) -> crate::Result<()> {
+    let Some(options) = parse(args)? else {
+        println!("{HELP}");
+        return Ok(());
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(serve(options))
+}
+
+#[derive(Clone)]
+struct Service {
+    store: Arc<Mutex<DashboardState>>,
+    origin: Instant,
+    authority: String,
+    instance_id: String,
+    demo: bool,
+}
+
+impl Service {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+}
+
+async fn serve(options: Options) -> crate::Result<()> {
+    let listener = tokio::net::TcpListener::bind(options.listen).await?;
+    let origin = Instant::now();
+    let mut instance_bytes = [0_u8; 16];
+    SystemRandom::new()
+        .fill(&mut instance_bytes)
+        .map_err(|_| "Could not initialize dashboard instance")?;
+    let service = Service {
+        store: Arc::new(Mutex::new(if options.demo {
+            DashboardState::demo(0)
+        } else {
+            DashboardState::new()
+        })),
+        origin,
+        authority: browser_authority(listener.local_addr()?),
+        instance_id: URL_SAFE_NO_PAD.encode(instance_bytes),
+        demo: options.demo,
+    };
+    let (episode_sink, episode_worker) = if options.demo {
+        (None, None)
+    } else {
+        let store = service.store.clone();
+        let (sink, worker) =
+            episode_runtime::start(options.episode_journal, move |account, view| {
+                if let Ok(mut store) = store.lock() {
+                    store.episode_update(account, view);
+                }
+            })?;
+        (Some(sink), Some(worker))
+    };
+    let (stop, stopped) = watch::channel(false);
+    let mut workers = Vec::new();
+    if !options.demo {
+        match ThalexCredentials::load(options.env_file.as_deref()) {
+            Ok(credentials) => {
+                let credentials = Arc::new(credentials);
+                workers.push(tokio::spawn(account_worker(
+                    credentials.clone(),
+                    service.clone(),
+                    options.poll,
+                    stopped.clone(),
+                    episode_sink.clone(),
+                )));
+                workers.push(tokio::spawn(activity_worker(
+                    credentials,
+                    service.clone(),
+                    stopped.clone(),
+                    episode_sink.clone(),
+                )));
+            }
+            Err(_) => {
+                if let Ok(mut store) = service.store.lock() {
+                    store.account_status(ConnectionStatus::Error, Some("Testnet credentials unavailable; check the configured environment file and key path"));
+                    store.activity_status(
+                        ConnectionStatus::Error,
+                        Some("Testnet credentials unavailable"),
+                    );
+                }
+                eprintln!(
+                    "Dashboard credentials unavailable. Check --env-file and testnet key settings."
+                );
+            }
+        }
+    }
+    let url = format!("http://{}/", service.authority);
+    println!(
+        "Read-only {} dashboard: {url}",
+        if options.demo {
+            "synthetic demo"
+        } else {
+            "Thalex testnet"
+        }
+    );
+    println!("Orders disabled. Ctrl-C stops the observer.");
+    if options.open {
+        open_browser(&url);
+    }
+    let duration = options.duration;
+    let shutdown = async move {
+        if let Some(duration) = duration {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {},
+                _ = tokio::time::sleep(duration) => {},
+            }
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = stop.send(true);
+    };
+    let result = axum::serve(listener, router(service))
+        .with_graceful_shutdown(shutdown)
+        .await;
+    // Cancel read tasks before draining their durable accounting queue.
+    for worker in workers {
+        worker.abort();
+        let _ = worker.await;
+    }
+    drop(episode_sink);
+    if let Some(worker) = episode_worker {
+        tokio::task::spawn_blocking(move || worker.join())
+            .await
+            .map_err(|_| "Hedge journal shutdown task failed")?
+            .map_err(|_| "Hedge journal worker failed")?;
+    }
+    result?;
+    Ok(())
+}
+
+fn router(service: Service) -> Router {
+    Router::new()
+        .route("/", get(|| async { Html(INDEX) }))
+        .route(
+            "/app.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    SCRIPT,
+                )
+            }),
+        )
+        .route(
+            "/style.css",
+            get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE) }),
+        )
+        .route("/api/live/state", get(state))
+        .layer(middleware::from_fn_with_state(service.clone(), protect))
+        .with_state(service)
+}
+
+async fn protect(State(service): State<Service>, request: Request, next: Next) -> Response {
+    // Exact bound authority prevents DNS rebinding. Browser origins must match it.
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
+    let expected_origin = format!("http://{}", service.authority);
+    let valid_origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .is_none_or(|value| value.to_str().ok() == Some(expected_origin.as_str()));
+    if host != Some(service.authority.as_str()) || !valid_origin {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"));
+    response
+}
+
+async fn state(State(service): State<Service>) -> Response {
+    let Ok(store) = service.store.lock() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"Dashboard state unavailable"})),
+        )
+            .into_response();
+    };
+    let mut view = store.view(if service.demo { 0 } else { service.now_ms() });
+    view["instance_id"] = json!(service.instance_id);
+    view["demo"] = json!(service.demo);
+    if service.demo {
+        view["hedge"]["journal_status"] = json!("demo");
+    }
+    Json(view).into_response()
+}
+
+async fn account_worker(
+    credentials: Arc<ThalexCredentials>,
+    service: Service,
+    poll: Duration,
+    mut stop: watch::Receiver<bool>,
+    episode: Option<EpisodeSink>,
+) {
+    let mut retry = Duration::from_secs(1);
+    let mut read_epoch = 0_u64;
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        if let Ok(mut store) = service.store.lock() {
+            store.account_status(ConnectionStatus::Connecting, None);
+        }
+        read_epoch = read_epoch.saturating_add(1);
+        let options = WatchOptions {
+            duration: Duration::from_secs(3600),
+            poll_interval: poll,
+            max_updates: 3600,
+        };
+        let result = tokio::select! {
+            _ = stop.wait_for(|value| *value) => return,
+            result = thalex_account::watch(&credentials, options, |event| {
+                let mut store = service.store.lock().map_err(|_| ThalexPrivateError::Protocol("dashboard state unavailable"))?;
+                match event {
+                    ThalexWatchEvent::Snapshot(snapshot) => {
+                        if let Err(detail) = store.on_snapshot(&snapshot, service.now_ms(), read_epoch) {
+                            store.account_status(ConnectionStatus::Error, Some(detail));
+                        } else if let Some(episode) = &episode {
+                            match episode.snapshot(snapshot) { Ok(sequence) => store.episode_pending(sequence), Err(detail) => store.episode_error(detail) }
+                        }
+                    }
+                    ThalexWatchEvent::Break(_) => {
+                        store.account_status(ConnectionStatus::Disconnected, Some("Account connection interrupted; waiting for a fresh full snapshot"));
+                        if let Some(episode) = &episode { match episode.gap() { Ok(sequence) => store.episode_pending(sequence), Err(detail) => store.episode_error(detail) } }
+                    },
+                }
+                Ok(())
+            }) => result,
+        };
+        if result.is_err() {
+            if let Ok(mut store) = service.store.lock() {
+                store.account_status(
+                    ConnectionStatus::Error,
+                    Some("Account read failed; reconnecting to testnet"),
+                );
+            }
+        } else {
+            retry = Duration::from_secs(1);
+        }
+        tokio::select! {
+            _ = stop.wait_for(|value| *value) => return,
+            _ = tokio::time::sleep(retry) => {},
+        }
+        retry = (retry * 2).min(Duration::from_secs(30));
+    }
+}
+
+async fn activity_worker(
+    credentials: Arc<ThalexCredentials>,
+    service: Service,
+    stop: watch::Receiver<bool>,
+    episode: Option<EpisodeSink>,
+) {
+    let result = thalex_activity::run(credentials, service.origin, stop, |event| {
+        let mut store = service.store.lock().map_err(|_| EmitError)?;
+        let result = match event {
+            ActivityEvent::Connected {
+                account,
+                receipt_ns,
+            } => {
+                let _ = receipt_ns;
+                if let Some(episode) = &episode {
+                    match episode.connected(&account) {
+                        Ok(sequence) => store.episode_pending(sequence),
+                        Err(detail) => store.episode_error(detail),
+                    }
+                }
+                store
+                    .bind_scope(&account)
+                    .map(|()| store.activity_status(ConnectionStatus::Live, None))
+            }
+            ActivityEvent::Trade {
+                account,
+                id,
+                row,
+                source_ns,
+                receipt_ns,
+            } => {
+                let _ = (id, source_ns, receipt_ns);
+                if let Some(episode) = &episode {
+                    match episode.trade(&account, &row) {
+                        Ok(Some(sequence)) => store.episode_pending(sequence),
+                        Ok(None) => {}
+                        Err(detail) => store.episode_error(detail),
+                    }
+                }
+                match ActivityRow::from_thalex(&row, ActivitySource::Stream) {
+                    Some(row) => store.on_activity(&account, row),
+                    None => Err("Invalid trade activity; continuity unavailable"),
+                }
+            }
+            ActivityEvent::Orders {
+                account,
+                rows,
+                snapshot,
+                receipt_ns,
+            } => {
+                // The stream validates native order frames. Portfolio quantities come
+                // exclusively from full account reads, never inferred from orders.
+                let _ = (rows, snapshot, receipt_ns);
+                store.bind_scope(&account)
+            }
+            ActivityEvent::Disconnected {
+                account,
+                reason,
+                receipt_ns,
+            } => {
+                let _ = receipt_ns;
+                if let Some(episode) = &episode {
+                    match episode.gap() {
+                        Ok(sequence) => store.episode_pending(sequence),
+                        Err(detail) => store.episode_error(detail),
+                    }
+                }
+                account
+                    .as_ref()
+                    .map_or(Ok(()), |account| store.bind_scope(account))
+                    .map(|()| store.activity_status(ConnectionStatus::Disconnected, Some(reason)))
+            }
+            ActivityEvent::Uncertain {
+                account,
+                reason,
+                receipt_ns,
+            } => {
+                let _ = receipt_ns;
+                if let Some(episode) = &episode {
+                    match episode.gap() {
+                        Ok(sequence) => store.episode_pending(sequence),
+                        Err(detail) => store.episode_error(detail),
+                    }
+                }
+                account
+                    .as_ref()
+                    .map_or(Ok(()), |account| store.bind_scope(account))
+                    .map(|()| store.activity_status(ConnectionStatus::Error, Some(reason)))
+            }
+        };
+        if let Err(detail) = result {
+            store.activity_status(ConnectionStatus::Error, Some(detail));
+        }
+        Ok(())
+    })
+    .await;
+    if let Err(error) = result {
+        // The worker publishes a precise sanitized reason before returning.
+        eprintln!("Activity observer stopped: {error}");
+    }
+}
+
+fn browser_authority(address: SocketAddr) -> String {
+    if address.port() == 80 {
+        match address.ip() {
+            IpAddr::V4(ip) => ip.to_string(),
+            IpAddr::V6(ip) => format!("[{ip}]"),
+        }
+    } else {
+        address.to_string()
+    }
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(not(target_os = "macos"))]
+    let program = "xdg-open";
+    let result = tokio::process::Command::new(program)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if result.is_err() {
+        eprintln!("Could not open a browser automatically; open {url}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn args(values: &[&str]) -> impl Iterator<Item = OsString> {
+        values
+            .iter()
+            .map(OsString::from)
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    #[test]
+    fn reject_non_loopback_duplicate_and_invalid_options() {
+        for values in [
+            vec!["--listen", "0.0.0.0:8787"],
+            vec!["--listen", "127.0.0.1:0"],
+            vec!["--demo", "--demo"],
+            vec!["--poll-ms", "999"],
+            vec!["--duration", "0"],
+            vec!["--unknown"],
+        ] {
+            assert!(parse(args(&values)).is_err(), "{values:?}");
+        }
+        assert!(parse(args(&["--help"])).unwrap().is_none());
+        let options = parse(args(&["--demo", "--no-open", "--poll-ms", "1000"]))
+            .unwrap()
+            .unwrap();
+        assert!(options.demo && !options.open);
+    }
+
+    #[test]
+    fn browser_authority_matches_default_port_serialization() {
+        assert_eq!(
+            browser_authority("127.0.0.1:80".parse().unwrap()),
+            "127.0.0.1"
+        );
+        assert_eq!(browser_authority("[::1]:80".parse().unwrap()), "[::1]");
+        assert_eq!(
+            browser_authority("127.0.0.1:8787".parse().unwrap()),
+            "127.0.0.1:8787"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_serves_demo_and_assets_rejects_cross_origin_and_writes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let authority = listener.local_addr().unwrap().to_string();
+        let service = Service {
+            store: Arc::new(Mutex::new(DashboardState::demo(0))),
+            origin: Instant::now(),
+            authority: authority.clone(),
+            instance_id: "http-test-instance".into(),
+            demo: true,
+        };
+        let task =
+            tokio::spawn(async move { axum::serve(listener, router(service)).await.unwrap() });
+        let client = reqwest::Client::new();
+        let url = format!("http://{authority}");
+        for path in ["/", "/app.js", "/style.css", "/api/live/state"] {
+            let response = client.get(format!("{url}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+        let body: Value = serde_json::from_str(
+            &client
+                .get(format!("{url}/api/live/state"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["orders_enabled"], false);
+        assert_eq!(body["demo"], true);
+        assert!(
+            body["positions"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        );
+        for (name, value) in [
+            ("host", "attacker.invalid"),
+            ("origin", "https://attacker.invalid"),
+        ] {
+            assert_eq!(
+                client
+                    .get(format!("{url}/api/live/state"))
+                    .header(name, value)
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            client
+                .post(format!("{url}/api/live/state"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::METHOD_NOT_ALLOWED
+        );
+        assert_eq!(
+            client
+                .get(format!("{url}/.env"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        task.abort();
+    }
+}

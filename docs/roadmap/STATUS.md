@@ -11,6 +11,11 @@ Updated: 2026-12-07, America/Los_Angeles.
   they say the current phase is done.
 - Next action: establish certified private fill synchronization and validate a manual short-hedge episode; live browser wiring also remains unfinished. Two manual call buys and held positions are verified. Missing native gamma/vega/theta now have explicitly labeled, delta-validated model completion, matching the screenshot's rounded exposure values. All 266 workspace tests pass; see the [manual trade/Greeks report](../superpowers/reports/2026-12-07-manual-options-and-greeks.md). No perp fills were found in the returned test history. Certified fills, episode costs/funding, operator limits and post-exit margin proof remain required before eligibility. Orders remain disabled. Preserve the M2 coverage caveat and the [Phase 1 scope](prompts/phase-01-ai-trading.md).
 - No phase has been accepted. Future phase prompts are prepared but locked.
+- NiceGUI and its desktop/Python UI entry points are **DEPRECATED in this project**
+  by explicit user instruction on 2026-12-07. The supported target is one Rust
+  runtime and one browser UI, with backend-owned state/calculations/configuration.
+  See the [removal inventory](../../src/gui/DEPRECATED_NICEGUI.md); replacement
+  dashboard work remains unfinished and legacy files are retained for now.
 - The [extended roadmap](extended/README.md) and its prompts are prepared. Its
   integrated review waits for acceptance of all nine phases; Phases 10–18 wait
   for that review to pass and receive user acceptance. Phase 1 remains active.
@@ -70,6 +75,21 @@ No numbered phase is accepted or unlocked by this decision. The current active
 phase and all later product-phase acceptance gates remain unchanged. Migration
 milestones must not be used to activate locked product features or production
 orders.
+
+On 2026-12-07 the user authorized the first Rust-served read-only live dashboard.
+`run-bot.sh` is the canonical Rust/browser launcher. Full account polling and a
+separate authenticated Thalex testnet trade/order subscription feed one bounded
+Rust projection; the browser only formats backend financial values. This slice
+has no order routes, certified fill watermark, durable private activity journal,
+or live hedge episode target. It does not complete M2–M5 or unlock trading.
+See [dashboard validation](../superpowers/reports/2026-12-07-live-dashboard.md).
+
+The user then authorized live hedge episode accounting. The same Rust dashboard
+now derives diagnostic FIFO short P&L and observed drawdown from scope-bound
+fills, persists/replays normalized events, and waits for durable acknowledgment
+before showing current values. Reconnect/restart gaps preserve observed history
+without asserting continuity; certified fill completeness and trade authorization
+remain unresolved. See [episode ledger validation](../superpowers/reports/2026-12-07-live-hedge-ledger.md).
 
 ## How to maintain this file
 

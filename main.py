@@ -1,6 +1,7 @@
 """
-AI Trading Bot - NiceGUI Desktop Application
-Entry point for the application
+DEPRECATED: legacy Python/NiceGUI entry point (2026-12-07).
+Retained for future trimming; see src/gui/DEPRECATED_NICEGUI.md.
+The replacement runtime is Rust with a browser UI; see rust/README.md.
 """
 
 import asyncio
@@ -30,6 +31,7 @@ def signal_handler(signum, frame):
         pass
 
 if __name__ in {"__main__", "__mp_main__"}:
+    print("[DEPRECATED] Legacy NiceGUI application; this does not launch the Rust hedger. See rust/README.md.", file=sys.stderr)
     kernel_version = ""
     try:
         kernel_version = open("/proc/version", encoding="utf-8").read().lower()

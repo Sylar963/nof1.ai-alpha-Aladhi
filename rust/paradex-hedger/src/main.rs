@@ -8,7 +8,11 @@ mod binance_rest;
 mod binance_shadow;
 mod capture;
 mod capture_writer;
+mod dashboard_server;
+mod dashboard_state;
 mod decimal;
+mod episode_journal;
+mod episode_runtime;
 mod frame_cli;
 mod hedge_profit_cli;
 mod live_capture;
@@ -19,6 +23,7 @@ mod public_transport;
 mod shadow_capture;
 mod shared_books;
 mod thalex_account;
+mod thalex_activity;
 mod thalex_option_greeks;
 mod thalex_profit;
 mod thalex_public;
@@ -39,6 +44,7 @@ use std::time::Instant;
 
 const USAGE: &str = "\
 Usage:
+  paradex-hedger serve [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--demo] [--no-open] [--duration N] [--episode-journal FILE]
   paradex-hedger replay --capture DIR [--config FILE] [--checkpoints FILE] --output FILE
   paradex-hedger bench --capture DIR [--config FILE] --iterations N --output FILE
   paradex-hedger decode-frame --source SOURCE --input FILE [--format text|binary]
@@ -88,7 +94,9 @@ struct ReplayRow {
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let command = if args.first().is_some_and(|arg| {
+    let command = if args.first().is_some_and(|arg| arg == "serve") {
+        dashboard_server::run(args.into_iter().skip(1))
+    } else if args.first().is_some_and(|arg| {
         arg == "account-credentials"
             || arg == "account-snapshot"
             || arg == "account-watch"

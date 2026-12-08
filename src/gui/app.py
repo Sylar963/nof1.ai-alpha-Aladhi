@@ -1,5 +1,6 @@
 """
-Main GUI Application - Single Page App with internal navigation
+DEPRECATED: legacy NiceGUI application and navigation.
+Retained for future trimming; see DEPRECATED_NICEGUI.md.
 """
 
 from nicegui import ui

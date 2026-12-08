@@ -4,8 +4,117 @@ This workspace implements offline measurement and the first read-only public
 feed capture slice of the Rust migration, plus a shadow-only short-hedge profit
 observer. Explicit account commands can load Thalex testnet credentials for
 read-only access; the executable cannot submit orders and has no Python FFI or
-LLM dependency. The existing browser UI and running Python collectors are
-unchanged.
+LLM dependency. The read-only live browser dashboard is served by Rust; existing replay assets
+and running Python collectors remain separate.
+
+## Launch the live dashboard
+
+From the repository root:
+
+```bash
+./run-bot.sh
+```
+
+The launcher builds the locked release executable, reads credentials from `.env`
+inside Rust, and opens `http://127.0.0.1:8787/`. It never sources `.env` as shell
+code and never starts Python or NiceGUI. Process environment settings take
+precedence over the explicit environment file. The launcher runs the observer
+from the project root, so a relative `THALEX_PRIVATE_KEY_PATH` resolves there.
+Absolute private-key paths and `~/...` also work.
+
+The currently supported private venue is **Thalex testnet**. Required settings
+are `THALEX_NETWORK=testnet`, `THALEX_KEY_ID`, and `THALEX_PRIVATE_KEY_PATH`;
+`THALEX_ACCOUNT` optionally pins the account. Neither settings nor key contents
+are sent to the browser. Invalid credentials leave the dashboard available with
+an error status so configuration can be corrected before restarting.
+
+```bash
+./run-bot.sh --demo                         # explicitly synthetic offline preview
+./run-bot.sh --no-open                      # print URL without opening a browser
+./run-bot.sh --env-file /absolute/config.env --listen 127.0.0.1:8788
+./run-bot.sh --no-open --duration 30         # bounded read-only connection check
+```
+
+The server binds only to a loopback address. Open the exact printed URL (the
+Host/Origin guard deliberately rejects aliases). `serve --help` documents the
+CLI; `--poll-ms` accepts 1000–60000 ms and defaults to 2000 ms. The browser polls
+`GET /api/live/state` once per second; full account reads run on a separate task
+and private trade/order activity uses an independent authenticated WebSocket.
+These polling intervals are observation cadence, not execution latency claims.
+Ctrl-C stops the observer without changing venue orders or positions.
+
+The dashboard shows equity, margin, native P&L, backend-computed portfolio and
+position Greeks, recent fills, data freshness, hedge inventory, and readiness.
+Native and calculated Black ’76 Greeks are labeled. Unknown amounts stay
+unavailable; stale observations are retained and labeled. Activity is bounded
+to the latest 200 distinct native trade identities and merged across stream and
+history. A new server instance resets browser revision ordering safely.
+
+**This is an observer.** There are no order routes or trading controls. A live
+activity connection does not certify a complete fill watermark. Fills without
+verified ownership remain `unknown`; the UI does not infer that every non-bot
+fill was manual.
+
+### Live short-hedge accounting
+
+The dashboard now tracks observed BTC perpetual short episodes from an observed
+flat account with no outstanding scoped orders. It combines history and stream
+fills by their native identity, uses exact integer FIFO accounting, and shows
+gross realized/open trade P&L, known signed fees, maximum short inventory and
+worst observed P&L after known fees. Additions and partial buybacks retain the
+same episode. Confirmed flat archives it before a new episode starts.
+
+A separate visible **Last closed hedge** panel retains the completed episode's
+gross realized P&L, known fees and realized result after fees but before funding.
+It is separate from the current episode and the venue's account-wide P&L. The
+result stays unavailable when closed-episode history or fees are incomplete.
+
+While fills await reconciliation, up to three replies showing the prior position
+can be deferred within 15 seconds of the first pending fill. This handles account
+reply latency without advancing current valuation. An unexpected position or a
+persistent mismatch still invalidates the episode.
+
+Funding and exit costs are excluded. **Observed loss recovery is provisional**;
+it is not an armed profit target. Missing fees, stale marks, unmatched inventory,
+late or conflicting fills and feed gaps suspend the appropriate accounting. A
+startup during an existing short waits for a new observed flat baseline rather
+than inventing its entry lots or prior drawdown. A complete fill watermark,
+funding/cost evidence, operator limits and candidate-bound projected margin are
+still required before any future trading path can qualify.
+
+A dedicated bounded worker normalizes events, appends to an owner-only,
+SHA-256-chained journal, syncs it and then publishes accounting to the dashboard.
+The network/UI loop never waits for disk sync. Pending observations hide prior
+current valuations until their complete durable acknowledgment arrives. Queue
+loss or a storage error blocks episode reporting; account/Greek viewing remains
+available. Existing private journals require exact 0600 permissions and one
+writer; account mismatches fail closed without displaying the other account's
+financial values.
+
+The default path is `data/hedger/episode-journal.ndjson`, resolved from the
+launcher's project-root working directory. Override it explicitly when running
+separate observers:
+
+```bash
+./run-bot.sh --episode-journal /private/path/hedge-events.ndjson
+```
+
+Restart replays the journal and retains earlier observed drawdown, then records
+an offline gap. Current episode valuation stays suspended until a new observed
+flat baseline; matching inventory alone cannot prove that offsetting trades did
+not occur while offline. Incomplete final lines are repaired to the validated
+prefix; corrupt complete records remain untouched and block reporting. Keep the
+journal for recovery and investigation; never erase it to bypass a blocked state.
+The journal is bounded to 256 MiB, 200,000 records and 256 KiB per row. Exact
+repeated historical fills are omitted before append. Reaching a bound stops
+accounting explicitly; automatic rotation/archival is not implemented. Demo mode
+uses synthetic data without opening a private journal.
+
+Frontend assets live under `src/gui/live_web/` and are embedded at compile time.
+UI edits require rebuilding, with no JavaScript package build step. Inline
+frontend checks run with `node src/gui/live_web/app.js --self-test` from the
+repository root. NiceGUI remains deprecated; the launcher for that compatibility
+application is `run-desktop.sh`.
 
 ## Architecture
 
@@ -149,9 +258,10 @@ rust/target/release/paradex-hedger account-watch \
 ```
 
 This records account observations, fills and Greek diagnostics. It cannot place
-profit-taking orders. The new Rust backend is not yet wired to live browser
-controls. `./run-desktop.sh` launches the legacy Python/NiceGUI application;
-its Start action does not launch this Rust observer. Browser replay remains
+profit-taking orders. The Rust browser dashboard remains read-only. `./run-desktop.sh` launches the legacy Python/NiceGUI application;
+that application and launcher are **DEPRECATED for this project** and marked for
+future trimming in [the removal inventory](../src/gui/DEPRECATED_NICEGUI.md).
+Its Start action does not launch this Rust observer. Browser replay remains
 available separately, with its existing Python replay API.
 
 Optional `--profit-config FILE` and `--risk-limits FILE` on `account-watch` run

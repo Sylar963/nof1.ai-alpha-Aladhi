@@ -1,4 +1,4 @@
-"""GUI Pages Module"""
+"""DEPRECATED: legacy NiceGUI pages; see ../DEPRECATED_NICEGUI.md."""
 
 from . import dashboard
 from . import positions

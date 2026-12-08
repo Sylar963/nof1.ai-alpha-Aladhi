@@ -237,11 +237,11 @@ impl ThalexCredentials {
         })
     }
 
-    fn login_params(&self, now: SystemTime) -> Result<Value, ThalexPrivateError> {
-        let issued_at = epoch_ns(now)? / NS_PER_SECOND;
+    /// Signs the parameters for the read-only adapter's testnet login.
+    pub(crate) fn login_params(&self, now: SystemTime) -> Result<Value, ThalexPrivateError> {
         let header = URL_SAFE_NO_PAD
             .encode(json!({"alg": "RS512", "typ": "JWT", "kid": self.key_id}).to_string());
-        let claims = URL_SAFE_NO_PAD.encode(json!({"iat": issued_at}).to_string());
+        let claims = URL_SAFE_NO_PAD.encode(login_claims(now)?);
         let signing_input = format!("{header}.{claims}");
         let mut signature = vec![0; self.key_pair.public().modulus_len()];
         self.key_pair
@@ -259,6 +259,39 @@ impl ThalexCredentials {
         }
         Ok(params)
     }
+
+    /// Validates that the login response identifies the account requested.
+    pub(crate) fn authenticated_account(
+        &self,
+        result: &Value,
+    ) -> Result<AccountKey, ThalexPrivateError> {
+        let account = result["account_number"]
+            .as_str()
+            .filter(|account| valid_symbol(account))
+            .ok_or(ThalexPrivateError::Protocol(Method::Login.name()))?;
+        if self
+            .account
+            .as_deref()
+            .is_some_and(|expected| expected != account)
+        {
+            return Err(ThalexPrivateError::AccountMismatch);
+        }
+        Ok(AccountKey {
+            venue: VENUE.to_owned(),
+            account: account.to_owned(),
+        })
+    }
+}
+
+// Match the official SDK's fractional Unix-seconds iat. Whole-second rounding
+// gives parallel read connections identical RS512 tokens, which the venue rejects.
+fn login_claims(now: SystemTime) -> Result<String, ThalexPrivateError> {
+    let issued_at = epoch_ns(now)?;
+    Ok(format!(
+        "{{\"iat\":{}.{:09}}}",
+        issued_at / NS_PER_SECOND,
+        issued_at % NS_PER_SECOND
+    ))
 }
 
 fn parse_private_key(pem: &[u8]) -> Result<signature::RsaKeyPair, ThalexPrivateError> {
@@ -365,18 +398,7 @@ impl Client {
         };
         let params = credentials.login_params(SystemTime::now())?;
         let result = client.call(Method::Login, params, deadline).await?;
-        let account = result.observation.value["account_number"]
-            .as_str()
-            .filter(|account| valid_symbol(account))
-            .ok_or(ThalexPrivateError::Protocol(Method::Login.name()))?;
-        if credentials
-            .account
-            .as_deref()
-            .is_some_and(|expected| expected != account)
-        {
-            return Err(ThalexPrivateError::AccountMismatch);
-        }
-        client.account.account = account.to_owned();
+        client.account = credentials.authenticated_account(&result.observation.value)?;
         Ok(client)
     }
 
@@ -676,6 +698,15 @@ fn rpc_deadline(overall: Instant) -> Instant {
 
 fn decode_response(raw: &str, id: u64, method: &'static str) -> Result<Value, ThalexPrivateError> {
     let frame = parse_checked_json(raw).map_err(|_| ThalexPrivateError::Protocol(method))?;
+    decode_rpc_result(frame, id, method)
+}
+
+/// Extracts the result of a matching read-only RPC, retaining only numeric error codes.
+pub(crate) fn decode_rpc_result(
+    frame: Value,
+    id: u64,
+    method: &'static str,
+) -> Result<Value, ThalexPrivateError> {
     if frame["channel_name"] == "system" && frame["notification"]["event"] == "reconnect" {
         return Err(ThalexPrivateError::Transport);
     }
@@ -886,7 +917,8 @@ pub(crate) fn trade_identity(row: &Value) -> Option<String> {
     Some(format!("{trade_id}:{order_id}:{leg}"))
 }
 
-fn unix_time_ns(value: &Value) -> Option<u64> {
+/// Parses a venue Unix-seconds value without floating point rounding.
+pub(crate) fn unix_time_ns(value: &Value) -> Option<u64> {
     exact_unsigned(value, 9)
 }
 
@@ -1325,6 +1357,20 @@ impl Drop for PrivateStagingFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_login_claims_preserve_subsecond_uniqueness() {
+        let first = SystemTime::UNIX_EPOCH + Duration::from_nanos(1_800_000_000_123_000_000);
+        let second = first + Duration::from_millis(1);
+        let first = login_claims(first).unwrap();
+        let second = login_claims(second).unwrap();
+        assert_eq!(first, "{\"iat\":1800000000.123000000}");
+        assert_eq!(second, "{\"iat\":1800000000.124000000}");
+        assert_ne!(
+            URL_SAFE_NO_PAD.encode(first),
+            URL_SAFE_NO_PAD.encode(second)
+        );
+    }
 
     #[test]
     fn dotenv_settings_read_literals_and_ignore_unrelated_values() {
