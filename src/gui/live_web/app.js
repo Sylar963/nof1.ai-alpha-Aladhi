@@ -3,8 +3,11 @@
 const UNAVAILABLE = 'Unavailable';
 const POLL_INTERVAL_MS = 1000;
 const REQUEST_TIMEOUT_MS = 4000;
-const COMMAND_LOOKUP_ATTEMPTS = 3;
+const REQUEST_LOOKUP_ATTEMPTS = 3;
 const COMMAND_HISTORY_LIMIT = 8;
+const ADVISOR_HISTORY_LIMIT = 50;
+const ADVISOR_MESSAGE_MAX_BYTES = 2000;
+const ADVISOR_DISCLOSURE = 'When enabled, OpenRouter receives sanitized positions, Greeks, P&L, margin and chat text. The dashboard excludes credentials and account IDs from its portfolio data.';
 const MAX_REVISION = 18446744073709551615n;
 const numberFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 6 });
 const moneyFormat = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
@@ -57,8 +60,16 @@ const journalBadges = {
   demo: ['Demo', 'neutral'],
 };
 const readinessBadges = {
-  pass: ['Pass', 'green'], waiting: ['Waiting', 'amber'], blocked: ['Blocked', 'red'],
+  pass: ['Pass', 'green'], waiting: ['Awaiting data', 'amber'], blocked: ['Blocked', 'red'],
+  needs_config: ['Needs configuration', 'amber'], unavailable: ['Unavailable', 'amber'],
+  partial: ['Partial data', 'amber'], not_applicable: ['Not applicable', 'neutral'],
 };
+
+function readinessSummary(checks) {
+  const incomplete = checks.filter((check) => !['pass', 'not_applicable'].includes(check.status));
+  if (!incomplete.length) return null;
+  return [`${incomplete.length} incomplete`, incomplete.some((check) => check.status === 'blocked') ? 'red' : 'amber'];
+}
 const commandBadges = {
   sending: ['Submitting', 'amber'], checking: ['Checking status', 'amber'],
   queued: ['Queued', 'amber'], running: ['Running', 'amber'],
@@ -69,6 +80,23 @@ const commandBadges = {
   rejected: ['Rejected', 'red'], failed: ['Failed', 'red'], unsupported: ['Unsupported', 'red'],
 };
 const commandSections = new Set(['account-feed', 'positions-title', 'greeks-title', 'activity-title', 'hedge-title']);
+const advisorBadges = {
+  live: ['AI listening', 'green'], waiting: ['AI waiting', 'amber'], starting: ['AI starting', 'amber'],
+  disabled: ['AI disabled', 'neutral'], error: ['AI error', 'red'],
+};
+const advisorRequestNotes = {
+  sending: 'Sending message.',
+  checking: 'Checking the original chat request.',
+  queued: 'Message queued.',
+  running: 'Advisor is preparing a reply.',
+  done: 'Advisor reply ready.',
+  failed: 'Advisor request failed.',
+  discarded: 'Advisor request discarded.',
+  rejected: 'Advisor request rejected.',
+  unknown: 'The dashboard could not verify the chat request.',
+};
+const advisorJobStatuses = new Set(['queued', 'running', 'done', 'failed', 'discarded', 'rejected', 'unknown']);
+const advisorStances = { wait: 'Wait', review_hedge: 'Review hedge', review_risk: 'Review risk' };
 const greekSources = {
   linear_perpetual: 'Linear perpetual',
   venue_and_calculated_forward_black76: 'Venue + Black ’76',
@@ -197,7 +225,7 @@ function makeNode(parent, tag, className = '', content = '') {
   return element;
 }
 
-async function readCommandResult(path, id, options) {
+async function readDeskReceipt(path, id, options, acceptsResult) {
   try {
     const response = await fetch(path, {
       ...options,
@@ -206,33 +234,58 @@ async function readCommandResult(path, id, options) {
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     const result = await response.json();
-    if (result?.id === id && textValue(result.status) && typeof result.message === 'string' &&
-        typeof result.is_order === 'boolean' && (result.section === null || typeof result.section === 'string')) return result;
+    if (result?.id === id && typeof result.message === 'string' && acceptsResult(result)) return result;
   } catch {
-    // A lost response does not tell us whether the server accepted the command.
+    // A lost response leaves acceptance uncertain. Resolve it with the original request ID.
   }
   return null;
 }
 
-async function runCommand(command, id, token, onProgress, wait = () => new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))) {
-  const path = '/api/live/commands';
+async function runDeskRequest(request, wait = () => new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))) {
+  const { path, input, id, token, onProgress, acceptsResult, notes } = request;
   const headers = { 'X-Control-Token': token };
-  let result = await readCommandResult(path, id, {
+  let result = await readDeskReceipt(path, id, {
     method: 'POST',
     headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ command, request_id: id }),
-  });
+    body: JSON.stringify({ ...input, request_id: id }),
+  }, acceptsResult);
   let failedLookups = 0;
   while (!result || result.status === 'queued' || result.status === 'running') {
-    onProgress(result ?? { status: 'checking', message: 'Looking up the original request.' });
+    onProgress(result ?? { status: 'checking', message: notes.checking });
     await wait();
-    result = await readCommandResult(`${path}/${encodeURIComponent(id)}`, id, { headers });
+    result = await readDeskReceipt(`${path}/${encodeURIComponent(id)}`, id, { headers }, acceptsResult);
     if (result) failedLookups = 0;
-    else if (++failedLookups === COMMAND_LOOKUP_ATTEMPTS) {
-      return { status: 'unknown', message: 'The dashboard could not verify the command outcome.' };
+    else if (++failedLookups === REQUEST_LOOKUP_ATTEMPTS) {
+      return { status: 'unknown', message: notes.unknown };
     }
   }
   return result;
+}
+
+function runCommand(command, id, token, onProgress, wait) {
+  return runDeskRequest({
+    path: '/api/live/commands', input: { command }, id, token, onProgress,
+    acceptsResult: (result) => textValue(result.status) && typeof result.is_order === 'boolean' &&
+      (result.section === null || typeof result.section === 'string'),
+    notes: {
+      checking: 'Looking up the original request.',
+      unknown: 'The dashboard could not verify the command outcome.',
+    },
+  }, wait);
+}
+
+function sendAdvisorMessage(message, id, token, onProgress, wait) {
+  return runDeskRequest({
+    path: '/api/live/advisor/messages', input: { message }, id, token, onProgress,
+    acceptsResult: (result) => advisorJobStatuses.has(result.status),
+    notes: advisorRequestNotes,
+  }, wait);
+}
+
+function advisorDraftError(draft) {
+  if (/[\u0000-\u001f\u007f-\u009f]/u.test(draft)) return 'Remove control characters from the message.';
+  if (new TextEncoder().encode(draft.trim()).length > ADVISOR_MESSAGE_MAX_BYTES) return 'Messages are limited to 2,000 UTF-8 bytes.';
+  return '';
 }
 
 function startCommandDesk(doc) {
@@ -245,15 +298,181 @@ function startCommandDesk(doc) {
   const resultStatus = byId('command-result-status');
   const resultMessage = byId('command-result-message');
   const canCreateId = typeof globalThis.crypto?.randomUUID === 'function';
+  const panel = byId('command-desk');
+  const commandMode = byId('desk-mode-commands');
+  const aiMode = byId('desk-mode-ai');
+  const commandScope = byId('command-scope').textContent;
+  const advisorThread = byId('advisor-thread');
+  const advisorList = byId('advisor-messages');
+  const advisorPreview = byId('advisor-preview');
+  const advisorRequest = byId('advisor-request');
+  const drafts = { commands: '', ai: '' };
+  let inputMode = 'commands';
+  let advisorInstance = null;
+  let advisorSeen = new Set();
+  let advisorUnread = new Set();
+  let advisorAvailable = false;
   let control = null;
   let busy = false;
 
+  function canSubmit() {
+    return !busy && textValue(control?.token) && canCreateId && textValue(input.value) &&
+      (inputMode === 'commands' || (advisorAvailable && !advisorDraftError(input.value)));
+  }
+
   function updateInputs() {
-    run.disabled = busy || !control || !canCreateId || !textValue(input.value);
+    const ai = inputMode === 'ai';
+    panel.dataset.deskMode = inputMode;
+    commandMode.setAttribute('aria-pressed', String(!ai));
+    aiMode.setAttribute('aria-pressed', String(ai));
+    commandMode.disabled = busy;
+    aiMode.disabled = busy;
+    setText(byId('command-title'), ai ? 'AI hedge advisor' : 'Command desk');
+    setText(byId('command-scope'), ai ? 'Discuss your positions, hedge scenarios and proactive risk alerts.' : commandScope);
+    setText(byId('command-input-label'), ai ? 'Message the AI hedge advisor' : 'Type a command');
+    input.placeholder = ai ? 'Ask about your positions or hedge risk…' : 'Type a command';
+    setText(run, ai ? 'Send' : 'Run');
+    run.disabled = !canSubmit();
     if (input.readOnly !== busy) input.readOnly = busy;
+    examples.hidden = ai;
+    byId('advisor-mode-note').hidden = !ai;
+    byId('advisor-details').hidden = !ai;
+    advisorThread.hidden = !ai;
+    byId('advisor-status').hidden = !ai;
+    advisorRequest.hidden = !ai || !advisorRequest.textContent;
+    setOptionalText(byId('advisor-draft-note'), ai ? advisorDraftError(input.value) : '');
+    byId('cover-availability').hidden = ai;
+    byId('cover-reason').hidden = ai || !textValue(byId('cover-reason').textContent);
+    byId('command-result').hidden = ai;
+    byId('command-history').hidden = ai || history.children.length === 0;
+    advisorPreview.hidden = ai || !advisorPreview.textContent;
+    byId('advisor-unread').hidden = advisorUnread.size === 0;
+    setText(byId('advisor-unread'), String(advisorUnread.size));
     for (const chip of examples.querySelectorAll('button')) {
       chip.disabled = busy || (chip.id === 'cover-example' && control?.cover_available !== true);
     }
+  }
+
+  function selectMode(mode) {
+    if (busy || mode === inputMode) return;
+    drafts[inputMode] = input.value;
+    inputMode = mode;
+    input.value = drafts[mode];
+    if (mode === 'ai') {
+      advisorUnread.clear();
+      setText(advisorPreview, '');
+      input.maxLength = ADVISOR_MESSAGE_MAX_BYTES;
+      input.setAttribute('aria-describedby', 'command-scope advisor-disclosure advisor-reason advisor-draft-note');
+    } else {
+      input.removeAttribute('maxlength');
+      input.setAttribute('aria-describedby', 'command-scope cover-reason');
+    }
+    updateInputs();
+    if (mode === 'ai') advisorThread.scrollTop = advisorThread.scrollHeight;
+    input.focus();
+  }
+
+  commandMode.addEventListener('click', () => selectMode('commands'));
+  aiMode.addEventListener('click', () => selectMode('ai'));
+
+  function updateAdvisor(snapshot, transportError) {
+    const advisor = snapshot?.advisor?.schema_version === 1 ? snapshot.advisor : null;
+    if (snapshot?.instance_id !== advisorInstance) {
+      advisorInstance = snapshot?.instance_id;
+      advisorSeen.clear();
+      advisorUnread.clear();
+      setText(advisorRequest, '');
+    }
+    advisorAvailable = !transportError && advisor?.chat_available === true;
+    const messages = Array.isArray(advisor?.messages) ? advisor.messages : [];
+    const ids = new Set();
+    const thread = [];
+    const now = Date.now();
+    for (let index = messages.length - 1; index >= 0 && thread.length < ADVISOR_HISTORY_LIMIT; index -= 1) {
+      const message = messages[index];
+      if (!textValue(message?.id) || ids.has(message.id) || !textValue(message.body) ||
+          (message.role !== 'user' && message.role !== 'assistant')) continue;
+      ids.add(message.id);
+      thread.push({
+        ...message,
+        stale: message.role === 'assistant' && (Boolean(transportError) || message.stale !== false ||
+          (hasNumber(message.expires_wall_ms) && message.expires_wall_ms <= now)),
+      });
+    }
+    thread.reverse();
+    let newestUnread;
+    if (!transportError) {
+      const unread = new Set();
+      if (inputMode !== 'ai') {
+        for (const message of thread) {
+          if (message.role === 'assistant' && !message.stale && (!advisorSeen.has(message.id) || advisorUnread.has(message.id))) {
+            unread.add(message.id);
+            newestUnread = message;
+          }
+        }
+      }
+      advisorUnread = unread;
+      advisorSeen = ids;
+    }
+    const signature = JSON.stringify(thread);
+    if (listVersions.get(advisorList) !== signature) {
+      const followLatest = advisorThread.scrollHeight - advisorThread.clientHeight - advisorThread.scrollTop < 36;
+      const fragment = doc.createDocumentFragment();
+      for (const message of thread) {
+        const row = makeNode(fragment, 'li', 'advisor-message');
+        row.dataset.role = message.role;
+        row.dataset.severity = ['warning', 'critical'].includes(message.severity) ? message.severity : 'info';
+        row.dataset.stale = String(message.stale);
+        const heading = makeNode(row, 'div', 'advisor-message-heading');
+        const title = textValue(message.title) || 'AI opinion';
+        makeNode(heading, 'strong', '', message.role === 'user' ? 'You' : title);
+        if (message.stale) setBadge(makeNode(heading, 'span', 'badge'), ['Stale · Historical', 'amber']);
+        if (hasNumber(message.created_wall_ms)) {
+          const date = new Date(message.created_wall_ms);
+          if (hasNumber(date.getTime())) {
+            const time = makeNode(heading, 'time', '', date.toLocaleTimeString());
+            time.dateTime = date.toISOString();
+          }
+        }
+        makeNode(row, 'p', 'advisor-message-body', message.body);
+        if (message.role === 'assistant') {
+          const details = [advisorStances[message.stance], textValue(message.trigger), textValue(message.model)];
+          if (hasNumber(message.as_of_wall_ms)) {
+            const date = new Date(message.as_of_wall_ms);
+            if (hasNumber(date.getTime())) details.push(`Account data at ${date.toLocaleTimeString()}`);
+          }
+          const description = details.filter((detail) => typeof detail === 'string' && detail).join(' · ');
+          if (description) makeNode(row, 'p', 'advisor-message-meta', description);
+        }
+      }
+      advisorList.replaceChildren(fragment);
+      listVersions.set(advisorList, signature);
+      if (followLatest) advisorThread.scrollTop = advisorThread.scrollHeight;
+    }
+    const status = !transportError && Object.hasOwn(advisorBadges, advisor?.status) ? advisorBadges[advisor.status] : ['AI offline', 'neutral'];
+    setBadge(byId('advisor-status'), status);
+    byId('advisor-empty').hidden = thread.length > 0;
+    setText(byId('advisor-empty'), advisorAvailable ? 'Ask a question or wait for a portfolio risk alert.' : 'Advisor messages will appear here.');
+    setText(advisorPreview, newestUnread ? `AI · ${textValue(newestUnread.title) || 'New portfolio opinion'}` : '');
+    const provider = textValue(advisor?.provider) || 'OpenRouter';
+    setText(byId('advisor-provider'), `${provider} · ${textValue(advisor?.model) || 'Model unknown'}`);
+    setText(byId('advisor-disclosure'), textValue(advisor?.disclosure) || ADVISOR_DISCLOSURE);
+    const measure = (value, format = formatNumber) => hasNumber(value) && value >= 0 ? format(value) : 'Unknown';
+    setText(byId('advisor-requests'), `${measure(advisor?.requests_in_hour)} / ${measure(advisor?.max_calls_per_hour)}`);
+    setText(byId('advisor-latency'), measure(advisor?.last_latency_ms, formatAge));
+    setText(byId('advisor-tokens'), `${measure(advisor?.prompt_tokens)} / ${measure(advisor?.completion_tokens)}`);
+    setText(byId('advisor-cost'), measure(advisor?.cost_usd, (value) => formatNumber(value, 'money')));
+    const reason = transportError || textValue(advisor?.reason) ||
+      (!canCreateId ? 'This browser cannot generate chat request IDs.' :
+        !advisorAvailable ? 'Chat is currently unavailable.' : '');
+    setOptionalText(byId('advisor-reason'), reason);
+  }
+
+  function showAdvisorRequest(result) {
+    const status = result.status;
+    advisorRequest.dataset.tone = ['failed', 'discarded', 'rejected', 'unknown'].includes(status) ? 'amber' : 'neutral';
+    const detail = advisorRequest.dataset.tone === 'amber' ? textValue(result.message) : '';
+    setOptionalText(advisorRequest, detail || advisorRequestNotes[status]);
   }
 
   function showProgress(result) {
@@ -281,31 +500,38 @@ function startCommandDesk(doc) {
   input.addEventListener('input', updateInputs);
   examples.addEventListener('click', (event) => {
     const command = event.target.dataset?.command;
-    if (!command || event.target.disabled) return;
+    if (inputMode !== 'commands' || !command || event.target.disabled) return;
     input.value = command;
     input.focus();
     updateInputs();
   });
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const command = textValue(input.value);
-    if (run.disabled || !command) return;
+    if (run.disabled || !canSubmit()) return;
+    const ai = inputMode === 'ai';
+    const text = ai ? input.value.trim() : textValue(input.value);
     const id = globalThis.crypto.randomUUID();
     const token = control.token;
     busy = true;
     input.value = '';
     updateInputs();
-    showProgress({ status: 'sending', message: 'Submitting command.' });
     try {
-      showOutcome(command, await runCommand(command, id, token, showProgress));
+      if (ai) {
+        showAdvisorRequest({ status: 'sending' });
+        showAdvisorRequest(await sendAdvisorMessage(text, id, token, showAdvisorRequest));
+      } else {
+        showProgress({ status: 'sending', message: 'Submitting command.' });
+        showOutcome(text, await runCommand(text, id, token, showProgress));
+      }
     } finally {
       busy = false;
       updateInputs();
     }
   });
 
-  return function updateCommandDesk(snapshot, transportError = '') {
+  function updateCommandDesk(snapshot, transportError = '') {
     control = transportError ? null : snapshot?.control ?? null;
+    updateAdvisor(snapshot, transportError);
     const manual = !transportError && snapshot?.mode === 'manual_testnet';
     const mode = snapshot?.demo === true ? 'Thalex testnet · Demo · Read only' :
       manual ? 'Manual testnet control · Auto off' : 'Thalex testnet · Read only';
@@ -316,7 +542,10 @@ function startCommandDesk(doc) {
       transportError ? 'Waiting for a fresh dashboard connection.' : textValue(control?.reason);
     setOptionalText(byId('cover-reason'), reason);
     updateInputs();
-  };
+  }
+
+  updateCommandDesk(null);
+  return updateCommandDesk;
 }
 
 function numberCell(row, fields) {
@@ -587,9 +816,7 @@ function startDashboard(doc) {
       setText(byId('candidate-order'), `${side} · ${formatNumber(hedge.candidate.quantity)}`);
       optional('candidate-reason', textValue(hedge.candidate.reason));
     }
-    const blocked = readiness.filter((check) => check.status === 'blocked').length;
-    const waiting = readiness.filter((check) => check.status === 'waiting').length;
-    badge('readiness-summary', blocked ? [`${blocked} blocked`, 'red'] : waiting ? [`${waiting} waiting`, 'amber'] : null);
+    badge('readiness-summary', readinessSummary(readiness));
     paintReadiness(byId('readiness-list'), readiness);
   }
 
@@ -631,6 +858,20 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
     const assert = require('node:assert/strict');
     const { test } = require('node:test');
 
+    test('readiness distinguishes configuration, unsupported proofs and partial data', () => {
+      assert.deepEqual(readinessBadges.needs_config, ['Needs configuration', 'amber']);
+      assert.deepEqual(readinessBadges.unavailable, ['Unavailable', 'amber']);
+      assert.deepEqual(readinessBadges.partial, ['Partial data', 'amber']);
+      assert.deepEqual(readinessBadges.waiting, ['Awaiting data', 'amber']);
+      assert.deepEqual(readinessSummary([
+        { status: 'needs_config' }, { status: 'unavailable' }, { status: 'partial' },
+        { status: 'pass' }, { status: 'not_applicable' },
+      ]), ['3 incomplete', 'amber']);
+      assert.deepEqual(readinessSummary([{ status: 'blocked' }, { status: 'waiting' }]), ['2 incomplete', 'red']);
+      assert.equal(readinessSummary([{ status: 'pass' }, { status: 'not_applicable' }]), null);
+      assert.deepEqual(readinessSummary([{ status: 'future_unknown' }]), ['1 incomplete', 'amber']);
+    });
+
     function shadowTestDocument() {
       const html = require('node:fs').readFileSync(require('node:path').join(__dirname, 'index.html'), 'utf8');
       const elements = new Map();
@@ -656,6 +897,10 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
       automatic_orders_enabled: false, control: { token: 'test-token', cover_available: false, reason: null },
       revision: 0, connection: {}, summary: {}, greeks: {}, hedge: {}, positions: [], activity: [], readiness: [],
     };
+    const advisorFixture = {
+      schema_version: 1, status: 'live', chat_available: true, provider: 'OpenRouter', model: 'test/model',
+      reason: null, messages: [],
+    };
 
     function shadowTestSnapshot(shadow) {
       return {
@@ -663,6 +908,193 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
         hedge: { journal_status: 'durable', shadow_exit: shadow },
       };
     }
+
+    function commandDeskDocument() {
+      const html = require('node:fs').readFileSync(require('node:path').join(__dirname, 'index.html'), 'utf8');
+      const elements = new Map();
+      const doc = {
+        getElementById: (id) => elements.get(id),
+        createElement: () => {
+          const listeners = new Map();
+          return {
+            ownerDocument: doc, textContent: '', value: '', dataset: {}, children: [], hidden: false,
+            classList: { toggle() {} },
+            attributes: new Map(),
+            setAttribute(name, value) { this.attributes.set(name, value); },
+            removeAttribute(name) { this.attributes.delete(name); },
+            addEventListener(name, listener) { listeners.set(name, listener); },
+            async fire(name, event = {}) { await listeners.get(name)?.({ preventDefault() {}, ...event }); },
+            focus() {}, scrollIntoView() {},
+            append(child) { this.children = this.children.filter((item) => item !== child); this.children.push(child); },
+            prepend(child) { this.children.unshift(child); },
+            replaceChildren(fragment) { this.children = [...fragment.children]; },
+          };
+        },
+        createDocumentFragment: () => doc.createElement(),
+      };
+      for (const [, id] of html.matchAll(/id="([^"]+)"/g)) elements.set(id, doc.createElement());
+      const chips = [...html.matchAll(/<button[^>]*data-command="([^"]+)"[^>]*>/g)].map(([tag, command]) => {
+        const chip = tag.includes('id="cover-example"') ? elements.get('cover-example') : doc.createElement();
+        chip.dataset.command = command;
+        return chip;
+      });
+      elements.get('command-examples').querySelectorAll = () => chips;
+      elements.get('command-scope').textContent = 'Commands only';
+      return doc;
+    }
+
+    test('AI toggle isolates drafts and cannot submit order commands from chat', async (context) => {
+      const doc = commandDeskDocument();
+      const get = (id) => doc.getElementById(id);
+      const update = startCommandDesk(doc);
+      update({ ...snapshotFixture, advisor: { ...advisorFixture, status: 'disabled', chat_available: false } });
+      const fetchMock = context.mock.method(globalThis, 'fetch', async () => assert.fail('AI chat reached command transport'));
+      get('command-input').value = 'cover 0.01 BTC';
+      await get('desk-mode-ai').fire('click');
+      assert.equal(get('command-desk').dataset.deskMode, 'ai');
+      assert.equal(get('command-input').value, '');
+      assert.equal(get('command-run').textContent, 'Send');
+      assert.equal(get('command-run').disabled, true);
+      get('command-input').value = 'cover 0.01 BTC';
+      get('command-run').disabled = false;
+      await get('command-form').fire('submit');
+      assert.equal(fetchMock.mock.calls.length, 0);
+      get('command-input').value = 'Explain my hedge risk';
+      await get('desk-mode-commands').fire('click');
+      assert.equal(get('command-input').value, 'cover 0.01 BTC');
+      assert.equal(get('command-desk').dataset.deskMode, 'commands');
+      await get('desk-mode-ai').fire('click');
+      assert.equal(get('command-input').value, 'Explain my hedge risk');
+    });
+
+    test('advisor alerts arrive proactively, deduplicate and only count current assistant messages', async () => {
+      const doc = commandDeskDocument();
+      const get = (id) => doc.getElementById(id);
+      const update = startCommandDesk(doc);
+      const body = '<img src=x onerror=alert(1)> Risk scenario';
+      const snapshot = {
+        ...snapshotFixture, connection: { account: 'live' },
+        advisor: { ...advisorFixture, messages: [
+          { id: 'user-1', role: 'user', body: 'Earlier question' },
+          { id: 'old', role: 'assistant', body: 'Earlier answer', stale: true },
+          { id: 'expired', role: 'assistant', body: 'Expired advice', stale: false, expires_wall_ms: 0 },
+          { id: 'advice-1', role: 'assistant', title: 'Delta exposure changed', body, trigger: 'Backend metric trigger', severity: 'warning', stale: false },
+          { id: 'advice-1', role: 'assistant', title: 'Delta exposure changed', body, trigger: 'Backend metric trigger', severity: 'warning', stale: false },
+          { id: 'user-2', role: 'user', body: 'Latest question' },
+          { id: 'invalid', role: 'broker', body: 'Unsupported role' },
+        ] },
+      };
+      update(snapshot);
+      update(snapshot);
+      assert.equal(get('advisor-unread').textContent, '1');
+      assert.equal(get('advisor-preview').hidden, false);
+      assert.equal(get('advisor-preview').textContent, 'AI · Delta exposure changed');
+      const rows = get('advisor-messages').children;
+      assert.equal(rows.length, 5);
+      assert.equal(rows[1].dataset.stale, 'true');
+      assert.equal(rows[1].children[0].children[1].textContent, 'Stale · Historical');
+      assert.equal(rows[2].dataset.stale, 'true');
+      assert.equal(rows[3].dataset.stale, 'false');
+      assert.equal(rows[3].children[1].textContent, body);
+      await get('desk-mode-ai').fire('click');
+      assert.equal(get('advisor-unread').hidden, true);
+      assert.equal(get('advisor-thread').hidden, false);
+      update(snapshot, 'Connection lost');
+      assert.equal(get('advisor-messages').children[3].dataset.stale, 'true');
+      assert.equal(get('advisor-status').textContent, 'AI offline');
+      assert.equal(get('advisor-messages').children.length, 5);
+    });
+
+    test('available chat sends order-like text only to the advisor and shows job status separately', async (context) => {
+      const doc = commandDeskDocument();
+      const get = (id) => doc.getElementById(id);
+      const update = startCommandDesk(doc);
+      update({ ...snapshotFixture, advisor: { ...advisorFixture, status: 'waiting' } });
+      const { promise, resolve } = Promise.withResolvers();
+      const fetchMock = context.mock.method(globalThis, 'fetch', () => promise);
+      get('command-input').value = 'show hedge';
+      await get('desk-mode-ai').fire('click');
+      get('command-input').value = '  cover 0.01 BTC  ';
+      await get('command-input').fire('input');
+      assert.equal(get('command-run').disabled, false);
+      const sending = get('command-form').fire('submit');
+      const [[path, options]] = fetchMock.mock.calls.map((call) => call.arguments);
+      const request = JSON.parse(options.body);
+      assert.equal(path, '/api/live/advisor/messages');
+      assert.equal(options.method, 'POST');
+      assert.equal(options.headers['X-Control-Token'], 'test-token');
+      assert.equal(request.message, 'cover 0.01 BTC');
+      assert.match(request.request_id, /^[a-f0-9-]{36}$/);
+      assert.equal(get('desk-mode-commands').disabled, true);
+      assert.equal(get('desk-mode-ai').disabled, true);
+      await get('desk-mode-commands').fire('click');
+      await get('command-form').fire('submit');
+      resolve({ json: async () => ({ id: request.request_id, status: 'done', message: 'Reply posted.' }) });
+      await sending;
+      assert.equal(fetchMock.mock.calls.length, 1);
+      assert.equal(get('command-desk').dataset.deskMode, 'ai');
+      assert.equal(get('advisor-request').textContent, 'Advisor reply ready.');
+      assert.equal(get('advisor-messages').children.length, 0);
+      assert.equal(get('command-result-message').textContent, '');
+      await get('desk-mode-commands').fire('click');
+      assert.equal(get('command-input').value, 'show hedge');
+      assert.equal(get('advisor-request').hidden, true);
+    });
+
+    test('advisor details show provider data and usage alongside the availability reason', async () => {
+      const doc = commandDeskDocument();
+      const get = (id) => doc.getElementById(id);
+      const update = startCommandDesk(doc);
+      const disclosure = 'OpenRouter receives sanitized positions, Greeks, P&L, margin and chat. Credentials and account IDs stay private.';
+      const advisor = {
+        ...advisorFixture, status: 'waiting', chat_available: false, reason: 'Waiting for a fresh account snapshot.',
+        disclosure, requests_in_hour: 2, max_calls_per_hour: 8, last_latency_ms: 215, prompt_tokens: 110, completion_tokens: null,
+      };
+      update({ ...snapshotFixture, advisor });
+      await get('desk-mode-ai').fire('click');
+      assert.equal(get('advisor-status').textContent, 'AI waiting');
+      assert.equal(get('advisor-provider').textContent, 'OpenRouter · test/model');
+      assert.equal(get('advisor-disclosure').textContent, disclosure);
+      assert.equal(get('advisor-requests').textContent, '2 / 8');
+      assert.equal(get('advisor-latency').textContent, '215 ms');
+      assert.equal(get('advisor-tokens').textContent, '110 / Unknown');
+      assert.equal(get('advisor-cost').textContent, 'Unknown');
+      assert.equal(get('advisor-reason').textContent, advisor.reason);
+      get('command-input').value = 'Review my risk';
+      await get('command-input').fire('input');
+      assert.equal(get('command-run').disabled, true);
+      update({ ...snapshotFixture, advisor: { ...advisor, status: 'live', cost_usd: 0, chat_available: true } });
+      assert.equal(get('advisor-cost').textContent, '$0.00');
+      assert.equal(get('command-run').disabled, false);
+      get('command-input').value = '€'.repeat(668);
+      await get('command-input').fire('input');
+      assert.equal(get('command-run').disabled, true);
+      assert.match(get('advisor-draft-note').textContent, /2,000 UTF-8 bytes/);
+      get('command-input').value = '\u007f';
+      await get('command-input').fire('input');
+      assert.equal(get('command-run').disabled, true);
+      assert.match(get('advisor-draft-note').textContent, /control characters/);
+      get('command-input').value = 'Review my risk';
+      update({ ...snapshotFixture, advisor: advisorFixture }, 'Lost connection');
+      assert.equal(get('command-run').disabled, true);
+      assert.equal(get('advisor-reason').textContent, 'Lost connection');
+    });
+
+    test('advisor snapshots cap displayed history and ignore unsupported schemas', () => {
+      const doc = commandDeskDocument();
+      const get = (id) => doc.getElementById(id);
+      const update = startCommandDesk(doc);
+      const messages = Array.from({ length: 60 }, (_, index) => ({
+        id: String(index), role: 'assistant', body: `Opinion ${index}`, stale: false,
+      }));
+      update({ ...snapshotFixture, advisor: { ...advisorFixture, messages } });
+      assert.equal(get('advisor-messages').children.length, 50);
+      assert.equal(get('advisor-unread').textContent, '50');
+      assert.equal(get('advisor-messages').children[0].children[1].textContent, 'Opinion 10');
+      update({ ...snapshotFixture, advisor: { ...advisorFixture, schema_version: 2, messages } });
+      assert.equal(get('advisor-messages').children.length, 0);
+      assert.equal(get('advisor-unread').hidden, true);
+    });
 
     test('missing or invalid values stay unavailable and zero remains a measurement', () => {
       for (const value of [null, undefined, NaN, Infinity, '0']) assert.equal(formatNumber(value), UNAVAILABLE);
@@ -888,8 +1320,45 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
       const fetchMock = context.mock.method(globalThis, 'fetch', async () => ({ json: async () => null }));
       const receipt = await runCommand('cover 0.01 BTC', id, 'test-token', () => {}, async () => {});
       assert.equal(receipt.status, 'unknown');
-      assert.equal(fetchMock.mock.calls.length, 1 + COMMAND_LOOKUP_ATTEMPTS);
+      assert.equal(fetchMock.mock.calls.length, 1 + REQUEST_LOOKUP_ATTEMPTS);
       assert.ok(fetchMock.mock.calls.slice(1).every((call) => call.arguments[0] === `/api/live/commands/${id}`));
+    });
+
+    test('a timed-out chat POST looks up the original request through to completion', async (context) => {
+      const id = '73bfbf25-0cbe-4158-9d3e-bb03d160eab3';
+      const progress = [];
+      const statuses = ['queued', 'running', 'done'];
+      const fetchMock = context.mock.method(globalThis, 'fetch', async (path, options) => {
+        if (options.method === 'POST') throw new DOMException('Timed out', 'TimeoutError');
+        return { json: async () => ({ id, status: statuses.shift(), message: 'Job status' }) };
+      });
+      const receipt = await sendAdvisorMessage('Review my risk', id, 'test-token', (result) => progress.push(result.status), async () => {});
+      assert.equal(receipt.status, 'done');
+      assert.deepEqual(progress, ['checking', 'queued', 'running']);
+      const calls = fetchMock.mock.calls.map((call) => call.arguments);
+      const path = '/api/live/advisor/messages';
+      assert.deepEqual(calls.map(([url]) => url), [path, ...Array(3).fill(`${path}/${id}`)]);
+      assert.deepEqual(calls.map(([, options]) => options.method ?? 'GET'), ['POST', 'GET', 'GET', 'GET']);
+      assert.deepEqual(JSON.parse(calls[0][1].body), { message: 'Review my risk', request_id: id });
+      assert.ok(calls.every(([, options]) => options.headers['X-Control-Token'] === 'test-token'));
+    });
+
+    test('chat receipt validation bounds malformed lookups and preserves terminal failures', async (context) => {
+      const id = '18eae5bc-3c33-4ea2-8214-464b2b893260';
+      const malformed = [
+        { id, status: 'filled', message: 'Invalid chat status' },
+        { id: 'other', status: 'done', message: 'Wrong request' },
+        { id, status: 'done', message: null },
+        null,
+      ];
+      const fetchMock = context.mock.method(globalThis, 'fetch', async () => ({ json: async () => malformed.shift() }));
+      const receipt = await sendAdvisorMessage('Review my risk', id, 'test-token', () => {}, async () => {});
+      assert.equal(receipt.status, 'unknown');
+      assert.equal(fetchMock.mock.calls.length, 1 + REQUEST_LOOKUP_ATTEMPTS);
+      const failure = { id, status: 'failed', message: 'The provider could not generate a reply.' };
+      malformed.push(failure);
+      assert.equal(await sendAdvisorMessage('Review my risk', id, 'test-token', () => {}, async () => {}), failure);
+      assert.equal(fetchMock.mock.calls.length, 2 + REQUEST_LOOKUP_ATTEMPTS);
     });
   }
 }

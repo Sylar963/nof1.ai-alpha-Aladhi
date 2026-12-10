@@ -132,7 +132,7 @@ impl Controls {
         json!({"token": self.0.token, "cover_available": reason.is_none(), "reason": reason})
     }
 
-    fn authorized(&self, headers: &HeaderMap) -> bool {
+    pub(crate) fn authorized(&self, headers: &HeaderMap) -> bool {
         headers
             .get("x-control-token")
             .and_then(|token| token.to_str().ok())

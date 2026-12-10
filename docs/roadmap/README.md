@@ -15,6 +15,14 @@ receive user acceptance before supplemental implementation starts.
 
 ## How to use the roadmap
 
+Current scope: build the trader-led hedge assistant first. Autonomous strategy
+entries are deferred. AI hedge advice in shadow mode is implemented; acceptance
+and the next hedge-management package remain subject to the current evidence.
+The current [Phase 1 scope override](phase-01-ai-trading.md#current-scope-override--2026-12-08)
+supersedes the original broad entry/profile/adaptation implementation order.
+Keep shared infrastructure reusable without activating an entry switch. This
+does not accept Phase 1 or unlock later numbered phases.
+
 1. Read [the status record](STATUS.md) and load the current phase's prompt.
 2. Implement and validate that phase only. Necessary foundations belong to the
    active phase; they do not unlock later product features.

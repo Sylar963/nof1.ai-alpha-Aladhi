@@ -4,9 +4,10 @@ This workspace implements offline measurement and the first read-only public
 feed capture slice of the Rust migration, plus a shadow-only short-hedge profit
 observer. Explicit account commands can load Thalex testnet credentials for
 read-only access. The dashboard command bar and `testnet-cover-once` command can
-submit one explicitly requested, fixed reduce-only testnet market buy. The executable
-has no Python FFI or LLM dependency. The live browser dashboard is served by Rust; existing replay assets
-and running Python collectors remain separate.
+submit one explicitly requested, fixed reduce-only testnet market buy. Rust
+serves the live browser dashboard and can connect its advisory worker to
+OpenRouter. The executable runs without Python, and existing replay assets and
+running Python collectors remain separate.
 
 ## Launch the live dashboard
 
@@ -67,6 +68,8 @@ history. A new server instance resets browser revision ordering safely.
 | `cover 0.01 BTC` / `buy back 0.01 BTC` | Request one fixed testnet short reduction |
 
 Type a command and press **Run** or Enter. Example buttons only fill the input.
+The **Commands / AI Chat** toggle keeps separate drafts and highlights the panel
+white in AI mode. Command actions are handled in **Commands**.
 Read commands navigate the existing backend data. Cover reuses the one-shot
 execution checks below and requires a valid explicit `--env-file` (supplied by
 the launcher). The parser is deterministic Rust: no model call, model cost, shell
@@ -86,6 +89,89 @@ before restarting. Read requests and IDs are retained only in bounded memory.
 A live activity connection does not certify a complete fill watermark. Fills without
 verified ownership remain `unknown`; the UI does not infer that every non-bot
 fill was manual.
+
+Readiness distinguishes **Awaiting data** (a refresh or durable acknowledgment is
+pending), **Needs configuration**, **Partial data**, **Unavailable** (required
+evidence is absent), and **Blocked**. The fill
+check orders native trades using `position_after`, reconciles inventory and the
+current-session fee counter, and publishes only after journal acknowledgment.
+Equal timestamps are resolved by unique inventory transitions, not trade-ID order.
+This is native-history reconciliation, not an invented exchange sequence. The
+cost check reports observed fees, shadow close
+estimates and funding counters separately from verified episode costs. Current
+margin never substitutes for candidate-specific post-fill margin. These checks
+do not enable automatic orders.
+
+The dashboard loads the following operator settings from `serve --env-file .env`
+(process environment values take precedence). Restart the service after editing:
+
+```dotenv
+HEDGER_ACCOUNT_CAPITAL_USD=1200
+HEDGER_MAX_LOSS_USD=150
+HEDGER_PROFIT_TARGET_USD=250
+HEDGER_MAX_MARGIN_UTILIZATION_PCT=0
+HEDGER_INITIAL_ORDER_BTC=0.01
+HEDGER_MAX_INVENTORY_BTC=0.2
+HEDGER_SCALE_MULTIPLIER=2
+```
+
+The loss budget marks readiness blocked at equity of $1,050 or below. This is a
+fixed capital baseline, so deposits and withdrawals require updating capital;
+it is not a trailing stop. The $250 target is per trade and is displayed as a
+goal. Margin utilization accepts percentages from 0 through 100, with up to
+two decimal places; **0 disables this operator cap**, while venue margin rules
+continue to apply. No budget is inferred if the settings are absent. Partial or
+invalid settings show a configuration error rather than silently using defaults.
+
+Sizing describes successive additions of 0.01, 0.02, 0.04, 0.08 and 0.05 BTC.
+The last addition is clipped to the 0.20 BTC absolute perpetual inventory cap.
+Readiness blocks further additions at that cap, independent of long/short side.
+This is monitoring and a sizing schedule, not an order executor: automatic loss
+stops, profit-taking and scaling are not enabled. Faster scaling into winners
+and slower scaling into losers still need explicit price/time triggers. These
+budget checks also do not replace the core candidate-specific delta/stress and
+projected-margin execution checks.
+
+### AI hedge advisor
+
+Open **AI Chat** to ask about current positions, hedge scenarios or portfolio
+risk. The shadow advisor can also post proactive reviews when a portfolio
+first becomes available or exposure, delta, margin or P&L changes materially.
+Unread counts reflect incoming advisor messages. Each reply carries a data
+timestamp and an expiry, and the browser marks stale replies as historical.
+The advisor is advisory only. Order controls stay in **Commands**.
+
+Configure `OPENROUTER_API_KEY` and `ADVISOR_MODEL` in the launcher environment
+or its `.env` file. An empty `ADVISOR_MODEL` uses `LLM_MODEL`. Chat and proactive
+reviews are enabled by default with a key and model. Set
+`ADVISOR_AUTO_ENABLED=false` for chat only or `ADVISOR_ENABLED=false` to disable
+the advisor. Demo mode uses synthetic dashboard data with the advisor disabled.
+
+The dashboard sends OpenRouter selected positions, Greeks, P&L, margin, available
+hedge evidence and chat. It excludes venue credentials, account and order IDs,
+and raw fills from the portfolio projection. Opening range, speed, acceptance
+and cross-venue basis are not joined to the live advisor context. News is not
+connected. The panel shows provider and model, request usage, last latency and
+provider-reported token counts and cost. Missing usage values appear as **Unknown**.
+
+The background worker has a bounded queue and defaults to 12 requests per hour,
+a five-minute proactive cooldown, a 30-second provider timeout and a two-minute
+advice lifetime. Automatic reviews may use half the hourly admission budget
+(with a minimum of one); the rest remains available for chat. Notification
+thresholds are a 0.02 BTC delta change, five margin percentage points or a $10
+unrealized P&L change. They are notifications, not trading limits.
+See [`.env.example`](../.env.example).
+
+The browser submits chat to `POST /api/live/advisor/messages` and checks that request ID on
+the same-origin receipt endpoint. The episode journal path determines the
+advisor audit path, which defaults to `data/hedger/episode-journal.advisor.ndjson`.
+The owner-only journal records sanitized request context, chat and outcomes.
+Provider calls and audit writes run on the advisor worker. Retries are never
+automatic. Restart restores consumed request IDs, budget and historical chat;
+unconfirmed model requests are not sent again. The fixed provider endpoint is
+`https://openrouter.ai/api/v1/chat/completions`. Authorization or billing rejection
+pauses further AI requests and shows recovery steps; update the local provider
+configuration and restart with `./run-bot.sh`. Portfolio observation continues.
 
 ### Live short-hedge accounting
 
@@ -110,8 +196,9 @@ persistent mismatch still invalidates the episode.
 Funding and exit costs are excluded. **Observed loss recovery is provisional**;
 it is not an armed profit target. Missing fees, stale marks, unmatched inventory,
 late or conflicting fills and feed gaps suspend the appropriate accounting. A
-startup during an existing short waits for a new observed flat baseline rather
-than inventing its entry lots or prior drawdown. A complete fill watermark,
+startup during an existing short can reconstruct its entry lots from complete
+native history containing a flat boundary. If that evidence is incomplete or
+ambiguous, it still waits for a flat baseline; prior unsampled drawdown is not invented. A complete fill watermark,
 funding/cost evidence, operator limits and candidate-bound projected margin are
 still required before any future trading path can qualify.
 
@@ -132,10 +219,12 @@ separate observers:
 ./run-bot.sh --episode-journal /private/path/hedge-events.ndjson
 ```
 
-Restart replays the journal and retains earlier observed drawdown, then records
-an offline gap. Current episode valuation stays suspended until a new observed
-flat baseline; matching inventory alone cannot prove that offsetting trades did
-not occur while offline. Incomplete final lines are repaired to the validated
+Restart replays the journal and records an offline gap. Complete native history
+can restore an active episode when position-after transitions, a historical flat
+boundary, current inventory and session fees reconcile. Otherwise valuation waits
+for a new observed flat baseline. A reconstruction cannot recover unsampled marks
+or drawdown across the gap; prior observations remain in the journal. Matching
+inventory alone does not restore history. Incomplete final lines are repaired to the validated
 prefix; corrupt complete records remain untouched and block reporting. Keep the
 journal for recovery and investigation; never erase it to bypass a blocked state.
 The journal is bounded to 256 MiB, 200,000 records and 256 KiB per row. Exact
@@ -187,27 +276,36 @@ account-fee RPC in this adapter. Fee configuration is separate from order comman
 ./run-bot.sh --shadow-taker-fee-bps 5
 ```
 
-This example is 5 bps per side, matching the published standard Delta 1 tier; it
-is an operator assumption, not an account-rate certificate. Clearing is included
-in that schedule. Estimates use the higher of the fresh index and swept ask,
-native lot fragmentation, the published minimum fee and a conservative rounding
-allowance. The 22 bps cap measures worst swept outright ask versus the visible
-best outright ask; it is not a future market-fill guarantee.
+The closing-fee bound uses the published standard Delta 1 ceiling (5 bps,
+including clearing), raised to any higher configured or observed native taker
+rate. It is a conservative fee bound, not an account-tier certificate. Estimates
+use the higher of the fresh index and swept ask, native lot fragmentation, the
+published minimum fee and conservative rounding. The 22 bps threshold measures
+worst swept outright ask versus the visible best outright ask; it is not a
+future market-fill guarantee.
 
-Scoped native realized and unrealized funding counters are retained at exact
-precision. Episode totals require both components to describe the same observation;
-matching position sizes on separate RPC reads do not prove that. The current
-active Thalex RPC pair therefore leaves episode funding unverified and suppresses
-funded exit proposals. An explicit zero-accrual flat breakdown can establish an
-atomic baseline, including an omitted flat portfolio row. Funding also remains
-unknown across a gap, absent source, position mismatch, mid-episode startup or
-the 08:00 UTC settlement boundary.
-Account-wide funding and unknown amounts are never substituted as zero.
+The account breakdown's instrument row supplies both `realised_perpetual_funding`
+and `unrealised_pnl_perpetual` atomically. The latter is the funding component,
+separate from `unrealised_pnl_positional`. Episode funding combines native
+`perpetual_funding_pnl` on closing trades, intervening daily-mark funding receipts
+and current atomic unrealized funding. Opening additions realize no prior
+funding. Every settlement boundary crossed by the episode requires its receipt
+and matching inventory. Missing closing funding or settlement data stays unknown;
+account-wide totals are never substituted.
 
-Every advisor proposal remains `shadow_only` with orders disabled. Certified fill
-history, operator execution limits and candidate-bound post-fill margin remain
-separate blockers. The venue's `required_margin_for_order` models an inserted
-order and is not presented as margin after a filled buyback.
+For a current short the adapter queries `private/required_margin_for_order` for
+its exact full-buyback amount and a tick-rounded limit 22 bps above the observed
+ask. For a non-flipping reduction of a short linear perpetual, the venue's
+adverse-order scenarios bound the filled position's loss margin, while closing
+the short cannot increase its delta-one roll contingency. The larger of current
+and with-buy margin supplies a conservative required-margin upper bound, not an
+exact filled-margin result. Projected equity subtracts adverse execution and a
+fragmented-fill fee bound. The amount, limit price and bound are shown in the
+readiness evidence. Changed inventory or expired evidence invalidates the result.
+
+Every proposal remains `shadow_only` with automatic orders disabled. Readiness
+can pass when live data and configured budgets satisfy these checks; it does not
+activate entries, martingale additions or automatic profit-taking.
 
 ## One-shot Thalex testnet cover
 

@@ -1,21 +1,30 @@
 # Trading roadmap status
 
-Updated: 2026-12-07, America/Los_Angeles.
+Updated: 2026-12-09, America/Los_Angeles.
 
 ## Current authorization
 
 - Active phase: **1, AI Trading**.
-- Current stage: **Phase 1 feature work pending; Rust M0–M1 committed, M2 public capture in progress**.
+- Current stage: **Trader-led hedge assistant with asynchronous AI shadow advice implemented. Autonomous strategy entries deferred. Full migration and automatic hedging incomplete.**
 - The user requested the nine-phase roadmap and reusable phase prompts.
 - The user explicitly requires one phase at a time, with no advancement until
   they say the current phase is done.
-- Next action: establish certified private fill synchronization and validate a manual short-hedge episode; live browser wiring also remains unfinished. Two manual call buys and held positions are verified. Missing native gamma/vega/theta now have explicitly labeled, delta-validated model completion, matching the screenshot's rounded exposure values. All 266 workspace tests pass; see the [manual trade/Greeks report](../superpowers/reports/2026-12-07-manual-options-and-greeks.md). No perp fills were found in the returned test history. Certified fills, episode costs/funding, operator limits and post-exit margin proof remain required before eligibility. Orders remain disabled. Preserve the M2 coverage caveat and the [Phase 1 scope](prompts/phase-01-ai-trading.md).
+- The Rust browser, observed hedge ledger, explicit manual testnet cover and
+  OpenRouter shadow advisor are implemented. The user reports the four controlled
+  cover checks passed. Advisor software validation passes (460 Rust tests, 21
+  browser-unit tests, strict Clippy, release build and headless Chrome). Live
+  portfolio ingestion passed; OpenRouter returned HTTP 401 for the configured
+  key, so a successful real model reply remains **INCOMPLETE**. See the
+  [advisor validation record](../superpowers/reports/2026-12-09-ai-shadow-advisor-validation.md).
+  Certified fills, attributable costs and funding, operator limits and post-exit margin evidence
+  still gate automatic hedge execution. See the revised [Phase 1 prompt](prompts/phase-01-ai-trading.md)
+  and [controller authority contract](../superpowers/specs/2026-12-07-adaptive-hedge-controller-draft.md#current-priority-and-deferred-entries--2026-12-08).
 - No phase has been accepted. Future phase prompts are prepared but locked.
 - NiceGUI and its desktop/Python UI entry points are **DEPRECATED in this project**
   by explicit user instruction on 2026-12-07. The supported target is one Rust
   runtime and one browser UI, with backend-owned state/calculations/configuration.
-  See the [removal inventory](../../src/gui/DEPRECATED_NICEGUI.md); replacement
-  dashboard work remains unfinished and legacy files are retained for now.
+  See the [removal inventory](../../src/gui/DEPRECATED_NICEGUI.md). The replacement
+  Rust browser dashboard exists; legacy files remain pending removal.
 - The [extended roadmap](extended/README.md) and its prompts are prepared. Its
   integrated review waits for acceptance of all nine phases; Phases 10–18 wait
   for that review to pass and receive user acceptance. Phase 1 remains active.
@@ -24,7 +33,7 @@ Updated: 2026-12-07, America/Los_Angeles.
 
 | Phase | Name | State | User acceptance |
 | --- | --- | --- | --- |
-| 1 | AI trading | Active; ready to begin implementation | Pending |
+| 1 | AI trading | Active; hedge assistant first, strategy entries deferred | Pending |
 | 2 | Isolated single-model agents | Locked | Not requested |
 | 3 | Cooperative multi-model environment | Locked | Not requested |
 | 4 | Intelligent risk management | Locked | Not requested |
@@ -35,6 +44,14 @@ Updated: 2026-12-07, America/Los_Angeles.
 | 9 | Notifications and reports | Locked | Not requested |
 
 ## Architecture decision: new Paradex backend
+
+The user's 2026-12-08 scope update takes precedence over the historical progress
+notes below. Preserve reusable portfolio, journal, risk, replay and execution
+infrastructure for a future strategy producer. The OpenRouter worker supplies
+structured, expiring advice outside the 350 ms path. Automatic hedge management
+and autonomous entries require distinct permissions. The user's "ok 1-4 pass"
+records operator acceptance of the controlled cover checks. Phase 1 acceptance
+and authorization of autonomous orders remain pending.
 
 The user clarified "use both" and "we are multi venue" on 2026-12-02. Continue
 the current shared Rust backend and Binance/Paradex integration, then add
@@ -99,6 +116,14 @@ agreed to one 0.01 BTC reduce-only market buy against an existing manual short.
 intent/outcome receipts and no automatic retry. Live validation found the account
 flat and correctly sent no order. Automatic advisor execution, production trading
 and numbered phase acceptance remain disabled/unaccepted.
+
+The Rust dashboard now connects the separate **AI Chat** transport to one
+bounded OpenRouter worker for questions and proactive portfolio reviews. The
+advisor uses selected live positions, Greeks, P&L, margin and hedge evidence.
+Opening range, speed, acceptance and cross-venue basis are not joined to the
+advisor context, and news is not connected. Advice expires or becomes historical
+when its evidence changes. The operator retains order authority. Setup and
+provider disclosure are in the [Rust dashboard guide](../../rust/README.md#ai-hedge-advisor).
 
 ## How to maintain this file
 

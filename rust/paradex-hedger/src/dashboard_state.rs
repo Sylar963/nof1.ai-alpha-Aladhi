@@ -2,11 +2,13 @@
 
 use std::collections::BTreeMap;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use hedger_core::portfolio::{
     AccountKey, AccountMetrics, AccountObservation, AccountPayload, ApplyOutcome, Greeks,
     MAX_ACCOUNT_POSITIONS, OptionRight, Portfolio, Position, PositionKind, PositionOrigin,
     Provenance,
 };
+use ring::digest::{SHA256, digest};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -120,6 +122,7 @@ struct Connection {
 #[derive(Default)]
 pub(crate) struct DashboardState {
     revision: u64,
+    advisor_generation: u64,
     scope: Option<AccountKey>,
     account: Connection,
     activity: Connection,
@@ -130,11 +133,31 @@ pub(crate) struct DashboardState {
     episode_failed: bool,
     episode_pending_sequence: u64,
     order_activity_wall_ns: Option<u64>,
+    advisor_after_wall_ns: Option<u64>,
+    operator_limits: Option<crate::operator_limits::OperatorLimits>,
+    operator_limits_error: Option<&'static str>,
 }
 
 impl DashboardState {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn configure_operator_limits(
+        &mut self,
+        limits: Result<Option<crate::operator_limits::OperatorLimits>, &'static str>,
+    ) {
+        match limits {
+            Ok(limits) => {
+                self.operator_limits = limits;
+                self.operator_limits_error = None;
+            }
+            Err(error) => {
+                self.operator_limits = None;
+                self.operator_limits_error = Some(error);
+            }
+        }
+        self.bump_revision();
     }
 
     /// Create a synthetic read-only dashboard through the normal observation path.
@@ -262,12 +285,16 @@ impl DashboardState {
             })
             .collect();
         self.bind_scope(&observation.account)?;
-        if self.order_activity_wall_ns.is_some_and(|at| {
+        let requested_after = |at| {
             snapshot.account_requested_wall_ns.is_some_and(|requested| {
                 requested > at && requested <= snapshot.account_received_wall_ns
             })
-        }) {
+        };
+        if self.order_activity_wall_ns.is_some_and(requested_after) {
             self.order_activity_wall_ns = None;
+        }
+        if self.advisor_after_wall_ns.is_some_and(requested_after) {
+            self.advisor_after_wall_ns = None;
         }
         self.latest = Some(LatestSnapshot {
             portfolio,
@@ -277,6 +304,7 @@ impl DashboardState {
             age_ns,
             index,
             details,
+            readiness: crate::dashboard_readiness::SnapshotEvidence::from_snapshot(snapshot),
         });
         self.account_status(ConnectionStatus::Live, None);
         self.bump_revision();
@@ -313,6 +341,9 @@ impl DashboardState {
                 Err(error) => {
                     if !self.activity_conflict {
                         self.activity_conflict = true;
+                        if self.activity.status == ConnectionStatus::Live {
+                            self.bump_advisor_generation();
+                        }
                         self.bump_revision();
                     }
                     return Err(error);
@@ -354,7 +385,7 @@ impl DashboardState {
         Ok(())
     }
 
-    /// Options stay outside the perpetual FIFO ledger, but their fills change BTC Greeks.
+    /// Every fill changes advisor exposure; BTC fills also expire shadow hedge Greeks.
     pub(crate) fn on_portfolio_activity(
         &mut self,
         account: &AccountKey,
@@ -367,6 +398,8 @@ impl DashboardState {
             .is_none_or(|name| name.starts_with("BTC-"))
         {
             self.invalidate_shadow_after(received_wall_ns);
+        } else {
+            self.invalidate_advisor_after(received_wall_ns);
         }
         Ok(())
     }
@@ -375,6 +408,7 @@ impl DashboardState {
         let at = received_wall_ns.unwrap_or(u64::MAX);
         self.order_activity_wall_ns =
             Some(self.order_activity_wall_ns.map_or(at, |old| old.max(at)));
+        self.bump_advisor_generation();
         self.bump_revision();
     }
 
@@ -385,6 +419,9 @@ impl DashboardState {
         detail: Option<&'static str>,
     ) {
         if self.account.status != status || self.account.detail != detail {
+            if self.account.status == ConnectionStatus::Live && status != ConnectionStatus::Live {
+                self.bump_advisor_generation();
+            }
             self.account = Connection { status, detail };
             self.bump_revision();
         }
@@ -397,6 +434,12 @@ impl DashboardState {
         detail: Option<&'static str>,
     ) {
         if self.activity.status != status || self.activity.detail != detail {
+            if self.activity.status == ConnectionStatus::Live
+                && status != ConnectionStatus::Live
+                && !self.activity_conflict
+            {
+                self.bump_advisor_generation();
+            }
             self.activity = Connection { status, detail };
             self.bump_revision();
         }
@@ -407,9 +450,31 @@ impl DashboardState {
         self.check_scope(account)?;
         if self.scope.is_none() {
             self.scope = Some(account.clone());
+            self.bump_advisor_generation();
             self.bump_revision();
         }
         Ok(())
+    }
+
+    /// Require a new account read after private activity starts or reconnects.
+    pub(crate) fn advisor_stream_started(&mut self, received_wall_ns: Option<u64>) {
+        self.invalidate_advisor_after(received_wall_ns);
+    }
+
+    fn invalidate_advisor_after(&mut self, received_wall_ns: Option<u64>) {
+        let at = received_wall_ns.unwrap_or(u64::MAX);
+        self.advisor_after_wall_ns = Some(self.advisor_after_wall_ns.map_or(at, |old| old.max(at)));
+        self.bump_advisor_generation();
+    }
+
+    /// Wait for a newer full account read after scoped activity or stream startup.
+    pub(crate) fn advisor_source(&self, now_ms: u64) -> Option<(Value, String, u64)> {
+        if self.order_activity_wall_ns.is_some() || self.advisor_after_wall_ns.is_some() {
+            return None;
+        }
+        let account = serde_json::to_vec(self.scope.as_ref()?).ok()?;
+        let scope_key = URL_SAFE_NO_PAD.encode(digest(&SHA256, &account).as_ref());
+        Some((self.view(now_ms), scope_key, self.advisor_generation))
     }
 
     /// Receive a durable accounting projection from the single journal worker.
@@ -616,6 +681,30 @@ impl DashboardState {
             }
         }
         let journal_durable = hedge["journal_status"] == "durable";
+        let execution_readiness =
+            crate::dashboard_readiness::checks(crate::dashboard_readiness::Context {
+                account_live,
+                activity_live,
+                pending,
+                portfolio_pending: self.order_activity_wall_ns.is_some()
+                    || self.advisor_after_wall_ns.is_some(),
+                hedge: &hedge,
+                summary: &summary,
+                snapshot: self.latest.as_ref().map(|latest| &latest.readiness),
+                limits: self.operator_limits.as_ref(),
+                limits_error: self.operator_limits_error,
+            });
+        if let Some(blockers) = hedge["shadow_exit"]["execution_blockers"].as_array_mut() {
+            if execution_readiness[1]["status"] == "pass" {
+                blockers.retain(|value| value != "operator limits unverified");
+            } else if execution_readiness[1]["status"] == "blocked" {
+                for value in blockers.iter_mut() {
+                    if value == "operator limits unverified" {
+                        *value = json!("Operator budget blocks additional risk.");
+                    }
+                }
+            }
+        }
         let error = self
             .account
             .detail
@@ -639,15 +728,16 @@ impl DashboardState {
             "positions": positions,
             "activity": self.trades,
             "hedge": hedge,
+            "operator_risk": self.operator_limits.as_ref().map(|limits| limits.view()),
             "readiness": [
                 readiness("read_only", "Read-only service", true, "Order submission is disabled."),
                 readiness("account", "Account snapshot", account_live, if account_live { "Thalex account snapshot is fresh." } else { "Fresh Thalex account data required." }),
                 readiness("activity", "Private activity connection", activity_live, "Private trade stream connectivity."),
                 readiness("journal", "Durable episode journal", journal_durable, "Observed hedge events must be saved before their accounting is published."),
-                readiness("fill_sync", "Fill reconciliation", false, "A certified fill watermark is required."),
-                readiness("operator_limits", "Operator limits", false, "Verified operator limits are required."),
-                readiness("post_margin", "Post-trade margin", false, "Post-trade margin evidence is required."),
-                readiness("close_cost", "Close costs and funding", false, "Verified episode costs and funding are required."),
+                execution_readiness[0],
+                execution_readiness[1],
+                execution_readiness[2],
+                execution_readiness[3],
             ],
         })
     }
@@ -665,6 +755,10 @@ impl DashboardState {
     fn bump_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
     }
+
+    fn bump_advisor_generation(&mut self) {
+        self.advisor_generation = self.advisor_generation.saturating_add(1);
+    }
 }
 
 struct LatestSnapshot {
@@ -675,6 +769,7 @@ struct LatestSnapshot {
     age_ns: u64,
     index: MarkIndex,
     details: BTreeMap<String, PositionDetails>,
+    readiness: crate::dashboard_readiness::SnapshotEvidence,
 }
 
 struct MarkIndex {
@@ -1054,6 +1149,7 @@ pub(crate) fn demo_snapshot() -> ThalexSnapshot {
         perp_instrument: None,
         perp_ticker: Some(ticker(75_100.0)),
         perp_book: None,
+        perp_margin: None,
         recent_trades: history(Vec::new()),
         account_trades: history(vec![
             json!({"trade_id": "demo-3", "order_id": "demo-order-3", "instrument_name": PERP_INSTRUMENT, "direction": "sell", "amount": 0.125, "price": 75_050.0, "fee": 0.4, "time": 1_796_659_191}),
@@ -1188,6 +1284,83 @@ mod tests {
                 .is_err()
         );
         assert_eq!(state.view(1_000), before);
+    }
+
+    #[test]
+    fn advisor_source_requires_an_authenticated_scope_and_keeps_its_identifier_private() {
+        let mut state = DashboardState::new();
+        assert!(state.advisor_source(0).is_none());
+        let account = AccountKey {
+            venue: VENUE.into(),
+            account: "synthetic-account-id".into(),
+        };
+        state.bind_scope(&account).unwrap();
+        let (view, key, generation) = state.advisor_source(0).unwrap();
+        assert_eq!(generation, 1);
+        assert_eq!(URL_SAFE_NO_PAD.decode(&key).unwrap().len(), 32);
+        assert!(!view.to_string().contains(&account.account));
+
+        state.bind_scope(&account).unwrap();
+        let (_, rebound_key, rebound_generation) = state.advisor_source(0).unwrap();
+        assert_eq!((rebound_key, rebound_generation), (key.clone(), generation));
+
+        let mut other = DashboardState::new();
+        other
+            .bind_scope(&AccountKey {
+                venue: VENUE.into(),
+                account: "another-synthetic-account-id".into(),
+            })
+            .unwrap();
+        assert_ne!(other.advisor_source(0).unwrap().1, key);
+    }
+
+    #[test]
+    fn advisor_generation_tracks_lost_connections_and_ignores_detail_changes() {
+        let mut state = DashboardState::demo(1_000);
+        let (_, key, generation) = state.advisor_source(1_000).unwrap();
+        state.activity_status(ConnectionStatus::Live, Some("Changed detail"));
+        assert_eq!(state.advisor_source(1_000).unwrap().2, generation);
+        state.activity_status(ConnectionStatus::Disconnected, None);
+        assert_eq!(state.advisor_source(1_000).unwrap().2, generation + 1);
+        state.activity_status(ConnectionStatus::Connecting, None);
+        assert_eq!(state.advisor_source(1_000).unwrap().2, generation + 1);
+        state.activity_status(ConnectionStatus::Live, None);
+        state.account_status(ConnectionStatus::Disconnected, None);
+        let (view, current_key, current_generation) = state.advisor_source(1_000).unwrap();
+        assert_eq!(view["connection"]["account"], "disconnected");
+        assert_eq!(current_key, key);
+        assert_eq!(current_generation, generation + 2);
+    }
+
+    #[test]
+    fn advisor_reconnect_waits_for_an_account_request_started_after_the_stream() {
+        let mut state = DashboardState::demo(1_000);
+        let (_, scope, generation) = state.advisor_source(1_000).unwrap();
+        let mut native = demo_snapshot();
+        let reconnected_at = native.account_received_wall_ns + 10;
+
+        state.activity_status(ConnectionStatus::Disconnected, None);
+        state.advisor_stream_started(Some(reconnected_at));
+        state.activity_status(ConnectionStatus::Live, None);
+        assert!(state.advisor_source(1_000).is_none());
+
+        native.account_requested_wall_ns = Some(reconnected_at - 1);
+        native.account_received_wall_ns = reconnected_at + 10;
+        native.observation.provenance.sequence = Some(2);
+        state.on_snapshot(&native, 1_001, 1).unwrap();
+        assert!(state.advisor_source(1_001).is_none());
+
+        native.account_requested_wall_ns = Some(reconnected_at + 11);
+        native.observation.provenance.sequence = Some(3);
+        state.on_snapshot(&native, 1_002, 1).unwrap();
+        assert!(state.advisor_source(1_002).is_none());
+
+        native.account_received_wall_ns = reconnected_at + 20;
+        native.observation.provenance.sequence = Some(4);
+        state.on_snapshot(&native, 1_003, 1).unwrap();
+        let (_, resumed_scope, resumed_generation) = state.advisor_source(1_003).unwrap();
+        assert_eq!(resumed_scope, scope);
+        assert_eq!(resumed_generation, generation + 2);
     }
 
     #[test]
@@ -1327,6 +1500,7 @@ mod tests {
         let mut state = DashboardState::demo(1_000);
         let mut native = demo_snapshot();
         let account = native.observation.account.clone();
+        let (_, advisor_scope, advisor_generation) = state.advisor_source(1000).unwrap();
         let shadow = json!({"journal_status":"durable","receipt_sequence":1,"shadow_exit":{"stale":false,"publication_ms":1000,"fresh_for_ms":1000,"proposal":{"quantity":0.01}}});
         state.episode_update(Some(account.clone()), shadow.clone());
         assert_eq!(state.view(1000)["hedge"]["shadow_exit"]["stale"], false);
@@ -1339,6 +1513,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state.view(1000)["hedge"]["shadow_exit"]["stale"], false);
+        assert_eq!(state.advisor_source(1000).unwrap().2, advisor_generation);
         state
             .on_order_activity(
                 &account,
@@ -1348,18 +1523,23 @@ mod tests {
             )
             .unwrap();
         assert_eq!(state.view(1000)["hedge"]["shadow_exit"]["stale"], true);
+        assert!(state.advisor_source(1000).is_none());
         native.account_requested_wall_ns = Some(native.account_received_wall_ns + 5);
         native.account_received_wall_ns += 20;
         native.observation.provenance.sequence = Some(2);
         state.on_snapshot(&native, 1001, 1).unwrap();
         state.episode_update(Some(account.clone()), shadow.clone());
         assert_eq!(state.view(1001)["hedge"]["shadow_exit"]["stale"], true);
+        assert!(state.advisor_source(1001).is_none());
         native.account_received_wall_ns += 6;
         native.account_requested_wall_ns = Some(native.account_received_wall_ns - 1);
         native.observation.provenance.sequence = Some(3);
         state.on_snapshot(&native, 1002, 1).unwrap();
         state.episode_update(Some(account), shadow);
         assert_eq!(state.view(1002)["hedge"]["shadow_exit"]["stale"], false);
+        let (_, resumed_scope, resumed_generation) = state.advisor_source(1002).unwrap();
+        assert_eq!(resumed_scope, advisor_scope);
+        assert_eq!(resumed_generation, advisor_generation + 1);
     }
 
     #[test]
@@ -1390,7 +1570,30 @@ mod tests {
             let shadow = &state.view(1000)["hedge"]["shadow_exit"];
             assert_eq!(shadow["stale"], true);
             assert!(shadow["clip"].is_null());
+            assert!(state.advisor_source(1000).is_none());
         }
+    }
+
+    #[test]
+    fn non_btc_fill_expires_advisor_without_invalidating_btc_shadow() {
+        let mut native = demo_snapshot();
+        let mut state = DashboardState::demo(1000);
+        let generation = state.advisor_source(1000).unwrap().2;
+        let receipt = native.account_received_wall_ns + 1;
+        state
+            .on_portfolio_activity(
+                &native.observation.account,
+                &json!({"instrument_name":"ETH-PERPETUAL"}),
+                Some(receipt),
+            )
+            .unwrap();
+        assert!(state.advisor_source(1000).is_none());
+        assert!(state.order_activity_wall_ns.is_none());
+        native.account_requested_wall_ns = Some(receipt + 1);
+        native.account_received_wall_ns = receipt + 2;
+        native.observation.provenance.sequence = Some(2);
+        state.on_snapshot(&native, 1001, 1).unwrap();
+        assert_eq!(state.advisor_source(1001).unwrap().2, generation + 1);
     }
 
     #[test]

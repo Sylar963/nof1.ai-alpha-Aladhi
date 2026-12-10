@@ -38,6 +38,7 @@ pub(crate) enum ExitEvidenceReason {
     PerpetualFundingPrecisionUnavailable,
     FlatFundingBaseline,
     EpisodeFundingRequiresFlatBaseline,
+    AtomicBreakdownFunding,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -320,7 +321,7 @@ pub(crate) fn quote_micros(value: &Value, ceil: bool) -> Option<i64> {
     i64::try_from(micros + i128::from(round_up)).ok()
 }
 
-fn quote_attos(value: &Value) -> Option<i128> {
+pub(crate) fn quote_attos(value: &Value) -> Option<i128> {
     let wire_number;
     let text = match value {
         Value::String(text) => text.as_str(),
@@ -365,15 +366,22 @@ fn normalize_funding(
         };
     ExitFundingEvidence {
         account_received_wall_ns: snapshot.account_received_wall_ns,
-        portfolio_received_wall_ns: snapshot
-            .perp_funding
-            .as_ref()
-            .map(|portfolio| portfolio.received_wall_ns),
+        portfolio_received_wall_ns: if reason == ExitEvidenceReason::AtomicBreakdownFunding {
+            Some(snapshot.account_received_wall_ns)
+        } else {
+            snapshot
+                .perp_funding
+                .as_ref()
+                .map(|portfolio| portfolio.received_wall_ns)
+        },
         session_start_wall_ns: settlement_session_start(snapshot.account_received_wall_ns),
         position_base_nanos,
         realised_perpetual_funding_quote_attos,
         unrealised_perpetual_funding_quote_attos,
-        same_observation: reason == ExitEvidenceReason::FlatFundingBaseline,
+        same_observation: matches!(
+            reason,
+            ExitEvidenceReason::FlatFundingBaseline | ExitEvidenceReason::AtomicBreakdownFunding
+        ),
         latest_settlement,
         reason,
     }
@@ -387,6 +395,40 @@ fn current_funding(
     let invalid = ExitEvidenceReason::PerpetualFundingRowInvalid;
     let breakdown = snapshot.perp_position.as_ref().ok_or(missing)?;
     let position_base_nanos = position_base_nanos.ok_or(invalid)?;
+    // Both fields are in the same instrument row of private/account_breakdown.
+    // unrealised_pnl_perpetual is its funding component, distinct from positional P&L.
+    // https://thalex.com/docs/ (Account breakdown schema).
+    if let (Some(realised), Some(unrealised)) = (
+        quote_attos(&breakdown["realised_perpetual_funding"]),
+        quote_attos(&breakdown["unrealised_pnl_perpetual"]),
+    ) {
+        if position_base_nanos == 0 && unrealised != 0 {
+            return Err(ExitEvidenceReason::PerpetualFundingRowInvalid);
+        }
+        if snapshot
+            .completed_received_ns
+            .checked_sub(snapshot.account_received_ns)
+            .is_none_or(|age| age > MAX_OBSERVATION_AGE_NS)
+        {
+            return Err(ExitEvidenceReason::PerpetualFundingReceiptsStale);
+        }
+        let completed_wall = wall_at_completion(
+            snapshot.completed_received_ns,
+            snapshot.account_received_ns,
+            snapshot.account_received_wall_ns,
+        )
+        .ok_or(ExitEvidenceReason::PerpetualFundingReceiptsStale)?;
+        if settlement_session_start(completed_wall)
+            != settlement_session_start(snapshot.account_received_wall_ns)
+        {
+            return Err(ExitEvidenceReason::PerpetualFundingSessionMismatch);
+        }
+        return Ok((
+            realised,
+            unrealised,
+            ExitEvidenceReason::AtomicBreakdownFunding,
+        ));
+    }
     let portfolio = snapshot.perp_funding.as_ref();
     let flat_without_accrual = position_base_nanos == 0
         && [
@@ -497,7 +539,6 @@ mod tests {
             "instrument_name": PERP_INSTRUMENT,
             "position": "-0.010000000",
             "realised_perpetual_funding": "0.000000000000000001",
-            "unrealised_pnl_perpetual": "100.5",
         }));
         snapshot.perp_funding = Some(observation(
             json!({
@@ -589,63 +630,66 @@ mod tests {
     }
 
     #[test]
-    fn flat_breakdown_with_explicit_zero_components_supplies_the_funding_baseline() {
-        let snapshot = flat_funding_snapshot_without_portfolio_row();
+    fn atomic_breakdown_supplies_exact_funding_without_a_separate_portfolio_read() {
+        let mut snapshot = flat_funding_snapshot_without_portfolio_row();
+        snapshot.perp_position.as_mut().unwrap()["position"] = json!("-0.01");
+        snapshot.perp_position.as_mut().unwrap()["unrealised_pnl_perpetual"] =
+            json!("-0.000000000000000001");
         let funding = normalize_snapshot(&snapshot).funding;
-        assert_eq!(funding.reason, ExitEvidenceReason::FlatFundingBaseline);
-        assert_eq!(funding.portfolio_received_wall_ns, None);
-        assert_eq!(funding.position_base_nanos, Some(0));
+        assert_eq!(funding.reason, ExitEvidenceReason::AtomicBreakdownFunding);
+        assert_eq!(
+            funding.portfolio_received_wall_ns,
+            Some(snapshot.account_received_wall_ns)
+        );
         assert_eq!(
             funding.realised_perpetual_funding_quote_attos,
             Some(8_151_150_000_000_000)
         );
-        assert_eq!(funding.unrealised_perpetual_funding_quote_attos, Some(0));
+        assert_eq!(funding.unrealised_perpetual_funding_quote_attos, Some(-1));
         assert!(funding.same_observation);
     }
 
     #[test]
-    fn flat_funding_baseline_requires_all_zero_components_and_explicit_realised_funding() {
-        for field in [
-            "unrealised_pnl",
-            "unrealised_pnl_positional",
-            "unrealised_pnl_perpetual",
-        ] {
+    fn atomic_funding_does_not_depend_on_positional_pnl_fields() {
+        for field in ["unrealised_pnl", "unrealised_pnl_positional"] {
             let mut snapshot = flat_funding_snapshot_without_portfolio_row();
-            let breakdown = snapshot.perp_position.as_mut().unwrap();
-            breakdown.as_object_mut().unwrap().remove(field);
+            snapshot
+                .perp_position
+                .as_mut()
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
             assert_eq!(
                 normalize_snapshot(&snapshot)
                     .funding
                     .unrealised_perpetual_funding_quote_attos,
-                None
-            );
-
-            snapshot.perp_position.as_mut().unwrap()[field] = json!("1e-18");
-            assert_eq!(
-                normalize_snapshot(&snapshot)
-                    .funding
-                    .unrealised_perpetual_funding_quote_attos,
-                None
+                Some(0)
             );
         }
         let mut snapshot = flat_funding_snapshot_without_portfolio_row();
-        snapshot.perp_position.as_mut().unwrap()["realised_perpetual_funding"] = Value::Null;
+        snapshot.perp_position.as_mut().unwrap()["unrealised_pnl_perpetual"] = Value::Null;
+        assert_eq!(
+            normalize_snapshot(&snapshot)
+                .funding
+                .unrealised_perpetual_funding_quote_attos,
+            None
+        );
+        snapshot.perp_position.as_mut().unwrap()["unrealised_pnl_perpetual"] = json!("1e-18");
         assert_eq!(
             normalize_snapshot(&snapshot).funding.reason,
-            ExitEvidenceReason::PerpetualFundingPrecisionUnavailable
+            ExitEvidenceReason::PerpetualFundingRowInvalid
         );
     }
 
     #[test]
-    fn all_zero_pnl_on_an_active_position_cannot_replace_portfolio_funding() {
+    fn atomic_breakdown_can_supply_explicit_zero_funding_on_an_active_position() {
         let mut snapshot = flat_funding_snapshot_without_portfolio_row();
         snapshot.perp_position.as_mut().unwrap()["position"] = json!("-0.001");
         let funding = normalize_snapshot(&snapshot).funding;
-        assert_eq!(
-            funding.reason,
-            ExitEvidenceReason::PerpetualFundingRowMissing
-        );
-        assert_eq!(funding.unrealised_perpetual_funding_quote_attos, None);
+        assert_eq!(funding.reason, ExitEvidenceReason::AtomicBreakdownFunding);
+        assert_eq!(funding.unrealised_perpetual_funding_quote_attos, Some(0));
+        assert!(funding.same_observation);
     }
 
     #[test]

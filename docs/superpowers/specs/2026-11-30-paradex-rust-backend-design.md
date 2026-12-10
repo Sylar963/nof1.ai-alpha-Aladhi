@@ -1,13 +1,23 @@
 # Rust multi-venue backend migration design
 
-Created 2026-11-30. Updated 2026-12-07, America/Los_Angeles.
+Created 2026-11-30. Updated 2026-12-08, America/Los_Angeles.
+
+Current priority: **trader-led hedge assistance; autonomous strategy entries are
+deferred**. Reuse the Rust state, journals, replay, risk and execution foundations
+for a future strategy producer, with an entry permission separate from hedge
+management. No working entry switch or model-driven orders are requested now.
+The next increment is asynchronous AI hedge advice in shadow mode; models are
+not connected to the Rust trading path yet. See the
+[current authority contract](2026-12-07-adaptive-hedge-controller-draft.md#current-priority-and-deferred-entries--2026-12-08).
+The user reports the four controlled cover checks passed. This does not complete
+M2–M5, accept Phase 1 or remove automated-execution evidence gates.
 
 Status: **M0–M1 implemented and committed as `9d432aa`. M2 public capture is
 in progress. M3–M5 incomplete; portfolio and provisional policy foundations added
 on 2026-12-07. Adaptive model discussion precedes further strategy/execution work.** User acceptance remains separate from
 implementation status. The architecture below describes the target backend.
 
-## Implementation position on 2026-12-07
+## Historical implementation position on 2026-12-07
 
 | Milestone | Current implementation | Remaining work |
 | --- | --- | --- |
@@ -108,8 +118,8 @@ The first read-only dashboard slice (2026-12-07) uses `run-bot.sh` to launch
 `paradex-hedger serve`, embedding `src/gui/live_web/` without a Python process.
 One Rust projection owns account/position/Greek presentation and bounded recent
 activity. Full Thalex testnet snapshots and a separate authenticated trade/order
-subscription retain independent connection state. The HTTP interface is GET-only,
-loopback-only, with exact Host/Origin checks and no trading controls. Browser
+subscription retain independent connection state. The initial HTTP interface was
+GET-only, loopback-only, with exact Host/Origin checks and no trading controls. Browser
 polls consume a schema version, per-process instance ID and monotonic revision;
 financial calculations remain backend-side. See [runtime instructions](../../../rust/README.md)
 and [validation evidence](../reports/2026-12-07-live-dashboard.md).
@@ -121,18 +131,21 @@ suspending valuation after gaps; it does not certify unknown trades or offline
 P&L. See [observed ledger validation](../reports/2026-12-07-live-hedge-ledger.md).
 Certified fill continuity, episode costs/funding, operator limits and projected
 post-trade margin remain unresolved. Connected private subscriptions do not satisfy
-those requirements. No order endpoint or implicit live-trading authorization is
-introduced.
+those requirements. That observed-ledger slice introduced no order endpoint or
+implicit live-trading authorization.
 
 On 2026-12-08 the user authorized cost-aware observed shadow exits and then an
 explicit one-shot Thalex testnet execution test. The separate
 `testnet-cover-once` command can buy 0.01 BTC reduce-only against an existing
 manual short; it cannot create entries, trade options, override its venue/size,
 or arm automatic advisor execution. See [validation](../reports/2026-12-08-shadow-exits-and-testnet-cover.md).
-The browser remains read-only and production/numbered-phase gates remain intact.
+The browser subsequently gained explicit manual testnet cover commands, sharing
+the fixed one-shot checks. Automatic trading and autonomous entries remain off;
+production/numbered-phase gates remain intact.
 
-The user buys options manually. Automated execution is limited to authorized
-Paradex perpetual hedges. The current Hyperliquid/Thalex application remains a
+The user buys options manually. Future automatic hedge execution remains scoped
+to separately authorized venue/account/perpetual routes. The current executable
+manual cover route is Thalex testnet only. The legacy Hyperliquid/Thalex application remains a
 separate legacy system; migrating its unrelated features is outside this scope.
 Existing numbered roadmap acceptance gates remain in force. Migration milestones
 below are foundations, not acceptance or activation of later roadmap phases.

@@ -27,6 +27,8 @@ const MAX_INPUT_FILLS: usize = 16_384;
 #[serde(deny_unknown_fields)]
 struct Batch {
     schema_version: u32,
+    #[serde(default)]
+    native_rebuild: bool,
     scope: ProfitScope,
     events: Vec<EpisodeEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,6 +73,7 @@ impl EpisodeSink {
     pub(crate) fn connected(&self, account: &AccountKey) -> Result<u64, &'static str> {
         self.send(Command::Batch(Batch {
             schema_version: 1,
+            native_rebuild: false,
             shadow: None,
             scope: scope(account),
             events: vec![],
@@ -180,6 +183,7 @@ fn run(
     if let Some(scope) = state.scope.clone() {
         let batch = Batch {
             schema_version: 1,
+            native_rebuild: false,
             shadow: None,
             scope,
             events: vec![EpisodeEvent::Gap {
@@ -201,22 +205,44 @@ fn run(
             Command::Batch(batch) => vec![batch],
             Command::Snapshot(snapshot) => {
                 state.validate_account(&snapshot.observation.account)?;
-                let mut events = match normalize_snapshot(&snapshot) {
-                    Ok(events) => events,
-                    Err(error) => {
-                        persist_gap(&mut state, &mut journal, "invalid_snapshot_input")?;
-                        return Err(error);
-                    }
+                let native = crate::thalex_reconcile::reconcile(&snapshot).ok();
+                let rebuild = native.is_some()
+                    && state.tracker.as_ref().is_none_or(|tracker| {
+                        matches!(
+                            tracker.view().status,
+                            hedger_core::hedge_episode::EpisodeStatus::AwaitingFlat
+                                | hedger_core::hedge_episode::EpisodeStatus::Incomplete
+                        )
+                    });
+                let mut events = match native.as_ref() {
+                    Some(native) => native
+                        .events
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| rebuild || *index > 0 || native.events.len() == 1)
+                        .map(|(_, event)| event.clone())
+                        .collect(),
+                    None => match normalize_snapshot(&snapshot) {
+                        Ok(events) => events,
+                        Err(error) => {
+                            persist_gap(&mut state, &mut journal, "invalid_snapshot_input")?;
+                            return Err(error);
+                        }
+                    },
                 };
-                guard_history_order(&mut events, state.tracker.as_ref());
+                if native.is_none() {
+                    guard_history_order(&mut events, state.tracker.as_ref());
+                }
                 let shadow = ShadowRecord::from_snapshot(&snapshot, config);
                 events
                     .chunks(BATCH_EVENTS)
-                    .map(|events| Batch {
+                    .enumerate()
+                    .map(|(index, events)| Batch {
                         schema_version: 1,
+                        native_rebuild: rebuild && index == 0,
                         shadow: events
                             .iter()
-                            .any(|event| matches!(event, EpisodeEvent::Snapshot(_)))
+                            .any(|event| matches!(event, EpisodeEvent::Snapshot(observed) if observed.source_wall_ns == snapshot.account_received_wall_ns))
                             .then(|| Box::new(shadow.clone())),
                         scope: scope(&snapshot.observation.account),
                         events: events.to_vec(),
@@ -237,6 +263,7 @@ fn run(
                 };
                 vec![Batch {
                     schema_version: 1,
+                    native_rebuild: false,
                     shadow: None,
                     scope: scope(&account),
                     events: vec![EpisodeEvent::Fill(fill)],
@@ -251,6 +278,7 @@ fn run(
                 };
                 vec![Batch {
                     schema_version: 1,
+                    native_rebuild: false,
                     shadow: None,
                     scope,
                     events: vec![EpisodeEvent::Gap {
@@ -263,6 +291,7 @@ fn run(
             check_input(failed, &mut state, &mut journal)?;
             state.validate_scope(&batch)?;
             batch.events.retain(|event| match event {
+                _ if batch.native_rebuild => true,
                 EpisodeEvent::Fill(fill) => !state
                     .tracker
                     .as_ref()
@@ -306,6 +335,7 @@ fn persist_gap(
     if let Some(scope) = state.scope.clone() {
         let batch = Batch {
             schema_version: 1,
+            native_rebuild: false,
             shadow: None,
             scope,
             events: vec![EpisodeEvent::Gap {
@@ -343,6 +373,7 @@ impl Replay {
     fn validate_account(&self, account: &AccountKey) -> Result<(), &'static str> {
         self.validate_scope(&Batch {
             schema_version: 1,
+            native_rebuild: false,
             shadow: None,
             scope: scope(account),
             events: vec![],
@@ -372,12 +403,24 @@ impl Replay {
                     _ => None,
                 })
                 .collect();
-            if snapshots.len() != 1
-                || snapshots[0].source_wall_ns != record.account_wall_ns
+            let expected_snapshots = if batch.native_rebuild
+                && snapshots
+                    .first()
+                    .is_some_and(|snapshot| snapshot.source_wall_ns < record.account_wall_ns)
+            {
+                2
+            } else {
+                1
+            };
+            if snapshots.len() != expected_snapshots
+                || snapshots
+                    .last()
+                    .is_none_or(|snapshot| snapshot.source_wall_ns != record.account_wall_ns)
                 || record.evidence.funding.account_received_wall_ns != record.account_wall_ns
                 || record.mark_price_quote.is_some()
-                    && (!snapshots[0].mark_fresh
-                        || snapshots[0].mark_price_quote != record.mark_price_quote)
+                    && snapshots.last().is_none_or(|snapshot| {
+                        !snapshot.mark_fresh || snapshot.mark_price_quote != record.mark_price_quote
+                    })
                 || record
                     .taker_fee_ppb
                     .is_some_and(|rate| !(0..=1_000_000_000).contains(&rate))
@@ -403,6 +446,14 @@ impl Replay {
         if self.scope.is_none() {
             self.scope = Some(batch.scope.clone());
             self.tracker = Some(ObservedEpisode::new(batch.scope.clone()));
+        }
+        if batch.native_rebuild {
+            if !matches!(batch.events.first(), Some(EpisodeEvent::Snapshot(snapshot)) if snapshot.position_base == 0 && snapshot.outstanding_orders == 0)
+            {
+                return Err("Native history reconstruction requires a flat boundary");
+            }
+            self.tracker = Some(ObservedEpisode::new(batch.scope.clone()));
+            self.shadow.gap();
         }
         let tracker = self.tracker.as_mut().ok_or("Hedge tracker unavailable")?;
         for event in &batch.events {
@@ -467,7 +518,7 @@ impl Replay {
             "fees":as_quote(active.and_then(|episode| episode.fees_quote)),
             "worst_pnl":as_quote(active.and_then(|episode| episode.worst_observed_pnl_quote)),
             "observed_recovery_amount":as_quote(active.and_then(|episode| episode.provisional_recovery_quote)),
-            "reason":format!("Observed accounting: {}. Funding and exit costs are unverified; no profit exit is armed.", reason),
+            "reason":format!("Observed accounting: {}. Automatic trading is disabled.", reason),
             "target":null,"candidate":null,"funding":null,"close_cost":null,
             "last_episode":last_episode,
             "shadow_exit":self.shadow.view(),
@@ -487,7 +538,10 @@ fn scope(account: &AccountKey) -> ProfitScope {
     }
 }
 
-fn normalize_fill(account: &AccountKey, row: &Value) -> Result<Option<EpisodeFill>, &'static str> {
+pub(crate) fn normalize_fill(
+    account: &AccountKey,
+    row: &Value,
+) -> Result<Option<EpisodeFill>, &'static str> {
     match row["instrument_name"].as_str() {
         Some(PERP_INSTRUMENT) => {}
         Some(_) => return Ok(None),
@@ -607,6 +661,29 @@ mod tests {
     use super::*;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    #[test]
+    fn native_history_rebuild_recovers_inventory_fees_and_funding_in_the_durable_projection() {
+        let snapshot = crate::thalex_reconcile::tests::native_snapshot();
+        let proof = crate::thalex_reconcile::reconcile(&snapshot).unwrap();
+        let shadow = ShadowRecord::from_snapshot(&snapshot, ShadowConfig::default());
+        let batch = Batch {
+            schema_version: 1,
+            native_rebuild: true,
+            scope: scope(&snapshot.observation.account),
+            events: proof.events,
+            shadow: Some(Box::new(shadow)),
+        };
+        let serialized = serde_json::to_vec(&batch).unwrap();
+        let batch: Batch = serde_json::from_slice(&serialized).unwrap();
+        let mut replay = Replay::default();
+        replay.apply(&batch).unwrap();
+        let view = replay.view();
+        assert_eq!(view["reconciled"], true);
+        assert_eq!(view["fees"], 0.003);
+        assert_eq!(view["shadow_exit"]["history_reconciled"], true);
+        assert_eq!(view["shadow_exit"]["funding"], 0.05);
+    }
+
     struct Temp(std::path::PathBuf);
     impl Temp {
         fn new() -> Self {
@@ -660,6 +737,7 @@ mod tests {
     fn batch(events: Vec<EpisodeEvent>) -> Batch {
         Batch {
             schema_version: 1,
+            native_rebuild: false,
             shadow: None,
             scope: scope(&account()),
             events,
@@ -748,6 +826,7 @@ mod tests {
         wrong.account.account = "another-synthetic-account".into();
         sink.send(Command::Batch(Batch {
             schema_version: 1,
+            native_rebuild: false,
             shadow: None,
             scope: wrong,
             events: vec![],
@@ -1068,6 +1147,7 @@ mod tests {
         let events = normalize_snapshot(&native).unwrap();
         let mut batch = Batch {
             schema_version: 1,
+            native_rebuild: false,
             scope: scope(&native.observation.account),
             events,
             shadow: Some(Box::new(record)),

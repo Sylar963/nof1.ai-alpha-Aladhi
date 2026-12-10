@@ -9,6 +9,8 @@
 > Its command bar accepts `show portfolio`, `show pnl`, and `cover 0.01 BTC`.
 > Cover buys back an existing testnet short with a fixed reduce-only market order;
 > automatic trading stays off. Demo cannot trade. See the Rust instructions.
+> Current priority: a trader-led hedge assistant. Autonomous strategy entries are
+> deferred. The AI Chat panel now provides bounded OpenRouter hedge advice in shadow mode.
 > The features and installation instructions below describe the legacy application.
 > See the [NiceGUI removal inventory](src/gui/DEPRECATED_NICEGUI.md).
 

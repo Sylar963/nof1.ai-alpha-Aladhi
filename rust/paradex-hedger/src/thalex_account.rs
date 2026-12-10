@@ -331,6 +331,7 @@ enum Method {
     Instrument,
     TradeHistory,
     DailyMarkHistory,
+    MarginForOrder,
 }
 
 impl Method {
@@ -345,6 +346,7 @@ impl Method {
             Self::Instrument => "public/instrument",
             Self::TradeHistory => "private/trade_history",
             Self::DailyMarkHistory => "private/daily_mark_history",
+            Self::MarginForOrder => "private/required_margin_for_order",
         }
     }
 }
@@ -675,6 +677,39 @@ impl Client {
             )
             .await?;
         let perp_book = self.depth.observation();
+        let mut perp_margin = None;
+        if let Some(quantity) = perp_position
+            .as_ref()
+            .and_then(|row| crate::thalex_profit::atoms(&row["position"], 9))
+            .and_then(i64::checked_neg)
+            .filter(|quantity| *quantity > 0)
+            && let Some(ask) = perp_ticker
+                .as_ref()
+                .and_then(|ticker| {
+                    crate::thalex_exit_evidence::quote_micros(&ticker.value["best_ask_price"], true)
+                })
+                .filter(|price| *price > 0)
+            && let Some(tick) = perp_instrument
+                .as_ref()
+                .and_then(|instrument| {
+                    crate::thalex_profit::atoms(&instrument.value["tick_size"], 6)
+                })
+                .filter(|tick| *tick > 0)
+        {
+            let price = i128::from(ask) * 10_022;
+            let quantum = i128::from(tick) * 10_000;
+            let price = i64::try_from((price + quantum - 1) / quantum * i128::from(tick))
+                .map_err(|_| ThalexPrivateError::Protocol("margin candidate price"))?;
+            match self.call(Method::MarginForOrder,
+                json!({"instrument_name":PERP_INSTRUMENT,"amount":quantity as f64 / 1e9,"price":price as f64 / 1e6}), deadline).await {
+                Ok(mut result) => {
+                    result.observation.value = json!({"quantity_base":quantity,"limit_price_quote":price,"venue":result.observation.value});
+                    perp_margin = Some(result.observation);
+                }
+                Err(ThalexPrivateError::Rejected(_, _)) => {}
+                Err(error) => return Err(error),
+            }
+        }
         let completed_received_ns = elapsed_ns(self.clock_origin)?;
         if let Some(ticker) = &mut perp_ticker {
             let mut mark = mark_timing(ticker)?;
@@ -716,6 +751,7 @@ impl Client {
             perp_instrument,
             perp_ticker,
             perp_book,
+            perp_margin,
             recent_trades,
             account_trades,
             daily_marks,
@@ -1221,6 +1257,7 @@ pub(crate) struct ThalexSnapshot {
     pub(crate) perp_instrument: Option<ThalexRpcObservation>,
     pub(crate) perp_ticker: Option<ThalexRpcObservation>,
     pub(crate) perp_book: Option<ThalexRpcObservation>,
+    pub(crate) perp_margin: Option<ThalexRpcObservation>,
     pub(crate) recent_trades: ThalexHistory,
     pub(crate) account_trades: ThalexHistory,
     pub(crate) daily_marks: ThalexHistory,

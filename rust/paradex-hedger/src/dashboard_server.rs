@@ -19,6 +19,7 @@ use serde_json::json;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::advisor_runtime::{Advisor, wall_ms};
 use crate::dashboard_control::Controls;
 use crate::dashboard_state::{ActivityRow, ActivitySource, ConnectionStatus, DashboardState};
 use crate::episode_runtime::{self, EpisodeSink};
@@ -134,9 +135,19 @@ struct Service {
     instance_id: String,
     demo: bool,
     controls: Controls,
+    advisor: Advisor,
 }
 
 impl Service {
+    fn refresh_advisor(&self, store: &DashboardState) {
+        if self.advisor.configured()
+            && let Some(now) = wall_ms()
+        {
+            self.advisor
+                .observe(store.advisor_source(self.now_ms()), now);
+        }
+    }
+
     fn now_ms(&self) -> u64 {
         u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
@@ -163,17 +174,47 @@ async fn serve(options: Options) -> crate::Result<()> {
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("testnet-orders");
+    let (stop, stopped) = watch::channel(false);
+    let (advisor, advisor_worker) = if options.demo {
+        (
+            Advisor::disabled("Synthetic demo; no AI provider requests are sent."),
+            None,
+        )
+    } else {
+        match crate::advisor_provider::Config::load(options.env_file.as_deref()) {
+            Ok(Some(config)) => {
+                Advisor::start(
+                    config,
+                    options.episode_journal.with_extension("advisor.ndjson"),
+                    stopped.clone(),
+                )
+                .await
+            }
+            Ok(None) => (
+                Advisor::disabled("AI disabled or missing OpenRouter key/model configuration."),
+                None,
+            ),
+            Err(reason) => (Advisor::disabled(reason), None),
+        }
+    };
+    let mut initial_state = if options.demo {
+        DashboardState::demo(0)
+    } else {
+        DashboardState::new()
+    };
+    if !options.demo {
+        initial_state.configure_operator_limits(crate::operator_limits::OperatorLimits::load(
+            options.env_file.as_deref(),
+        ));
+    }
     let service = Service {
-        store: Arc::new(Mutex::new(if options.demo {
-            DashboardState::demo(0)
-        } else {
-            DashboardState::new()
-        })),
+        store: Arc::new(Mutex::new(initial_state)),
         origin,
         authority: browser_authority(listener.local_addr()?),
         instance_id: URL_SAFE_NO_PAD.encode(instance_bytes),
         demo: options.demo,
         controls: Controls::new(control_credentials, receipts_dir)?,
+        advisor,
     };
     let (episode_sink, episode_worker) = if options.demo {
         (None, None)
@@ -195,8 +236,26 @@ async fn serve(options: Options) -> crate::Result<()> {
         )?;
         (Some(sink), Some(worker))
     };
-    let (stop, stopped) = watch::channel(false);
     let mut workers = Vec::new();
+    if let Some(worker) = advisor_worker {
+        workers.push(worker);
+    }
+    if service.advisor.configured() {
+        let feed_service = service.clone();
+        let mut feed_stop = stopped.clone();
+        workers.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = feed_stop.wait_for(|stop| *stop) => return,
+                    _ = interval.tick() => {
+                        if let Ok(store) = feed_service.store.lock() { feed_service.refresh_advisor(&store); }
+                    }
+                }
+            }
+        }));
+    }
     if let Some(credentials) = credentials {
         match credentials {
             Ok(credentials) => {
@@ -243,6 +302,11 @@ async fn serve(options: Options) -> crate::Result<()> {
         );
     } else {
         println!("Read-only mode; orders disabled. Ctrl-C stops the dashboard.");
+    }
+    if service.advisor.configured() {
+        println!(
+            "AI hedge advisor configured: bounded background analysis and chat; advisory only, no order authority."
+        );
     }
     if options.open {
         open_browser(&url);
@@ -297,6 +361,10 @@ fn router(service: Service) -> Router {
         .route("/api/live/state", get(state))
         .with_state(service.clone())
         .merge(crate::dashboard_control::routes(service.controls.clone()))
+        .merge(crate::advisor_api::routes(
+            service.advisor.clone(),
+            service.controls.clone(),
+        ))
         .layer(middleware::from_fn_with_state(service, protect))
 }
 
@@ -346,6 +414,7 @@ async fn state(State(service): State<Service>) -> Response {
     view["orders_enabled"] = json!(service.controls.enabled());
     view["automatic_orders_enabled"] = json!(false);
     view["control"] = service.controls.view();
+    view["advisor"] = service.advisor.view(wall_ms().unwrap_or(u64::MAX));
     let cover_available = view["control"]["cover_available"] == true;
     let control_detail = if cover_available {
         "Only explicit 0.01 BTC reduce-only market covers are available. Automatic trading is off."
@@ -383,6 +452,7 @@ async fn account_worker(
         }
         if let Ok(mut store) = service.store.lock() {
             store.account_status(ConnectionStatus::Connecting, None);
+            service.refresh_advisor(&store);
         }
         read_epoch = read_epoch.saturating_add(1);
         let options = WatchOptions {
@@ -407,6 +477,7 @@ async fn account_worker(
                         if let Some(episode) = &episode { match episode.gap() { Ok(sequence) => store.episode_pending(sequence), Err(detail) => store.episode_error(detail) } }
                     },
                 }
+                service.refresh_advisor(&store);
                 Ok(())
             }) => result,
         };
@@ -416,6 +487,7 @@ async fn account_worker(
                     ConnectionStatus::Error,
                     Some("Account read failed; reconnecting to testnet"),
                 );
+                service.refresh_advisor(&store);
             }
         } else {
             retry = Duration::from_secs(1);
@@ -448,9 +520,10 @@ async fn activity_worker(
                         Err(detail) => store.episode_error(detail),
                     }
                 }
-                store
-                    .bind_scope(&account)
-                    .map(|()| store.activity_status(ConnectionStatus::Live, None))
+                store.bind_scope(&account).map(|()| {
+                    store.advisor_stream_started(activity_wall_ns());
+                    store.activity_status(ConnectionStatus::Live, None);
+                })
             }
             ActivityEvent::Trade {
                 account,
@@ -460,19 +533,21 @@ async fn activity_worker(
                 receipt_ns,
             } => {
                 let _ = (id, source_ns, receipt_ns);
-                store
-                    .on_portfolio_activity(&account, &row, activity_wall_ns())
-                    .map_err(|_| EmitError)?;
-                if let Some(episode) = &episode {
-                    match episode.trade(&account, &row) {
-                        Ok(Some(sequence)) => store.episode_pending(sequence),
-                        Ok(None) => {}
-                        Err(detail) => store.episode_error(detail),
+                match store.on_portfolio_activity(&account, &row, activity_wall_ns()) {
+                    Err(detail) => Err(detail),
+                    Ok(()) => {
+                        if let Some(episode) = &episode {
+                            match episode.trade(&account, &row) {
+                                Ok(Some(sequence)) => store.episode_pending(sequence),
+                                Ok(None) => {}
+                                Err(detail) => store.episode_error(detail),
+                            }
+                        }
+                        match ActivityRow::from_thalex(&row, ActivitySource::Stream) {
+                            Some(row) => store.on_activity(&account, row),
+                            None => Err("Invalid trade activity; continuity unavailable"),
+                        }
                     }
-                }
-                match ActivityRow::from_thalex(&row, ActivitySource::Stream) {
-                    Some(row) => store.on_activity(&account, row),
-                    None => Err("Invalid trade activity; continuity unavailable"),
                 }
             }
             ActivityEvent::Orders {
@@ -524,6 +599,7 @@ async fn activity_worker(
         if let Err(detail) = result {
             store.activity_status(ConnectionStatus::Error, Some(detail));
         }
+        service.refresh_advisor(&store);
         Ok(())
     })
     .await;
@@ -623,6 +699,7 @@ mod tests {
             instance_id: "http-test-instance".into(),
             demo: true,
             controls: Controls::new(None, PathBuf::from("unused")).unwrap(),
+            advisor: Advisor::disabled("Synthetic demo; no AI provider requests are sent."),
         };
         let task =
             tokio::spawn(async move { axum::serve(listener, router(service)).await.unwrap() });
@@ -647,6 +724,9 @@ mod tests {
         assert_eq!(body["orders_enabled"], false);
         assert_eq!(body["automatic_orders_enabled"], false);
         assert_eq!(body["control"]["cover_available"], false);
+        assert_eq!(body["advisor"]["status"], "disabled");
+        assert_eq!(body["advisor"]["chat_available"], false);
+        assert_eq!(body["advisor"]["messages"], json!([]));
         assert_eq!(body["demo"], true);
         assert!(
             body["positions"]
@@ -689,6 +769,74 @@ mod tests {
         );
         let token = body["control"]["token"].as_str().unwrap();
         let id = "12345678-1234-1234-1234-123456789abc";
+        let chat_url = format!("{url}/api/live/advisor/messages");
+        let chat = json!({"message":"cover 0.01 BTC", "request_id":id}).to_string();
+        for (origin, supplied_token) in [
+            (None, Some(token)),
+            (Some(url.as_str()), None),
+            (Some("http://attacker.invalid"), Some(token)),
+            (Some(url.as_str()), Some("wrong")),
+        ] {
+            let mut request = client
+                .post(&chat_url)
+                .header("content-type", "application/json")
+                .body(chat.clone());
+            if let Some(origin) = origin {
+                request = request.header("origin", origin);
+            }
+            if let Some(token) = supplied_token {
+                request = request.header("x-control-token", token);
+            }
+            assert_eq!(
+                request.send().await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        let response = client
+            .post(&chat_url)
+            .header("content-type", "application/json")
+            .header("origin", &url)
+            .header("x-control-token", token)
+            .body(chat)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let chat_reply: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        assert_eq!(chat_reply["status"], "rejected");
+        assert!(chat_reply.get("is_order").is_none());
+        assert_eq!(
+            client
+                .get(format!("{chat_url}/{id}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!("{chat_url}/{id}"))
+                .header("x-control-token", token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            client
+                .post(&chat_url)
+                .header("content-type", "application/json")
+                .header("origin", &url)
+                .header("x-control-token", token)
+                .body(" ".repeat(4097))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
         let command_url = format!("{url}/api/live/commands");
         let command = json!({"command":"show portfolio", "request_id":id}).to_string();
         for (origin, supplied_token) in [

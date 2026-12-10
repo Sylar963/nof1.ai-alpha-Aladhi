@@ -1,5 +1,33 @@
 # Phase 1 AI trading implementation plan
 
+## Current scope override — 2026-12-08
+
+The user prioritizes the trader-led hedge assistant and defers autonomous
+strategy entries. This override and the
+[current controller contract](../superpowers/specs/2026-12-07-adaptive-hedge-controller-draft.md#current-priority-and-deferred-entries--2026-12-08)
+take precedence over the broader original work packages below.
+
+The asynchronous OpenRouter hedge advisor in shadow mode is implemented using
+the shared Rust state. Its evidence and limits are tracked in STATUS.md. Follow
+it with the evidence, operator limits and scenario
+validation needed for small reductions of existing hedges. Options and exposure
+entries remain manual. Automatic additions, flips, averaging and independent
+strategy entries are deferred; pure policy/SLSG code is infrastructure, not
+permission to activate those behaviors.
+
+Retain the broader entry, profile, protection and performance-adaptation work
+below as future requirements. They are not the next package and must not be
+silently enabled or claimed complete. A future strategy producer reuses the same
+state, journal, deterministic risk gate and execution lifecycle, with a separate
+default-off entry permission. No active entry switch is requested now.
+
+The user reports the four controlled cover checks passed. Distinguish this
+operator evidence from automated tests and independently verified live evidence;
+it does not accept the whole phase or authorize automatic hedge trading. All
+future phase acceptance gates remain explicit.
+
+## Original broader plan — deferred where it exceeds hedge assistance
+
 This phase makes the first requested feature section a demonstrable product
 capability. It is the only active implementation phase. Do not begin Phase 2
 until the user has accepted Phase 1 and requested the next phase.

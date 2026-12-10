@@ -5,6 +5,85 @@ evidence after manual intervention confirmed. Adaptive market rules and risk
 settings remain unapproved.**
 Date: 2026-12-07, America/Los_Angeles.
 
+## Current priority and deferred entries — 2026-12-08
+
+The user reports that the four controlled cover checks passed: an existing
+manual short, one cover, fill/inventory/fee/P&L/receipt verification and restart
+without resubmission. Record this as operator-reported evidence, not an
+independent receipt audit in this turn. It does not activate automatic trading
+or accept a migration milestone or numbered roadmap phase.
+
+The current product is a **trader-led hedge assistant**. The trader opens options
+and leads discretionary perp hedging; the first bot-managed action remains a
+small reduction of existing short inventory. Autonomous strategy entries are
+**DEFERRED and disabled**. Preserve their extension point without building an
+active toggle, strategy entry rules or a second trading engine now.
+
+### Reusable infrastructure and separate authority
+
+Future policies reuse market/portfolio state, journals, causal replay, risk
+assessment, intent lifecycle, venue adapters and browser reporting. The existing
+standalone cover executor and provisional domain policy are separate pieces;
+this does not claim that a generic strategy executor is operational today.
+
+| Producer | Purpose | Current authority |
+| --- | --- | --- |
+| Trader command | Explicit supported testnet cover | Existing fixed reduce-only command |
+| Hedge policy | Manage existing option/perp exposure | Shadow; automatic execution still requires its risk/evidence gates |
+| AI advisor | Explain context and recommend hedge actions | OpenRouter background worker; structured, expiring advice only |
+| Future strategy policy | Propose independent directional exposure | Deferred; no entry permission or active switch |
+
+An eventual mode control must distinguish **automatic hedge management** from
+**autonomous strategy entries**. Enabling one must not enable the other. Entry
+permission must be enforced in Rust, default off, and scoped to venue/account/
+instrument and limits. A UI switch or model instruction alone grants no authority.
+Pending orders, unknown outcomes and ownership must reconcile before mode changes
+can permit new activity. Manual inventory must not become bot-owned strategy
+inventory merely because a mode changes.
+
+Proposals should carry purpose (hedge management or strategy entry), source/owner,
+scope, portfolio revision, evidence timestamps, expiry and exposure change.
+Both future producers pass the same deterministic risk/execution authority;
+neither calls a venue directly. This is a design contract, not a claim that new
+configuration keys or a generic proposal API have already been implemented.
+
+### Implemented increment: asynchronous AI hedge advice
+
+The command composer has distinct Commands / AI Chat modes. AI Chat highlights
+the panel white and preserves a separate draft; it never routes chat text to the
+order command endpoint. Backend-authored opinions/alerts can appear proactively
+in a bounded conversation feed, with an unread indicator while Commands is
+selected. No prompt or automatic mode/focus change is required for an incoming
+alert. The Rust runtime now supplies live chat and metric-triggered shadow advice
+when fresh reconciled evidence, provider configuration and request budget are available.
+Demo mode leaves the provider disabled.
+
+The display contract is `advisor` schema version 1, a connection
+status and a bounded `messages` list of unique IDs, title, body, severity,
+optional trigger description and creation time in wall-clock milliseconds.
+These are backend-produced observations, not frontend financial calculations.
+The advisor worker owns metric triggers, evidence/revision validation,
+cooldowns, deduplication, expiry and scenario analysis. The UI renders text
+literally and does not promise predictions or convert an opinion into an order.
+
+Connect one bounded advisor beside the Rust loop. Supply an explicit inventory
+of real available positions/Greeks, hedge P&L/drawdown, margin, costs and any
+causally joined OR/speed/acceptance/basis evidence. Missing or unjoined inputs
+stay unavailable. News is optional until a real timestamped feed is connected.
+
+Return structured analysis, evidence and a suggested allowed action or wait.
+Validate schema, scope, portfolio revision and expiry; manual intervention
+invalidates old-portfolio advice. Record model/provider, input provenance, result,
+latency and cost. Exclude secrets and unnecessary account identifiers. Review
+and disclose the portfolio-data transfer contract before connecting a provider.
+
+Model calls stay outside the 350 ms path. Rust enforces hard limits, freshness
+and order authorization; models can advise on risk but cannot edit limits or
+bypass missing fill, funding, fee or projected-margin evidence. Start with
+displayed/journaled recommendations and no model-triggered orders. Evaluate
+recorded scenarios and real advisory results before separately authorizing an
+automatic hedge-management connection.
+
 The user requested completion of Rust M2–M5, then introduced SLSG and clarified:
 they want one system that adapts to market behavior, rather than choosing among
 strategies. They also said most hedges are manual and asked to settle the model

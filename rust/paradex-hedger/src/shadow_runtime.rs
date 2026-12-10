@@ -51,10 +51,33 @@ pub(crate) struct ShadowRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) average_entry_price_quote: Option<i64>,
     pub(crate) account_wall_ns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reconciled_through_wall_ns: Option<u64>,
+    #[serde(default)]
+    pub(crate) reconciled_fill_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) episode_funding_quote: Option<i64>,
+    #[serde(default)]
+    pub(crate) fee_bound_verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) post_margin: Option<crate::thalex_margin::MarginProjection>,
 }
 
 impl ShadowRecord {
     pub(crate) fn from_snapshot(snapshot: &ThalexSnapshot, config: ShadowConfig) -> Self {
+        let reconciliation = crate::thalex_reconcile::reconcile(snapshot).ok();
+        // Published Delta 1 tier-1 ceiling, inclusive of clearing. Higher
+        // observed or explicitly configured rates make the bound stricter.
+        // https://thalex.com/trading-information/fees (verified 2026-12-09).
+        let taker_fee_ppb = snapshot
+            .recent_trades
+            .rows
+            .iter()
+            .filter(|row| row["maker_taker"] == "taker")
+            .filter_map(|row| atoms(&row["fee_rate"], 9))
+            .chain(config.taker_fee_ppb)
+            .chain([500_000])
+            .max();
         let mut portfolio = Portfolio::default();
         let net_delta = portfolio
             .apply(snapshot.observation.clone())
@@ -104,7 +127,7 @@ impl ShadowRecord {
             required_margin_quote: quote_micros(&snapshot.raw_account["required_margin"], true),
             available_margin_quote: quote_micros(&snapshot.raw_account["remaining_margin"], false),
             margin_equity_quote: quote_micros(&snapshot.raw_account["margin"], false),
-            taker_fee_ppb: config.taker_fee_ppb,
+            taker_fee_ppb,
             session_fees_quote: snapshot
                 .perp_position
                 .as_ref()
@@ -114,6 +137,14 @@ impl ShadowRecord {
                 .as_ref()
                 .and_then(|row| quote_micros(&row["average_price"], true)),
             account_wall_ns: snapshot.account_received_wall_ns,
+            reconciled_through_wall_ns: reconciliation.as_ref().map(|proof| proof.through_wall_ns),
+            reconciled_fill_count: reconciliation.as_ref().map_or(0, |proof| proof.fill_count),
+            episode_funding_quote: reconciliation
+                .as_ref()
+                .and_then(|proof| proof.funding_quote),
+            fee_bound_verified: true,
+            post_margin: taker_fee_ppb
+                .and_then(|rate| crate::thalex_margin::project(snapshot, rate)),
         }
     }
 }
@@ -178,25 +209,32 @@ impl ShadowState {
                     total_attos,
                 });
         }
-        let funding = self
-            .baseline
-            .zip(current)
-            .and_then(|(baseline, (session, wall, total))| {
-                let same_position =
-                    record.evidence.funding.position_base_nanos == view.observed_position_base;
-                let start_precedes_episode = view
-                    .active
-                    .as_ref()
-                    .is_none_or(|active| baseline.wall_ns < active.id);
-                (session == baseline.session_start_ns
-                    && wall >= baseline.wall_ns
-                    && same_position
-                    && start_precedes_episode)
-                    .then(|| total.checked_sub(baseline.total_attos))
-                    .flatten()
-                    .and_then(|delta| i64::try_from(delta.div_euclid(ATTOS_PER_MICRO)).ok())
+        let funding = (view.reconciled
+            && view.observed_source_wall_ns == record.reconciled_through_wall_ns)
+            .then_some(record.episode_funding_quote)
+            .flatten()
+            .or_else(|| {
+                self.baseline
+                    .zip(current)
+                    .and_then(|(baseline, (session, wall, total))| {
+                        let same_position = record.evidence.funding.position_base_nanos
+                            == view.observed_position_base;
+                        let start_precedes_episode = view
+                            .active
+                            .as_ref()
+                            .is_none_or(|active| baseline.wall_ns < active.id);
+                        (session == baseline.session_start_ns
+                            && wall >= baseline.wall_ns
+                            && same_position
+                            && start_precedes_episode)
+                            .then(|| total.checked_sub(baseline.total_attos))
+                            .flatten()
+                            .and_then(|delta| i64::try_from(delta.div_euclid(ATTOS_PER_MICRO)).ok())
+                    })
             });
-        self.funding_reason = if funding.is_some() {
+        self.funding_reason = if funding.is_some() && record.episode_funding_quote.is_some() {
+            "Episode funding from native fills, settlement receipts and atomic current accrual."
+        } else if funding.is_some() {
             "Observed BTC perpetual funding delta since flat in the current 08:00 UTC session."
         } else if record.evidence.funding.reason
             == ExitEvidenceReason::PerpetualFundingReceiptsUncorrelated
@@ -246,9 +284,18 @@ impl ShadowState {
             current_required_margin_quote: record.required_margin_quote,
             current_available_margin_quote: record.available_margin_quote,
             current_margin_equity_quote: record.margin_equity_quote,
-            projected_required_margin_quote: None,
-            projected_available_margin_quote: None,
-            projected_margin_equity_quote: None,
+            projected_required_margin_quote: record
+                .post_margin
+                .as_ref()
+                .map(|margin| margin.required_quote),
+            projected_available_margin_quote: record
+                .post_margin
+                .as_ref()
+                .map(|margin| margin.available_quote),
+            projected_margin_equity_quote: record
+                .post_margin
+                .as_ref()
+                .map(|margin| margin.equity_quote),
         };
         self.revision = self.revision.saturating_add(1);
         self.assessment = Some(self.advisor.observe(episode, &evidence, self.revision));
@@ -300,11 +347,30 @@ impl ShadowState {
         if record.taker_fee_ppb.is_none() {
             reasons.push("Configure an explicit taker fee assumption for shadow estimates.".into());
         }
-        let mut execution_blockers = labels(&assessment.execution_blockers);
-        execution_blockers.push(
-            "Account fee schedule is not verified; configured fees are simulation assumptions."
-                .into(),
-        );
+        let mut execution_blockers = Vec::<String>::new();
+        if record.reconciled_through_wall_ns != Some(record.account_wall_ns) {
+            execution_blockers.push("fill history uncertified".into());
+        }
+        execution_blockers.push("operator limits unverified".into());
+        if record.post_margin.is_none() {
+            execution_blockers.push("post trade margin unverified".into());
+        }
+        execution_blockers.push("Automatic trading is disabled.".into());
+        if !record.fee_bound_verified {
+            execution_blockers.push(
+                "Account fee schedule is not verified; configured fees are simulation assumptions."
+                    .into(),
+            );
+        }
+        let margin_view = json!({"required":quote(assessment.current_required_margin_quote),"available":quote(assessment.current_available_margin_quote),
+                "equity":quote(assessment.current_margin_equity_quote),
+                "post_required":quote(record.post_margin.as_ref().map(|margin| margin.required_quote)),
+                "post_available":quote(record.post_margin.as_ref().map(|margin| margin.available_quote)),
+                "post_equity":quote(record.post_margin.as_ref().map(|margin| margin.equity_quote)),
+                "quantity":record.post_margin.as_ref().map(|margin| base(margin.quantity_base)),
+                "limit_price":quote(record.post_margin.as_ref().map(|margin| margin.limit_price_quote)),
+                "basis":"conservative_venue_buyback_bound",
+                "status":if record.post_margin.is_some() { "pass" } else { "waiting" }});
         json!({
             "status":assessment.status,"reasons":reasons,"execution_blockers":execution_blockers,
             "shadow_only":true,"orders_enabled":false,"basis":"observed_only","stale":false,
@@ -317,12 +383,15 @@ impl ShadowState {
             "session_fees":quote(record.session_fees_quote),
             "average_entry_price":quote(record.average_entry_price_quote),
             "fee_rate_bps":record.taker_fee_ppb.map(|rate| rate as f64 / 100_000.0),
-            "fee_source":if record.taker_fee_ppb.is_some() { "Operator-configured shadow estimate. Account fee schedule unverified." } else { "Account taker fee not configured." },
+            "fee_bound_verified":record.fee_bound_verified,
+            "fee_source":if record.fee_bound_verified { "Published Delta 1 fee ceiling, raised to any higher observed or configured rate." } else if record.taker_fee_ppb.is_some() { "Operator-configured shadow estimate. Account fee schedule unverified." } else { "Account taker fee not configured." },
+            "history_reconciled":record.reconciled_through_wall_ns == Some(record.account_wall_ns),
+            "reconciled_through_wall_ns":record.reconciled_through_wall_ns,
+            "reconciled_fill_count":record.reconciled_fill_count,
             "whole_quantity":record.evidence.funding.position_base_nanos.and_then(i64::checked_neg).filter(|&quantity| quantity > 0).map(base),
             "whole_close":assessment.whole_close.map(close),"clip":assessment.clip.map(close),
             "proposal":proposal,"as_of_wall_ns":assessment.as_of_wall_ns,"fresh_for_ms":fresh_ns/1_000_000,
-            "margin":{"required":quote(assessment.current_required_margin_quote),"available":quote(assessment.current_available_margin_quote),
-                "equity":quote(assessment.current_margin_equity_quote),"post_required":null,"post_available":null,"post_equity":null,"status":"waiting"},
+            "margin":margin_view,
         })
     }
 }
@@ -465,6 +534,11 @@ mod tests {
     fn record(t: u64, position: i64, mark: i64) -> ShadowRecord {
         let wall = ORIGIN + t * SECOND;
         ShadowRecord {
+            reconciled_through_wall_ns: None,
+            reconciled_fill_count: 0,
+            episode_funding_quote: None,
+            fee_bound_verified: false,
+            post_margin: None,
             evidence: ExitEvidence {
                 as_of_wall_ns: Some(wall + 100_000_000),
                 book: Ok(ExitBook {

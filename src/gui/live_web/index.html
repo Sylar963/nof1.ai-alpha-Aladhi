@@ -39,18 +39,46 @@
     <p id="demo-banner" class="demo-banner" role="status" hidden><strong>Demo</strong> <span>Synthetic data</span></p>
     <p id="connection-note" class="connection-note" role="status" hidden></p>
 
-    <section class="panel command-panel" aria-labelledby="command-title">
+    <section id="command-desk" class="panel command-panel" data-desk-mode="commands" aria-labelledby="command-title">
       <div class="panel-heading">
         <h2 id="command-title">Command desk</h2>
+        <span id="advisor-status" class="badge" role="status" hidden>AI offline</span>
         <span id="cover-availability" class="badge" data-tone="neutral">Cover unavailable</span>
       </div>
       <div class="command-body">
         <p id="command-scope" class="command-note">Thalex testnet. Cover buys back up to 0.01 BTC reduce-only. Entries stay manual. Automatic orders are off.</p>
+        <div class="composer-tools">
+          <div class="desk-mode-toggle" role="group" aria-label="Input mode">
+            <button id="desk-mode-commands" type="button" aria-pressed="true">Commands</button>
+            <button id="desk-mode-ai" type="button" aria-pressed="false">AI Chat <span id="advisor-unread" class="advisor-unread" hidden>0</span></button>
+          </div>
+          <span id="advisor-mode-note" class="command-note" hidden>Shadow advisory only · No orders</span>
+        </div>
+        <p id="advisor-preview" class="advisor-preview" role="status" hidden></p>
+        <div id="advisor-details" class="advisor-details" hidden>
+          <p id="advisor-provider" class="advisor-provider"></p>
+          <p id="advisor-disclosure" class="command-note"></p>
+          <dl class="advisor-usage" aria-label="Advisor usage">
+            <div><dt>Requests / hour</dt><dd id="advisor-requests"></dd></div>
+            <div><dt>Last latency</dt><dd id="advisor-latency"></dd></div>
+            <div><dt>Prompt / reply tokens</dt><dd id="advisor-tokens"></dd></div>
+            <div><dt>Last reported cost</dt><dd id="advisor-cost"></dd></div>
+          </dl>
+          <p id="advisor-reason" class="command-note" role="status" hidden></p>
+        </div>
+        <div id="advisor-thread" class="advisor-thread" tabindex="0" aria-label="Advisor conversation" hidden>
+          <p id="advisor-empty" class="command-note">Advisor messages will appear here.</p>
+          <ol id="advisor-messages" class="advisor-messages" role="log" aria-label="Advisor messages" aria-live="polite" aria-relevant="additions"></ol>
+        </div>
         <form id="command-form" class="command-form">
-          <label class="visually-hidden" for="command-input">Type a command</label>
-          <input id="command-input" type="text" placeholder="Type a command" aria-describedby="command-scope cover-reason" autocomplete="off" autocapitalize="off" spellcheck="false" required>
-          <button id="command-run" type="submit" disabled>Run</button>
+          <div class="composer-entry">
+            <label id="command-input-label" class="visually-hidden" for="command-input">Type a command</label>
+            <input id="command-input" type="text" placeholder="Type a command" aria-describedby="command-scope cover-reason" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+            <button id="command-run" type="submit" disabled>Run</button>
+          </div>
         </form>
+        <p id="advisor-draft-note" class="command-note" hidden></p>
+        <p id="advisor-request" class="command-note advisor-request" role="status" aria-atomic="true" hidden></p>
         <div id="command-examples" class="command-examples" role="group" aria-label="Fill in a command">
           <button type="button" data-command="show portfolio">show portfolio</button>
           <button type="button" data-command="show greeks">show greeks</button>
@@ -205,7 +233,7 @@
               <div class="metric"><dt>Fees paid (session)</dt><dd id="shadow-session-fees" class="unavailable">Unavailable</dd></div>
               <div class="metric"><dt>Average entry price</dt><dd id="shadow-entry-price" class="unavailable">Unavailable</dd></div>
             </dl>
-            <p class="shadow-note">Exchange values describe BTC-PERPETUAL in the current settlement session. Funding components are sampled separately; episode totals require continuous history. Average buy price below estimates a buyback at current ask depth.</p>
+            <p class="shadow-note">Exchange values describe BTC-PERPETUAL in the current settlement session. Episode funding joins reconciled fills, settlement receipts and atomic current funding. Average buy price below estimates a buyback at current ask depth.</p>
             <h3>Estimated full close</h3>
             <dl class="shadow-metrics shadow-close-metrics">
               <div class="metric"><dt>Quantity (BTC)</dt><dd id="shadow-close-quantity" class="unavailable">Unavailable</dd></div>
@@ -215,17 +243,18 @@
               <div class="metric"><dt>Price impact</dt><dd id="shadow-close-impact" class="unavailable">Unavailable</dd></div>
             </dl>
             <div class="shadow-signal">
-              <h3>Clip margin check</h3>
+              <h3>Full-close margin bound</h3>
               <span id="shadow-margin-status" class="badge" data-tone="neutral">Unavailable</span>
             </div>
             <dl class="shadow-metrics shadow-margin-metrics">
               <div class="metric"><dt>Current equity</dt><dd id="shadow-margin-equity" class="unavailable">Unavailable</dd></div>
               <div class="metric"><dt>Current required</dt><dd id="shadow-margin-required" class="unavailable">Unavailable</dd></div>
               <div class="metric"><dt>Current available</dt><dd id="shadow-margin-available" class="unavailable">Unavailable</dd></div>
-              <div class="metric"><dt>Post-clip equity</dt><dd id="shadow-post-equity" class="unavailable">Unavailable</dd></div>
-              <div class="metric"><dt>Post-clip required</dt><dd id="shadow-post-required" class="unavailable">Unavailable</dd></div>
-              <div class="metric"><dt>Post-clip available</dt><dd id="shadow-post-available" class="unavailable">Unavailable</dd></div>
+              <div class="metric"><dt>Equity lower bound</dt><dd id="shadow-post-equity" class="unavailable">Unavailable</dd></div>
+              <div class="metric"><dt>Required upper bound</dt><dd id="shadow-post-required" class="unavailable">Unavailable</dd></div>
+              <div class="metric"><dt>Available lower bound</dt><dd id="shadow-post-available" class="unavailable">Unavailable</dd></div>
             </dl>
+            <p class="shadow-note">Conservative bound for the full current short at the queried buyback limit, including execution and fee allowances. Exact filled margin can differ.</p>
           </details>
         </section>
 

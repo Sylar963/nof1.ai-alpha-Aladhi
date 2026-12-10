@@ -159,7 +159,52 @@ h1, h2, h3, p, dl, dd { margin: 0; }
 
 .command-note { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 #cover-reason { color: var(--amber); }
-.command-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.command-form { display: grid; gap: 9px; }
+.composer-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.composer-tools { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.desk-mode-toggle { display: inline-flex; gap: 2px; padding: 3px; border: 1px solid var(--border); border-radius: 4px; }
+.desk-mode-toggle button { min-height: 28px; padding: 4px 10px; border: 0; font-size: 11px; }
+.desk-mode-toggle button[aria-pressed='true'] { background: var(--mint); color: var(--background); }
+.advisor-unread { display: inline-block; min-width: 17px; margin-inline-start: 4px; border: 1px solid currentColor; border-radius: 10px; text-align: center; }
+.advisor-preview { padding: 8px 10px; color: var(--mint); border-left: 2px solid var(--mint); background: var(--raised); overflow-wrap: anywhere; }
+.advisor-details { display: grid; gap: 5px; border-bottom: 1px solid var(--rule); padding-block-end: 9px; }
+.advisor-provider { font-weight: 700; overflow-wrap: anywhere; }
+.advisor-usage { display: flex; flex-wrap: wrap; gap: 4px 20px; font-size: 11px; }
+.advisor-usage div { display: flex; flex-wrap: wrap; gap: 3px 6px; }
+.advisor-usage dt { color: var(--muted); }
+#advisor-reason, #advisor-draft-note, .advisor-request[data-tone='amber'] { color: var(--amber); }
+.advisor-thread { max-height: 320px; overflow-y: auto; padding: 4px 1px; scrollbar-width: thin; }
+.advisor-messages { display: grid; gap: 10px; list-style: none; margin: 0; padding: 0; }
+.advisor-message { padding: 11px 12px; border: 1px solid var(--border); border-inline-start: 3px solid var(--mint); background: var(--raised); overflow-wrap: anywhere; }
+.advisor-message[data-role='user'] { margin-inline-start: clamp(10px, 3vw, 40px); border-inline-start: 1px solid var(--border); background: var(--surface); }
+.advisor-message[data-severity='warning'] { border-inline-start-color: var(--amber); }
+.advisor-message[data-severity='critical'] { border-inline-start-color: var(--red); }
+.advisor-message-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 10px; font-size: 11px; }
+.advisor-message-heading time { margin-inline-start: auto; color: var(--muted); }
+.advisor-message-body { margin-top: 5px; white-space: pre-wrap; }
+.advisor-message-meta { margin-top: 7px; color: var(--muted); font-size: 10px; }
+.advisor-message[data-stale='true'] { border-inline-start-style: dashed; }
+.command-panel[data-desk-mode='ai'] {
+  --background: #ffffff;
+  --surface: #ffffff;
+  --raised: #f4f5f1;
+  --border: #d0d6cb;
+  --rule: #e1e5dc;
+  --text: #172017;
+  --muted: #4d594b;
+  --subtle: #5e685b;
+  --mint: #294529;
+  --amber: #80601b;
+  --red: #983d32;
+  background: #ffffff;
+  color: var(--text);
+  color-scheme: light;
+  border-color: #ffffff;
+  box-shadow: 0 0 0 1px #c8d2bf;
+}
+.command-panel[data-desk-mode='ai'] .badge { --badge-background: #f0f2eb; --badge-border: #c8d0bf; --badge-accent: #33432c; }
+.command-panel[data-desk-mode='ai'] .badge[data-tone='amber'] { --badge-accent: #765618; }
+.command-panel[data-desk-mode='ai'] .badge[data-tone='red'] { --badge-accent: #8a352d; }
 .command-form input, .command-body button {
   min-height: 36px;
   border: 1px solid var(--border);
@@ -178,7 +223,7 @@ h1, h2, h3, p, dl, dd { margin: 0; }
 .command-body button { padding: 6px 10px; background: var(--raised); color: var(--mint); cursor: pointer; }
 .command-body button:hover:not(:disabled) { border-color: var(--muted); }
 .command-body button:disabled { color: var(--subtle); opacity: .65; cursor: not-allowed; }
-.command-body :is(input, button, summary):focus-visible, [tabindex='-1']:focus-visible {
+.command-body :is(input, button, summary, .advisor-thread):focus-visible, [tabindex='-1']:focus-visible {
   outline: 2px solid var(--mint);
   outline-offset: 2px;
 }

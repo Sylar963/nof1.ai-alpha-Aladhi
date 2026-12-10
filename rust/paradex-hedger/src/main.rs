@@ -2,6 +2,10 @@
 
 mod account_cli;
 mod account_profit;
+mod advisor_api;
+mod advisor_context;
+mod advisor_provider;
+mod advisor_runtime;
 mod binance_alignment;
 mod binance_public;
 mod binance_rest;
@@ -11,6 +15,7 @@ mod capture_writer;
 mod control_commands;
 mod control_execution;
 mod dashboard_control;
+mod dashboard_readiness;
 mod dashboard_server;
 mod dashboard_state;
 mod decimal;
@@ -20,6 +25,7 @@ mod frame_cli;
 mod hedge_profit_cli;
 mod live_capture;
 mod normalize;
+mod operator_limits;
 mod paradex_public;
 mod paradex_shadow;
 mod public_transport;
@@ -31,9 +37,11 @@ mod thalex_account;
 mod thalex_activity;
 mod thalex_depth;
 mod thalex_exit_evidence;
+mod thalex_margin;
 mod thalex_option_greeks;
 mod thalex_profit;
 mod thalex_public;
+mod thalex_reconcile;
 
 use capture::{Capture, read_input};
 use hedger_core::{Config, Engine, Snapshot};
