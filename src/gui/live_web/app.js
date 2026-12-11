@@ -808,7 +808,8 @@ function startDashboard(doc) {
       value('last-episode-fees', lastEpisode.fees, 'money');
       value('last-episode-worst', lastEpisode.worst_pnl, 'money', true);
       value('last-episode-max-inventory', lastEpisode.max_inventory);
-      optional('last-episode-history-note', lastEpisode.history_continuous === false ? 'Fill history is incomplete for this hedge.' : '');
+      optional('last-episode-history-note', lastEpisode.history_continuous === false ? 'Fill history is incomplete for this hedge.' :
+        lastEpisode.accounting_basis === 'reconstructed_fills' ? 'Recovered from trade history. Drawdown is unavailable because interim price observations were not recorded.' : '');
     }
     byId('hedge-candidate').hidden = !hedge.candidate;
     if (hedge.candidate) {

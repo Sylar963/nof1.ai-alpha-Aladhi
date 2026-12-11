@@ -206,14 +206,9 @@ fn run(
             Command::Snapshot(snapshot) => {
                 state.validate_account(&snapshot.observation.account)?;
                 let native = crate::thalex_reconcile::reconcile(&snapshot).ok();
-                let rebuild = native.is_some()
-                    && state.tracker.as_ref().is_none_or(|tracker| {
-                        matches!(
-                            tracker.view().status,
-                            hedger_core::hedge_episode::EpisodeStatus::AwaitingFlat
-                                | hedger_core::hedge_episode::EpisodeStatus::Incomplete
-                        )
-                    });
+                let rebuild = native
+                    .as_ref()
+                    .is_some_and(|native| state.needs_native_rebuild(native));
                 let mut events = match native.as_ref() {
                     Some(native) => native
                         .events
@@ -367,9 +362,35 @@ struct Replay {
     scope: Option<ProfitScope>,
     tracker: Option<ObservedEpisode>,
     shadow: ShadowState,
+    reconstructed_episode_id: Option<u64>,
 }
 
 impl Replay {
+    fn needs_native_rebuild(&self, native: &crate::thalex_reconcile::Reconciliation) -> bool {
+        let Some(tracker) = &self.tracker else {
+            return true;
+        };
+        let view = tracker.view();
+        let first_fill = native.events.iter().find_map(|event| match event {
+            EpisodeEvent::Fill(fill) => Some(fill.source_ns),
+            _ => None,
+        });
+        let closed = matches!(native.events.last(), Some(EpisodeEvent::Snapshot(snapshot)) if snapshot.position_base == 0);
+        // Late history may enrich a previously established flat baseline. Never
+        // replace an equal/newer archive and erase its observed drawdown.
+        if closed && view.active.is_none() && first_fill.is_some() {
+            return view
+                .archived
+                .as_ref()
+                .is_none_or(|archived| first_fill > Some(archived.id));
+        }
+        matches!(
+            view.status,
+            hedger_core::hedge_episode::EpisodeStatus::AwaitingFlat
+                | hedger_core::hedge_episode::EpisodeStatus::Incomplete
+        )
+    }
+
     fn validate_account(&self, account: &AccountKey) -> Result<(), &'static str> {
         self.validate_scope(&Batch {
             schema_version: 1,
@@ -452,7 +473,15 @@ impl Replay {
             {
                 return Err("Native history reconstruction requires a flat boundary");
             }
-            self.tracker = Some(ObservedEpisode::new(batch.scope.clone()));
+            // A flat-only observation can recover the existing tracker directly.
+            // Replacing it would discard the last closed episode during restart.
+            if batch.events.len() > 1 {
+                self.tracker = Some(ObservedEpisode::new(batch.scope.clone()));
+                self.reconstructed_episode_id = batch.events.iter().find_map(|event| match event {
+                    EpisodeEvent::Fill(fill) => Some(fill.source_ns),
+                    _ => None,
+                });
+            }
             self.shadow.gap();
         }
         let tracker = self.tracker.as_mut().ok_or("Hedge tracker unavailable")?;
@@ -490,7 +519,8 @@ impl Replay {
                 "fees":as_quote(episode.history_continuous.then_some(episode.fees_quote).flatten()),
                 "history_continuous":episode.history_continuous,
                 "after_fees_pnl":as_quote(after_fees),
-                "worst_pnl":as_quote(episode.worst_observed_pnl_quote),
+                "worst_pnl":if self.reconstructed_episode_id == Some(episode.id) {None} else {as_quote(episode.worst_observed_pnl_quote)},
+                "accounting_basis":if self.reconstructed_episode_id == Some(episode.id) {"reconstructed_fills"} else {"observed_fills_and_marks"},
                 "max_inventory":episode.max_short_base as f64 / BASE_ATOMS_PER_UNIT as f64,
             })
         });
@@ -681,7 +711,127 @@ mod tests {
         assert_eq!(view["reconciled"], true);
         assert_eq!(view["fees"], 0.003);
         assert_eq!(view["shadow_exit"]["history_reconciled"], true);
+        assert_eq!(view["shadow_exit"]["fill_completeness_certified"], false);
+        assert!(
+            view["shadow_exit"]["execution_blockers"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("fill history uncertified"))
+        );
         assert_eq!(view["shadow_exit"]["funding"], 0.05);
+    }
+
+    #[test]
+    fn late_closed_history_is_published_durably_and_survives_restart_without_invented_drawdown() {
+        let temp = Temp::new();
+        let (tx, rx) = mpsc::channel();
+        let (sink, worker) = start(temp.journal(), move |_, view| {
+            let _ = tx.send(view);
+        })
+        .unwrap();
+        let mut weak = crate::thalex_reconcile::tests::closed_snapshot();
+        weak.recent_trades.status = crate::thalex_account::ThalexHistoryStatus::Unavailable;
+        let sequence = sink.snapshot(Box::new(weak)).unwrap();
+        let view = receive(&rx, |view| view["receipt_sequence"] == sequence);
+        assert!(view["last_episode"].is_null());
+        let mut strong = crate::thalex_reconcile::tests::closed_snapshot();
+        strong.account_received_wall_ns += 1;
+        let sequence = sink.snapshot(Box::new(strong)).unwrap();
+        let view = receive(&rx, |view| view["receipt_sequence"] == sequence);
+        assert_eq!(view["last_episode"]["realized_pnl"], 2.12);
+        assert_eq!(view["last_episode"]["fees"], 0.004);
+        assert_eq!(view["last_episode"]["after_fees_pnl"], 2.116);
+        assert!(view["last_episode"]["worst_pnl"].is_null());
+        assert_eq!(
+            view["last_episode"]["accounting_basis"],
+            "reconstructed_fills"
+        );
+        let closed = view["last_episode"].clone();
+        drop(sink);
+        worker.join().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (sink, worker) = start(temp.journal(), move |_, view| {
+            let _ = tx.send(view);
+        })
+        .unwrap();
+        let mut current = crate::thalex_reconcile::tests::closed_snapshot();
+        current.account_received_wall_ns += 2;
+        let sequence = sink.snapshot(Box::new(current)).unwrap();
+        let view = receive(&rx, |view| view["receipt_sequence"] == sequence);
+        assert_eq!(view["state"], "flat");
+        assert_eq!(view["last_episode"], closed);
+        drop(sink);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn repeated_or_older_native_closed_history_does_not_replace_observed_drawdown() {
+        let native = crate::thalex_reconcile::tests::closed_snapshot();
+        let mut proof = crate::thalex_reconcile::reconcile(&native).unwrap();
+        let EpisodeEvent::Fill(first) = &proof.events[1] else {
+            panic!("first fill missing");
+        };
+        let mark = EpisodeEvent::Snapshot(EpisodeSnapshot {
+            scope: first.scope.clone(),
+            position_base: -30_000_000,
+            outstanding_orders: 0,
+            mark_price_quote: Some(100_500 * QUOTE_ATOMS_PER_UNIT),
+            mark_fresh: true,
+            source_wall_ns: first.source_ns + 1,
+        });
+        let mut observed = proof.events.clone();
+        observed.insert(3, mark);
+        let mut replay = Replay::default();
+        replay
+            .apply(&Batch {
+                schema_version: 1,
+                native_rebuild: false,
+                scope: scope(&native.observation.account),
+                events: observed,
+                shadow: None,
+            })
+            .unwrap();
+        let closed = replay.view()["last_episode"].clone();
+        assert!(closed["worst_pnl"].as_f64().unwrap() < -10.0);
+        assert!(!replay.needs_native_rebuild(&proof));
+        for event in &mut proof.events {
+            match event {
+                EpisodeEvent::Fill(fill) => fill.source_ns -= 1_000_000_000,
+                EpisodeEvent::Snapshot(snapshot) => snapshot.source_wall_ns -= 1_000_000_000,
+                _ => {}
+            }
+        }
+        assert!(!replay.needs_native_rebuild(&proof));
+        assert_eq!(replay.view()["last_episode"], closed);
+    }
+
+    #[test]
+    fn flat_recovery_after_a_restart_gap_preserves_the_last_closed_episode() {
+        let mut replay = Replay::default();
+        replay
+            .apply(&batch(vec![
+                snapshot(100, 0, 100_000),
+                fill("open", 200, HedgeSide::Sell, 100_000_000, 100_000),
+                snapshot(300, -100_000_000, 100_000),
+                fill("close", 400, HedgeSide::Buy, 100_000_000, 100_100),
+                snapshot(500, 0, 100_100),
+            ]))
+            .unwrap();
+        let closed = replay.view()["last_episode"].clone();
+        assert_eq!(closed["fees"], 2.0);
+        replay
+            .apply(&batch(vec![EpisodeEvent::Gap {
+                reason: "observer_restart".into(),
+            }]))
+            .unwrap();
+
+        let mut recovered = batch(vec![snapshot(600, 0, 100_100)]);
+        recovered.native_rebuild = true;
+        replay.apply(&recovered).unwrap();
+        let view = replay.view();
+        assert_eq!(view["state"], "flat");
+        assert_eq!(view["reconciled"], true);
+        assert_eq!(view["last_episode"], closed);
     }
 
     struct Temp(std::path::PathBuf);

@@ -1,6 +1,6 @@
 # Trading roadmap status
 
-Updated: 2026-12-09, America/Los_Angeles.
+Updated: 2026-12-10, America/Los_Angeles.
 
 ## Current authorization
 
@@ -13,8 +13,11 @@ Updated: 2026-12-09, America/Los_Angeles.
   OpenRouter shadow advisor are implemented. The user reports the four controlled
   cover checks passed. Advisor software validation passes (460 Rust tests, 21
   browser-unit tests, strict Clippy, release build and headless Chrome). Live
-  portfolio ingestion passed; OpenRouter returned HTTP 401 for the configured
-  key, so a successful real model reply remains **INCOMPLETE**. See the
+  portfolio ingestion passed. The user reported "ok AI replied , continue" on
+  2026-12-10, resolving the earlier operator-visible authorization blocker.
+  A read-only check found the local advisor live but no retained assistant message;
+  no further model request was issued. This is operator-reported reply evidence,
+  not independent validation of response content, usage or latency. See the
   [advisor validation record](../superpowers/reports/2026-12-09-ai-shadow-advisor-validation.md).
   Certified fills, attributable costs and funding, operator limits and post-exit margin evidence
   still gate automatic hedge execution. See the revised [Phase 1 prompt](prompts/phase-01-ai-trading.md)
@@ -124,6 +127,20 @@ Opening range, speed, acceptance and cross-venue basis are not joined to the
 advisor context, and news is not connected. Advice expires or becomes historical
 when its evidence changes. The operator retains order authority. Setup and
 provider disclosure are in the [Rust dashboard guide](../../rust/README.md#ai-hedge-advisor).
+
+## Current hedge-accounting increment — 2026-12-10
+
+After the user reported a successful AI reply, implementation moved to the
+accounting prerequisites for small hedge profit-taking. Flat startup and late
+history can now recover the last fully closed short's FIFO P&L and fees, without
+inventing interim drawdown. Missing flat perpetual rows require account-wide
+fee reconciliation including option trades. Fill-completeness certification
+remains explicitly false and an execution blocker. No orders were sent.
+
+Validation: 493 Rust tests, 22 frontend tests, strict Clippy, formatting and
+release build pass. See [closed hedge recovery evidence](../superpowers/reports/2026-12-10-closed-hedge-accounting.md).
+Next: specify post-cover net BTC delta bounds and minimum free margin, then wire
+and replay the candidate risk checks. Automatic trading remains off.
 
 ## How to maintain this file
 

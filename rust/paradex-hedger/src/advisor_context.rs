@@ -372,6 +372,7 @@ fn shadow_exit(value: &Value) -> Value {
     let data = json!({
         "basis": observed.then_some("observed_only"),
         "stale": stale,
+        "fill_completeness_certified": value["fill_completeness_certified"].as_bool(),
         "status": known_label(&value["status"], &[
             "awaiting_episode", "blocked", "awaiting_loss", "below_target", "awaiting_fresh_crossing",
             "proposed", "already_proposed",

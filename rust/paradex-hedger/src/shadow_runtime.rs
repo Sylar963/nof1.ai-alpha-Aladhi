@@ -347,10 +347,9 @@ impl ShadowState {
         if record.taker_fee_ppb.is_none() {
             reasons.push("Configure an explicit taker fee assumption for shadow estimates.".into());
         }
-        let mut execution_blockers = Vec::<String>::new();
-        if record.reconciled_through_wall_ns != Some(record.account_wall_ns) {
-            execution_blockers.push("fill history uncertified".into());
-        }
+        // Matching history and counters reconciles the observations; it does not
+        // certify that the venue's delayed history database omitted no executions.
+        let mut execution_blockers = vec!["fill history uncertified".to_owned()];
         execution_blockers.push("operator limits unverified".into());
         if record.post_margin.is_none() {
             execution_blockers.push("post trade margin unverified".into());
@@ -386,6 +385,7 @@ impl ShadowState {
             "fee_bound_verified":record.fee_bound_verified,
             "fee_source":if record.fee_bound_verified { "Published Delta 1 fee ceiling, raised to any higher observed or configured rate." } else if record.taker_fee_ppb.is_some() { "Operator-configured shadow estimate. Account fee schedule unverified." } else { "Account taker fee not configured." },
             "history_reconciled":record.reconciled_through_wall_ns == Some(record.account_wall_ns),
+            "fill_completeness_certified":false,
             "reconciled_through_wall_ns":record.reconciled_through_wall_ns,
             "reconciled_fill_count":record.reconciled_fill_count,
             "whole_quantity":record.evidence.funding.position_base_nanos.and_then(i64::checked_neg).filter(|&quantity| quantity > 0).map(base),

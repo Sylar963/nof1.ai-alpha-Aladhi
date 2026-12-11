@@ -3,7 +3,7 @@
 //! This reconciles received venue history with account inventory and session fees.
 //! It does not manufacture an exchange sequence or certify an upstream database.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hedger_core::hedge_episode::{EpisodeEvent, EpisodeFill, EpisodeSnapshot};
 use hedger_core::hedge_policy::HedgeSide;
@@ -131,16 +131,14 @@ pub(crate) fn reconcile(snapshot: &ThalexSnapshot) -> Result<Reconciliation, &'s
         .try_fold(0_i128, |total, row| {
             total.checked_add(quote_attos(&row.row["fee"])?)
         });
-    let account_fees = snapshot
-        .perp_position
-        .as_ref()
-        .map_or(Some(0), |row| quote_attos(&row["session_fees"]));
-    if fees
-        .zip(account_fees)
-        .and_then(|(fees, counter)| fees.checked_sub(counter))
-        .is_none_or(|difference| difference.unsigned_abs() > 1_000_000_000_000)
-    {
-        return Err("Trade fees have not reconciled to the native session counter");
+    if let Some(row) = &snapshot.perp_position {
+        if !fees_match(fees, quote_attos(&row["session_fees"])) {
+            return Err("Trade fees have not reconciled to the native session counter");
+        }
+    } else {
+        // A flat instrument may be absent from the portfolio. Its absent fee
+        // counter is unknown, not zero; use the independently read account total.
+        reconcile_account_fees(snapshot, &ordered, session, now)?;
     }
     let scope = hedger_core::hedge_profit::ProfitScope {
         account: snapshot.observation.account.clone(),
@@ -178,7 +176,18 @@ pub(crate) fn reconcile(snapshot: &ThalexSnapshot) -> Result<Reconciliation, &'s
         .as_ref()
         .and_then(|ticker| ticker.mark.as_ref())
         .is_some_and(|mark| mark.fresh);
-    if position == 0 {
+    // A flat account still has a last completed hedge. Recover only the final
+    // flat-to-flat short segment; a partial history cannot supply its cost basis.
+    let boundary_search_end = ordered.len().saturating_sub(usize::from(position == 0));
+    let start = ordered[..boundary_search_end]
+        .iter()
+        .rposition(|row| row.after == 0)
+        .map(|index| index + 1)
+        .or_else(|| ordered.first().filter(|row| row.before == 0).map(|_| 0));
+    let active = start.map(|start| &ordered[start..]);
+    if position == 0
+        && active.is_none_or(|rows| rows.is_empty() || rows.iter().any(|row| row.after > 0))
+    {
         return Ok(Reconciliation {
             events: vec![account_event(0, now, mark_fresh)],
             funding_quote: Some(0),
@@ -186,13 +195,7 @@ pub(crate) fn reconcile(snapshot: &ThalexSnapshot) -> Result<Reconciliation, &'s
             fill_count: ordered.len(),
         });
     }
-    let start = ordered
-        .iter()
-        .rposition(|row| row.after == 0)
-        .map(|index| index + 1)
-        .or_else(|| ordered.first().filter(|row| row.before == 0).map(|_| 0))
-        .ok_or("History does not contain the active episode's flat boundary")?;
-    let active = &ordered[start..];
+    let active = active.ok_or("History does not contain the active episode's flat boundary")?;
     if active.iter().any(|row| row.after > 0) {
         return Err("Active episode contains unsupported long inventory");
     }
@@ -214,11 +217,96 @@ pub(crate) fn reconcile(snapshot: &ThalexSnapshot) -> Result<Reconciliation, &'s
     );
     events.push(account_event(position, now, mark_fresh));
     Ok(Reconciliation {
-        funding_quote: episode_funding(snapshot, active, first_ns),
+        // Closed-episode funding is not the flat account's current accrual.
+        funding_quote: if position == 0 {
+            Some(0)
+        } else {
+            episode_funding(snapshot, active, first_ns)
+        },
         events,
         through_wall_ns: now,
         fill_count: active.len(),
     })
+}
+
+fn fees_match(fees: Option<i128>, counter: Option<i128>) -> bool {
+    fees.zip(counter)
+        .and_then(|(fees, counter)| fees.checked_sub(counter))
+        .is_some_and(|difference| difference.unsigned_abs() <= 1_000_000_000_000)
+}
+
+fn reconcile_account_fees(
+    snapshot: &ThalexSnapshot,
+    ordered: &[NativeFill<'_>],
+    session: u64,
+    now: u64,
+) -> Result<(), &'static str> {
+    let history = &snapshot.account_trades;
+    if history.status != ThalexHistoryStatus::Exhausted
+        || history.requested_since_wall_ns > session
+        || history.requested_through_wall_ns < now
+    {
+        return Err("Account trade history does not cover current-session fees");
+    }
+    let expected: BTreeMap<_, _> = ordered
+        .iter()
+        .filter(|row| row.fill.source_ns >= session)
+        .map(|row| (row.fill.id.as_str(), row))
+        .collect();
+    let mut seen = BTreeSet::new();
+    let mut matched = BTreeSet::new();
+    let mut total = 0_i128;
+    for row in &history.rows {
+        let time = unix_time_ns(&row["time"]).ok_or("Account trade time is invalid")?;
+        if time > now {
+            return Err("Account trade history is newer than the account observation");
+        }
+        if time < session {
+            continue;
+        }
+        let id = crate::thalex_account::trade_identity(row)
+            .ok_or("Account trade identity is invalid")?;
+        if !seen.insert(id.clone()) {
+            return Err("Duplicate account trade identity");
+        }
+        let instrument = row["instrument_name"]
+            .as_str()
+            .ok_or("Account trade instrument is missing")?;
+        if matches!(
+            row["trade_type"].as_str(),
+            Some("amend" | "delete" | "daily_mark")
+        ) {
+            return Err("Account trade corrections require a new reconciled history window");
+        }
+        let fee = quote_attos(&row["fee"]).ok_or("Account trade fee is unavailable")?;
+        total = total
+            .checked_add(fee)
+            .ok_or("Account session fee overflow")?;
+        if instrument == PERP_INSTRUMENT {
+            let native = expected
+                .get(id.as_str())
+                .ok_or("Perpetual and account histories disagree")?;
+            let fill = crate::episode_runtime::normalize_fill(&snapshot.observation.account, row)?
+                .ok_or("Account perpetual fill is invalid")?;
+            if fill != native.fill
+                || atoms(&row["position_after"], 9) != Some(native.after)
+                || quote_attos(&native.row["fee"]) != Some(fee)
+            {
+                return Err("Perpetual and account histories disagree");
+            }
+            matched.insert(id);
+        }
+    }
+    if matched.len() != expected.len() {
+        return Err("Perpetual and account histories disagree");
+    }
+    if !fees_match(
+        Some(total),
+        quote_attos(&snapshot.raw_account["session_fees"]),
+    ) {
+        return Err("Account trade fees have not reconciled to the native session counter");
+    }
+    Ok(())
 }
 
 fn session_start(time: u64) -> Option<u64> {
@@ -329,6 +417,107 @@ pub(crate) mod tests {
         }
         assert!(tracker.view().reconciled);
         assert_eq!(tracker.view().active.unwrap().short_base, 20_000_000);
+    }
+
+    pub(crate) fn closed_snapshot() -> ThalexSnapshot {
+        let mut snapshot = native_snapshot();
+        let time = snapshot.account_received_wall_ns / 1_000_000_000;
+        snapshot.recent_trades.rows.push(json!({"trade_id":"flat","instrument_name":PERP_INSTRUMENT,"direction":"buy","amount":"0.02","position_after":"0","price":99900,"fee":"0.001","time":time-10,"perpetual_funding_pnl":"0.03"}));
+        snapshot.perp_position.as_mut().unwrap()["position"] = json!(0);
+        snapshot.perp_position.as_mut().unwrap()["session_fees"] = json!("0.004");
+        if let hedger_core::portfolio::AccountPayload::Snapshot { positions, .. } =
+            &mut snapshot.observation.payload
+        {
+            positions.retain(|position| position.instrument != PERP_INSTRUMENT);
+        }
+        snapshot
+    }
+
+    #[test]
+    fn fully_closed_short_recovers_realized_fifo_pnl_and_fees_from_native_history() {
+        let snapshot = closed_snapshot();
+        let proof = reconcile(&snapshot).unwrap();
+        assert_eq!(proof.fill_count, 4);
+        assert_eq!(proof.funding_quote, Some(0));
+        let EpisodeEvent::Snapshot(flat) = &proof.events[0] else {
+            panic!("flat baseline missing");
+        };
+        let mut tracker = ObservedEpisode::new(flat.scope.clone());
+        for event in &proof.events {
+            tracker.apply(event).unwrap();
+        }
+        let view = tracker.view();
+        assert!(view.reconciled);
+        assert!(view.active.is_none());
+        let closed = view.archived.unwrap();
+        assert_eq!(closed.realized_gross_quote, Some(2_120_000));
+        assert_eq!(closed.fees_quote, Some(4_000));
+        assert!(closed.history_continuous);
+    }
+
+    #[test]
+    fn only_latest_closed_short_is_recovered_when_history_contains_multiple_episodes() {
+        let mut snapshot = closed_snapshot();
+        let time = snapshot.account_received_wall_ns / 1_000_000_000;
+        snapshot.recent_trades.rows.extend([
+            json!({"trade_id":"old-open","instrument_name":PERP_INSTRUMENT,"direction":"sell","amount":"0.01","position_after":"-0.01","price":100000,"fee":"0.001","time":time-1000}),
+            json!({"trade_id":"old-close","instrument_name":PERP_INSTRUMENT,"direction":"buy","amount":"0.01","position_after":"0","price":99000,"fee":"0.001","time":time-900}),
+        ]);
+        snapshot.perp_position.as_mut().unwrap()["session_fees"] = json!("0.006");
+        let proof = reconcile(&snapshot).unwrap();
+        assert_eq!(proof.fill_count, 4);
+        assert!(
+            proof.events.iter().all(
+                |event| !matches!(event,EpisodeEvent::Fill(fill) if fill.id.starts_with("old-"))
+            )
+        );
+    }
+
+    #[test]
+    fn flat_without_position_row_requires_account_wide_fees_including_option_trades() {
+        let mut snapshot = closed_snapshot();
+        snapshot.perp_position = None;
+        snapshot.account_trades.status = ThalexHistoryStatus::Exhausted;
+        snapshot.account_trades.requested_since_wall_ns =
+            snapshot.recent_trades.requested_since_wall_ns;
+        snapshot.account_trades.requested_through_wall_ns =
+            snapshot.recent_trades.requested_through_wall_ns;
+        snapshot.account_trades.rows = snapshot.recent_trades.rows.clone();
+        let time = snapshot.account_received_wall_ns / 1_000_000_000;
+        snapshot.account_trades.rows.push(json!({"trade_id":"call","instrument_name":"BTC-26MAR27-50000-C","fee":"0.5","time":time-1}));
+        snapshot.raw_account["session_fees"] = json!("0.504");
+        assert_eq!(reconcile(&snapshot).unwrap().fill_count, 4);
+        snapshot.raw_account["session_fees"] = json!("0.004");
+        assert!(reconcile(&snapshot).is_err());
+        snapshot.raw_account["session_fees"] = json!("0.504");
+        snapshot.account_trades.rows[0]["price"] = json!(1);
+        assert!(reconcile(&snapshot).is_err());
+        snapshot.account_trades.rows = snapshot.recent_trades.rows.clone();
+        snapshot.account_trades.status = ThalexHistoryStatus::Truncated;
+        assert!(reconcile(&snapshot).is_err());
+    }
+
+    #[test]
+    fn truncated_closed_cost_basis_and_long_round_trips_only_establish_a_flat_baseline() {
+        let mut snapshot = closed_snapshot();
+        snapshot
+            .recent_trades
+            .rows
+            .retain(|row| row["trade_id"] != "first");
+        snapshot.perp_position.as_mut().unwrap()["session_fees"] = json!("0.003");
+        let proof = reconcile(&snapshot).unwrap();
+        assert_eq!(proof.events.len(), 1);
+        assert!(matches!(&proof.events[0],EpisodeEvent::Snapshot(flat) if flat.position_base == 0));
+        let mut snapshot = closed_snapshot();
+        for row in &mut snapshot.recent_trades.rows {
+            row["direction"] = json!(if row["direction"] == "buy" {
+                "sell"
+            } else {
+                "buy"
+            });
+            row["position_after"] = json!(-atoms(&row["position_after"], 9).unwrap() as f64 / 1e9);
+        }
+        assert_eq!(reconcile(&snapshot).unwrap().events.len(), 1);
     }
 
     #[test]

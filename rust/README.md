@@ -102,6 +102,11 @@ estimates and funding counters separately from verified episode costs. Current
 margin never substitutes for candidate-specific post-fill margin. These checks
 do not enable automatic orders.
 
+For a fresh, durably reconciled flat BTC perpetual hedge, close costs and funding
+show **Not applicable**. Active-episode costs are not required when there is no
+hedge to close; completed costs remain under **Last closed hedge**. Pending
+reconciliation, stale feeds and journal faults still prevent this flat-state result.
+
 The dashboard loads the following operator settings from `serve --env-file .env`
 (process environment values take precedence). Restart the service after editing:
 
@@ -186,6 +191,16 @@ A separate visible **Last closed hedge** panel retains the completed episode's
 gross realized P&L, known fees and realized result after fees but before funding.
 It is separate from the current episode and the venue's account-wide P&L. The
 result stays unavailable when closed-episode history or fees are incomplete.
+A flat startup can recover the latest complete short round trip from native
+history, including FIFO realized gains and fees. If the venue omits the flat
+perpetual row, the account-wide session fee counter is checked against all
+instrument trades, including options; the perpetual fills must agree across
+both history reads. Missing or contradictory evidence prevents reconstruction.
+Late history can enrich a flat baseline. Replaying the same or older closed
+hedge preserves an existing archive and its observed drawdown. History-only
+reconstruction labels its source and leaves unsampled drawdown unavailable.
+History reconciliation never supplies a fill-completeness certificate or enables
+orders. Closed-hedge P&L remains before funding.
 
 While fills await reconciliation, up to three replies showing the prior position
 or a time-compatible prefix of pending fills can be deferred within 15 seconds

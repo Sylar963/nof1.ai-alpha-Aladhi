@@ -307,6 +307,16 @@ fn costs(context: &Context<'_>) -> Value {
             "The hedge journal failed; episode costs cannot be verified.".into(),
         );
     }
+    if context.hedge["state"] == "flat"
+        && context.hedge["reconciled"] == true
+        && context.hedge["journal_status"] == "durable"
+        && atoms(&context.hedge["inventory"], 9) == Some(0)
+    {
+        return row(
+            "not_applicable",
+            "No open BTC perpetual hedge to close. Completed-trade costs are shown under Last closed hedge.".into(),
+        );
+    }
     let shadow = &context.hedge["shadow_exit"];
     let shadow_fresh = shadow["stale"] == false;
     let funding = shadow_fresh && shadow["funding"].is_number();
@@ -574,6 +584,72 @@ mod tests {
         let result = costs(&context(&stale, &summary, &snapshot, None));
         assert_eq!(result["evidence"]["close_estimate_available"], false);
         assert_eq!(result["evidence"]["episode_funding_available"], false);
+    }
+
+    #[test]
+    fn reconciled_flat_hedge_does_not_require_active_episode_costs() {
+        let snapshot = snapshot();
+        let summary = json!({});
+        let mut hedge = json!({"inventory":-0.01,"state":"observing","reconciled":true,
+            "journal_status":"durable","fees":null,
+            "shadow_exit":{"stale":false,"funding":null,"whole_close":null}});
+        assert_eq!(
+            costs(&context(&hedge, &summary, &snapshot, None))["status"],
+            "partial"
+        );
+
+        hedge["inventory"] = json!(0);
+        hedge["state"] = json!("flat");
+        hedge["shadow_exit"]["status"] = json!("awaiting_episode");
+        let result = costs(&context(&hedge, &summary, &snapshot, None));
+        assert_eq!(result["status"], "not_applicable");
+        assert!(
+            result["detail"]
+                .as_str()
+                .unwrap()
+                .contains("No open BTC perpetual hedge")
+        );
+        assert!(!result["detail"].as_str().unwrap().contains("Waiting"));
+    }
+
+    #[test]
+    fn flat_inventory_cannot_bypass_missing_confirmation_or_feed_and_journal_faults() {
+        let snapshot = snapshot();
+        let summary = json!({});
+        let flat = json!({"inventory":0,"state":"flat","reconciled":true,
+            "journal_status":"durable","fees":null,
+            "shadow_exit":{"stale":false,"status":"awaiting_episode","funding":null,"whole_close":null}});
+        for (field, value) in [
+            ("inventory", Value::Null),
+            ("inventory", json!(0.000000001)),
+            ("state", json!("awaiting_sync")),
+            ("reconciled", json!(false)),
+            ("journal_status", json!("starting")),
+        ] {
+            let mut unconfirmed = flat.clone();
+            unconfirmed[field] = value;
+            assert_ne!(
+                costs(&context(&unconfirmed, &summary, &snapshot, None))["status"],
+                "not_applicable",
+                "{field}"
+            );
+        }
+        for guard in ["account", "activity", "pending", "portfolio"] {
+            let mut ctx = context(&flat, &summary, &snapshot, None);
+            match guard {
+                "account" => ctx.account_live = false,
+                "activity" => ctx.activity_live = false,
+                "pending" => ctx.pending = true,
+                _ => ctx.portfolio_pending = true,
+            }
+            assert_eq!(costs(&ctx)["status"], "waiting", "{guard}");
+        }
+        let mut failed = flat;
+        failed["journal_status"] = json!("error");
+        assert_eq!(
+            costs(&context(&failed, &summary, &snapshot, None))["status"],
+            "blocked"
+        );
     }
 
     #[test]
