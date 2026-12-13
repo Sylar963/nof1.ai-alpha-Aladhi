@@ -42,6 +42,24 @@
     margin: '#f8bc60',
   };
 
+  function mergeMarket(old, data) {
+    if (!data.tail) return data;
+    const first = data.bars[0]?.time;
+    if (
+      !old ||
+      old.instance_id !== data.instance_id ||
+      old.timeframe !== data.timeframe ||
+      old.source !== data.source ||
+      !old.bars.some((bar) => bar.time === first)
+    )
+      return null;
+    const bars = old.bars
+      .filter((bar) => bar.time < first)
+      .concat(data.bars)
+      .slice(-2400);
+    return { ...data, bars, ranges: old.ranges, spot_ranges: old.spot_ranges };
+  }
+
   function mergeHistory(old, incoming, now) {
     const buckets = new Map();
     for (const rows of [old, incoming]) {
@@ -171,7 +189,7 @@
   }
 
   if (typeof document === 'undefined') {
-    if (typeof module !== 'undefined') module.exports = { mergeHistory, asOf, domain, sessions };
+    if (typeof module !== 'undefined') module.exports = { mergeMarket, mergeHistory, asOf, domain, sessions };
     return;
   }
 
@@ -242,7 +260,10 @@
     });
   }
 
+  let fullAt = -Infinity;
   async function load() {
+    const started = performance.now();
+    const tail = market?.timeframe === tf && market.bars.length && started - fullAt < 5000;
     const seq = ++generation;
     clearTimeout(timer);
     request?.abort();
@@ -251,14 +272,24 @@
     const timeout = setTimeout(() => ctrl.abort(), 12000);
     const since = history.at(-1)?.time || 0;
     try {
-      const r = await fetch('/api/live/charts/' + tf + '/' + since, { cache: 'no-store', signal: ctrl.signal });
+      const r = await fetch('/api/live/charts/' + tf + '/' + since, {
+        cache: 'no-store',
+        signal: ctrl.signal,
+        headers: tail ? { 'X-Chart-Tail': '1' } : {},
+      });
       if (!r.ok) throw Error('chart unavailable');
       const data = await r.json();
       if (seq !== generation || data.timeframe !== tf) return;
       if (state && state.instance_id !== data.instance_id) throw Error('waiting for desk restart');
       if (market?.instance_id !== data.instance_id || !data.authenticated) history = [];
       history = mergeHistory(history, data.history, data.now);
-      market = data;
+      const next = mergeMarket(market, data);
+      if (!next) {
+        fullAt = -Infinity;
+        return;
+      }
+      if (!data.tail) fullAt = started;
+      market = next;
       failed = false;
       paintTotals();
     } catch {
@@ -267,7 +298,10 @@
       clearTimeout(timeout);
       if (seq === generation) {
         draw();
-        timer = setTimeout(load, document.hidden ? 30000 : 5000);
+        timer = setTimeout(
+          load,
+          document.hidden ? 30000 : failed ? 5000 : Math.max(0, 500 - (performance.now() - started)),
+        );
       }
     }
   }
@@ -296,7 +330,15 @@
         : market?.demo
           ? 'Synthetic candles'
           : ['spot', 'perp']
-              .map((k) => k + (market?.[k + '_live'] ? ' live' : ' unavailable / stale'))
+              .map(
+                (k) =>
+                  k +
+                  (market?.[k + '_stream']
+                    ? ' stream'
+                    : market?.[k + '_live']
+                      ? ' REST · 5s'
+                      : ' unavailable / stale'),
+              )
               .join(' · '),
     );
     el('feed-status').style.color = live ? C.axis : C.spot;

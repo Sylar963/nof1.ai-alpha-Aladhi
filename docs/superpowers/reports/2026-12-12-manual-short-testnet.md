@@ -30,7 +30,9 @@ are disabled. Do not run two writers against the same journal.
    intervals. Spot OR deliberately changes the reference market.
 3. Open Indices and Basis. Compare the displayed premium or discount to the
    two closes. Try all four Z-scores and the ±2σ overlay. Blank warmup and gap
-   periods are expected. Never use this five-second display as a tick trigger.
+   periods are expected. Check that both feeds show stream. Foreground chart
+   requests should be about 500 ms apart. REST indicates a five-second fallback.
+   The Z-scores still measure candle changes. Never use them as tick triggers.
 4. Hover over historical candles. Check the equity and net delta readouts
    against the account history when it exists. Move over a data gap and
    verify that the chart does not invent a balance. Try the 30m and 1d views.

@@ -93,16 +93,26 @@ impl History {
         data["demo"] = json!(demo);
         data["short_threshold"] = json!(BOT_CAP as f64 / BASE_ATOMS_PER_UNIT as f64);
         data["delta_band"] = json!(DEFENSIVE_BAND as f64 / BASE_ATOMS_PER_UNIT as f64);
-        for (key, bars, received) in [
-            ("spot_live", &feed.spot, feed.spot_updated),
-            ("perp_live", &feed.perp, feed.perp_updated),
+        for (market, bars, received, streaming) in [
+            (
+                "spot",
+                &feed.spot,
+                feed.spot_updated,
+                feed.spot_stream.fresh(),
+            ),
+            (
+                "perp",
+                &feed.perp,
+                feed.perp_updated,
+                feed.perp_stream.fresh(),
+            ),
         ] {
-            data[key] = json!(
-                demo || (received.is_some_and(|at| at.elapsed().as_secs() < 20)
-                    && bars
-                        .last()
-                        .is_some_and(|b| (0..120).contains(&(now - b.time))))
-            );
+            let recent = bars
+                .last()
+                .is_some_and(|b| (0..120).contains(&(now - b.time)));
+            let rest = received.is_some_and(|at| at.elapsed().as_secs() < 20);
+            data[format!("{market}_stream")] = json!(streaming && recent);
+            data[format!("{market}_live")] = json!(demo || (recent && (streaming || rest)));
         }
         data
     }

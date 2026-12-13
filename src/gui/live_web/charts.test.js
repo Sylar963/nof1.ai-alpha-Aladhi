@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { mergeHistory, asOf, domain, sessions } = require('./charts.js');
+const { mergeMarket, mergeHistory, asOf, domain, sessions } = require('./charts.js');
 
 test('overlapping requests replace a bucket only with its latest account observation', () => {
   const old = [
@@ -45,5 +45,30 @@ test('New York session tracks daylight saving time while Tokyo stays fixed', () 
     const windows = sessions(t, t + 86400);
     assert.equal(windows.find((w) => w.label === 'NY').start - t, hour * 3600 + 1800);
     assert.equal(windows.find((w) => w.label === 'Tokyo').start, t);
+  }
+});
+
+test('stream updates replace bars and preserve session levels only for matching charts', () => {
+  const old = {
+    instance_id: 'a',
+    timeframe: 6,
+    source: 'perp',
+    bars: [{ time: 0 }, { time: 360 }],
+    ranges: [1],
+    spot_ranges: [2],
+  };
+  const update = {
+    ...old,
+    tail: true,
+    bars: [{ time: 360, close: 12 }, { time: 720 }],
+    ranges: [],
+    spot_ranges: [],
+  };
+  const merged = mergeMarket(old, update);
+  assert.deepEqual(merged.bars, [{ time: 0 }, ...update.bars]);
+  assert.deepEqual(merged.ranges, [1]);
+  assert.deepEqual(merged.spot_ranges, [2]);
+  for (const change of [{ instance_id: 'b' }, { timeframe: 1 }, { source: 'spot' }, { bars: [] }]) {
+    assert.equal(mergeMarket(old, { ...update, ...change }), null);
   }
 });

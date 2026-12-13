@@ -1,5 +1,7 @@
 //! Public Binance BTCUSDT minute candles for the dashboard chart.
 
+use crate::public_transport::{PublicFeed, TransportEvent, subscribe};
+use hedger_core::Source;
 use reqwest::{Client, StatusCode, redirect, retry};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -29,10 +31,93 @@ pub(crate) struct Minute {
 
 #[derive(Default, Clone)]
 pub(crate) struct Feed {
+    pub spot_stream: Stream,
+    pub perp_stream: Stream,
     pub spot: Vec<Minute>,
     pub perp: Vec<Minute>,
     pub spot_updated: Option<Instant>,
     pub perp_updated: Option<Instant>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Stream {
+    key: (u64, u64),
+    received: Option<Instant>,
+}
+
+impl Stream {
+    pub(crate) fn fresh(&self) -> bool {
+        self.received
+            .is_some_and(|at| at.elapsed() < REFRESH_INTERVAL)
+    }
+
+    fn apply(&mut self, bars: &mut Vec<Minute>, trade: &Value, wall_ms: u64, at: Instant) {
+        let (Some(ms), Some(id), Some(price)) = (
+            trade["T"].as_u64(),
+            trade["a"].as_u64(),
+            trade["p"].as_str().and_then(|p| p.parse::<f64>().ok()),
+        ) else {
+            return;
+        };
+        if (ms, id) <= self.key || ms.abs_diff(wall_ms) > 5000 || !price.is_finite() || price <= 0.0
+        {
+            return;
+        }
+        let time = (ms / 60000) as i64 * 60;
+        let Some(last) = bars.last_mut() else { return };
+        if last.time == time {
+            last.high = last.high.max(price);
+            last.low = last.low.min(price);
+            last.close = price;
+        } else if last.time + 60 == time && self.fresh() {
+            bars.push(Minute {
+                time,
+                open: price,
+                high: price,
+                low: price,
+                close: price,
+            });
+            if bars.len() > HISTORY_MINUTES {
+                bars.remove(0);
+            }
+        } else {
+            return;
+        }
+        self.key = (ms, id);
+        self.received = Some(at);
+    }
+}
+
+async fn stream_market(source: Source, state: Arc<Mutex<Feed>>, stop: watch::Receiver<bool>) {
+    let Ok(feed) = PublicFeed::trades(source, SYMBOL) else {
+        return;
+    };
+    let epoch = Instant::now();
+    let (mut events, reader) = subscribe(feed, epoch, stop, None);
+    while let Some(event) = events.recv().await {
+        let mut guard = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let feed = &mut *guard;
+        let (stream, bars) = if source == Source::BinanceSpot {
+            (&mut feed.spot_stream, &mut feed.spot)
+        } else {
+            (&mut feed.perp_stream, &mut feed.perp)
+        };
+        match event {
+            TransportEvent::Frame { row, receipt, .. } if row["kind"] == "trade" => {
+                stream.apply(
+                    bars,
+                    &row["payload"],
+                    receipt.wall_ns / 1_000_000,
+                    epoch + Duration::from_nanos(receipt.monotonic_ns),
+                );
+            }
+            TransportEvent::Gap { .. } => stream.received = None,
+            _ => {}
+        }
+    }
+    let _ = reader.await;
 }
 
 pub(crate) async fn run(state: Arc<Mutex<Feed>>, stop: watch::Receiver<bool>) {
@@ -53,6 +138,8 @@ pub(crate) async fn run(state: Arc<Mutex<Feed>>, stop: watch::Receiver<bool>) {
     };
 
     tokio::join!(
+        stream_market(Source::BinanceSpot, state.clone(), stop.clone()),
+        stream_market(Source::BinancePerpMarket, state.clone(), stop.clone()),
         run_market(
             client.clone(),
             SPOT_URL,
@@ -82,6 +169,7 @@ async fn run_market(
         let needs_seed = last_success.is_none_or(|last: Instant| {
             last.elapsed() >= Duration::from_secs((REFRESH_LIMIT as u64) * 60)
         });
+        let started = Instant::now();
         let result = if needs_seed {
             fetch_history(&client, endpoint).await
         } else {
@@ -90,11 +178,7 @@ async fn run_market(
 
         match result {
             Ok(candles) => {
-                if needs_seed {
-                    replace_market(&state, is_spot, candles);
-                } else {
-                    update_market(&state, is_spot, candles);
-                }
+                update_market(&state, is_spot, candles, started, needs_seed);
                 last_success = Some(Instant::now());
                 retry_delay = Duration::from_secs(1);
                 if wait_or_stop(&mut stop, REFRESH_INTERVAL).await {
@@ -251,37 +335,45 @@ fn parse_candle(row: &Value) -> Result<Minute, String> {
     Ok(candle)
 }
 
-fn replace_market(state: &Mutex<Feed>, is_spot: bool, candles: Vec<Minute>) {
-    let mut feed = state
+fn update_market(
+    state: &Mutex<Feed>,
+    is_spot: bool,
+    candles: Vec<Minute>,
+    started: Instant,
+    seed: bool,
+) {
+    let mut guard = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let market = if is_spot {
-        &mut feed.spot
+    let feed = &mut *guard;
+    let (market, stream) = if is_spot {
+        (&mut feed.spot, &feed.spot_stream)
     } else {
-        &mut feed.perp
+        (&mut feed.perp, &feed.perp_stream)
     };
-    *market = candles;
-    sort_and_trim(market);
-    if is_spot {
-        feed.spot_updated = Some(Instant::now());
-    } else {
-        feed.perp_updated = Some(Instant::now());
+    // An HTTP snapshot may have been taken before a trade received in flight.
+    let newer = stream
+        .received
+        .filter(|at| *at >= started)
+        .and_then(|_| market.last().copied());
+    if seed {
+        market.clear();
     }
-}
-
-fn update_market(state: &Mutex<Feed>, is_spot: bool, candles: Vec<Minute>) {
-    let mut feed = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let market = if is_spot {
-        &mut feed.spot
-    } else {
-        &mut feed.perp
-    };
     for candle in candles {
         match market.binary_search_by_key(&candle.time, |existing| existing.time) {
             Ok(index) => market[index] = candle,
             Err(index) => market.insert(index, candle),
+        }
+    }
+    if let Some(tick) = newer {
+        match market.last_mut() {
+            Some(last) if last.time == tick.time => {
+                last.high = last.high.max(tick.high);
+                last.low = last.low.min(tick.low);
+                last.close = tick.close;
+            }
+            Some(last) if last.time + 60 == tick.time => market.push(tick),
+            _ => {}
         }
     }
     sort_and_trim(market);
@@ -357,5 +449,61 @@ mod tests {
         assert_eq!(candles.len(), 2);
         assert_eq!(candles[0].time, 60);
         assert_eq!(candles[1].time, 120);
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn trades_preserve_extremes_and_ignore_old_prints_and_late_http() {
+        let state = Mutex::new(Feed::default());
+        let at = Instant::now();
+        let seed = Minute {
+            time: 60,
+            open: 10.,
+            high: 10.,
+            low: 10.,
+            close: 10.,
+        };
+        update_market(&state, true, vec![seed], at, true);
+        {
+            let mut guard = state.lock().unwrap();
+            let feed = &mut *guard;
+            for (t, id, p) in [
+                (61000, 1, "12"),
+                (61000, 2, "9"),
+                (61000, 1, "13"),
+                (62000, 3, "NaN"),
+                (63000, 4, "0"),
+                (70000, 5, "13"),
+            ] {
+                feed.spot_stream
+                    .apply(&mut feed.spot, &json!({"T":t,"a":id,"p":p}), 61000, at);
+            }
+        }
+        update_market(&state, true, vec![seed], at, false);
+        let mut guard = state.lock().unwrap();
+        let feed = &mut *guard;
+        assert_eq!(
+            feed.spot[0],
+            Minute {
+                high: 12.,
+                low: 9.,
+                close: 9.,
+                ..seed
+            }
+        );
+        feed.spot_stream.apply(
+            &mut feed.spot,
+            &json!({"T":120000,"a":6,"p":"11"}),
+            120000,
+            at,
+        );
+        assert_eq!(feed.spot[1].time, 120);
+        assert_eq!(feed.spot[1].open, 11.);
+        assert!(feed.perp.is_empty());
     }
 }

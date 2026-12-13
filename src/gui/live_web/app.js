@@ -1,7 +1,8 @@
 'use strict';
 
 const UNAVAILABLE = 'Unavailable';
-const POLL_INTERVAL_MS = 1000;
+const POLL_INTERVAL_MS = 500;
+const RECEIPT_INTERVAL_MS = 1000;
 const REQUEST_TIMEOUT_MS = 4000;
 const REQUEST_LOOKUP_ATTEMPTS = 3;
 const COMMAND_HISTORY_LIMIT = 8;
@@ -254,7 +255,7 @@ async function readDeskReceipt(path, id, options, acceptsResult) {
   return null;
 }
 
-async function runDeskRequest(request, wait = () => new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))) {
+async function runDeskRequest(request, wait = () => new Promise((resolve) => setTimeout(resolve, RECEIPT_INTERVAL_MS))) {
   const { path, input, id, token, onProgress, acceptsResult, notes } = request;
   const headers = { 'X-Control-Token': token };
   let result = await readDeskReceipt(path, id, {

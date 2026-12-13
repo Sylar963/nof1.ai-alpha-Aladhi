@@ -179,6 +179,18 @@ impl PublicFeed {
         })
     }
 
+    pub(crate) fn trades(source: Source, symbol: &str) -> Result<Self, TransportError> {
+        let mut feed = Self::new(source, symbol)?;
+        feed.channels
+            .retain(|channel| channel.ends_with("@aggTrade"));
+        let [channel] = feed.channels.as_slice() else {
+            return Err(TransportError);
+        };
+        let (route, _) = feed.url.split_once('?').ok_or(TransportError)?;
+        feed.url = format!("{route}?streams={channel}");
+        Ok(feed)
+    }
+
     pub(crate) fn new_paradex_deltas(symbol: &str) -> Result<Self, TransportError> {
         let mut feed = Self::new(Source::Paradex, symbol)?;
         feed.channels = vec![format!("order_book.{}.deltas", feed.market)];

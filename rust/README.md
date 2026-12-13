@@ -40,7 +40,7 @@ an error status so configuration can be corrected before restarting.
 The server binds only to a loopback address. Open the exact printed URL (the
 Host/Origin guard deliberately rejects aliases). `serve --help` documents the
 CLI; `--poll-ms` accepts 1000–60000 ms and defaults to 2000 ms. The browser polls
-`GET /api/live/state` once per second; full account reads run on a separate task
+`GET /api/live/state` every 500 ms; full account reads run on a separate task
 and private trade/order activity uses an independent authenticated WebSocket.
 These polling intervals are observation cadence, not execution latency claims.
 Ctrl-C stops observation; it does not undo an already submitted order.
@@ -49,7 +49,11 @@ Ctrl-C stops observation; it does not undo an already submitted order.
 
 The live dashboard independently reads public Binance BTCUSDT spot and USDⓈ-M
 perpetual one-minute candles over HTTPS. It seeds up to 2,400 minutes per market,
-then polls every five seconds. This is a chart feed only. Account credentials
+then updates developing candles from public aggregate trade WebSockets.
+The foreground chart requests the latest two bars every 500 ms and refreshes
+full history and range levels every five seconds. HTTPS reconciles candles
+every five seconds and provides the fallback labeled REST when the stream
+has no fresh trades. These feeds only update the display. Account credentials
 never go to Binance. The synthetic `--demo` workspace performs no live requests.
 
 - Select 1m, 3m, 6m (default), 15m or 1h. Drag to pan, scroll or use +/− to

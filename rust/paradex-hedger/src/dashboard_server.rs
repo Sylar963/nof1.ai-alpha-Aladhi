@@ -479,6 +479,7 @@ async fn confirm_manual(
 }
 
 async fn charts(
+    headers: axum::http::HeaderMap,
     State(service): State<Service>,
     axum::extract::Path((tf, since)): axum::extract::Path<(i64, i64)>,
 ) -> Result<Response, StatusCode> {
@@ -491,7 +492,8 @@ async fn charts(
         .lock()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .chart_account();
-    let feed = if service.demo {
+    let tail = headers.get("x-chart-tail").is_some_and(|v| v == "1");
+    let mut feed = if service.demo {
         crate::chart_history::demo_feed(now)
     } else {
         service
@@ -501,9 +503,25 @@ async fn charts(
             .clone()
     };
     tokio::task::spawn_blocking(move || {
+        if tail {
+            // Keep enough complete periods for rolling acceleration plus a partial bar.
+            for rows in [&mut feed.spot, &mut feed.perp] {
+                rows.drain(
+                    ..rows
+                        .len()
+                        .saturating_sub(crate::chart_stats::tail_minutes(tf)),
+                );
+            }
+        }
         let mut data = service
             .history
             .chart(&feed, account.as_ref(), tf, since, now, service.demo);
+        if tail {
+            data["tail"] = json!(true);
+            if let Some(bars) = data["bars"].as_array_mut() {
+                bars.drain(..bars.len().saturating_sub(2));
+            }
+        }
         data["instance_id"] = json!(service.instance_id);
         data["authenticated"] = json!(account.is_some() || service.demo);
         Json(data).into_response()

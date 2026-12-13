@@ -13,6 +13,10 @@ use crate::chart_feed::Minute;
 const RANGE_SECONDS: i64 = 15 * 60;
 const Z_WINDOW: usize = 30;
 
+pub(crate) fn tail_minutes(tf: i64) -> usize {
+    (Z_WINDOW + 4) * tf as usize
+}
+
 /// Build causal chart statistics from one-minute spot and perp candles.
 pub(crate) fn calculate(spot: &[Minute], perp: &[Minute], tf: i64, now: i64) -> Value {
     let tf_seconds = tf.max(1).saturating_mul(60);
