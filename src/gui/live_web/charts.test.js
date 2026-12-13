@@ -2,7 +2,17 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { historyNotice, mergeMarket, mergeHistory, asOf, domain, sessions } = require('./charts.js');
+const {
+  liveExit,
+  pastExit,
+  exitSegments,
+  historyNotice,
+  mergeMarket,
+  mergeHistory,
+  asOf,
+  domain,
+  sessions,
+} = require('./charts.js');
 
 test('overlapping requests replace a bucket only with its latest account observation', () => {
   const old = [
@@ -126,4 +136,137 @@ test('markers merge receipt evidence by execution id without losing partial fill
   const next = mergeMarket(old, { tail: true, instance_id: 1, authenticated: true, bars: [{ time: 1 }] });
   assert.deepEqual(next.executions, old.executions);
   assert.equal(mergeMarket(old, { ...next, authenticated: false }).executions, undefined);
+});
+
+test('current short levels disappear on stale, flat, disconnected or unreconciled evidence', () => {
+  const levels = { net_be: 49950, recovery: 49915, target_usd: 0.7, valid_until_ms: 20000 };
+  const market = { authenticated: true, instance_id: 'abc', now: 10 };
+  const hedge = {
+    inventory: -0.02,
+    reconciled: true,
+    valuation_fresh: true,
+    journal_status: 'durable',
+    shadow_exit: { stale: false, exit_levels: levels },
+  };
+  const state = { instance_id: 'abc', connection: { account: 'live', activity: 'live' }, hedge };
+  assert.equal(liveExit(state, market, false), levels);
+  for (const change of [
+    { inventory: 0 },
+    { reconciled: false },
+    { valuation_fresh: false },
+    { journal_status: 'starting' },
+    { shadow_exit: { stale: true, exit_levels: levels } },
+  ]) {
+    assert.equal(liveExit({ ...state, hedge: { ...hedge, ...change } }, market, false), null);
+  }
+  assert.equal(liveExit(state, market, true), null);
+  for (const change of [{ now: 20 }, { authenticated: false }, { instance_id: 'other' }]) {
+    assert.equal(liveExit(state, { ...market, ...change }, false), null);
+  }
+});
+
+test('recorded levels start when observed and stop at a gap, expiry or missing target', () => {
+  const rows = [
+    {
+      time: 1,
+      exit_levels: { observed_ms: 1500, valid_until_ms: 14000, episode: 'a', net_be: 200, recovery: 190 },
+    },
+    {
+      time: 10,
+      gap: { from: 7, to: 10 },
+      exit_levels: { observed_ms: 11000, valid_until_ms: 16000, episode: 'b', net_be: 210, recovery: null },
+    },
+    { time: 22 },
+  ];
+  assert.equal(pastExit(rows, 1), null);
+  assert.equal(pastExit(rows, 3).recovery, 190);
+  assert.equal(pastExit(rows, 8), null);
+  assert.equal(pastExit(rows, 16), null);
+  assert.deepEqual(exitSegments(rows, 'net_be', 25), [
+    { start: 1.5, end: 7, value: 200, episode: 'a' },
+    { start: 11, end: 16, value: 210, episode: 'b' },
+  ]);
+  assert.deepEqual(exitSegments(rows, 'recovery', 25), [{ start: 1.5, end: 7, value: 190, episode: 'a' }]);
+});
+
+test('shadow changes survive overlapping updates, expire and clear on authentication loss', () => {
+  const { mergeDecisions } = require('./charts.js');
+  const data = { authenticated: true, now: 200 };
+  const a = { time_ms: 100001, revision: 7, status: 'below_target' };
+  const b = { time_ms: 100002, revision: 8, status: 'proposed' };
+  const c = { time_ms: 100002, revision: 9, status: 'already_proposed' };
+  const rows = mergeDecisions([a, b], { ...data, decisions: [c, b] });
+  assert.deepEqual(rows, [a, b, c]);
+  for (const change of [{ now: 172901 }, { authenticated: false }, { demo: true }]) {
+    assert.deepEqual(mergeDecisions(rows, { ...data, ...change }), []);
+  }
+});
+
+test('shadow review distinguishes simulated clip profit from full liquidation and missing inputs', () => {
+  const { decisionText } = require('./charts.js');
+  const d = { time_ms: 100001, status: 'proposed', clip_price: 50000, clip_btc: 0.01,
+    marked_usd: 41, net_usd: 14, target_usd: 40, clip_pnl: 3.2 };
+  const cover = decisionText(d);
+  assert.match(cover, /Cover .*Net mark \$41.00.*Full exit \$14.00.*Target \$40.00.*0.01 BTC @ \$50,000.00.*Clip P&L \$3.20/);
+  assert.match(decisionText({ ...d, status: 'awaiting_fresh_crossing' }), /Hold .*new crossing/);
+  const blocked = decisionText({ time_ms: 100001, status: 'blocked', reasons: ['stale_book', 'unverified_funding'] });
+  assert.match(blocked, /Blocked .*stale book, unverified funding/);
+  assert.doesNotMatch(blocked, /\$/);
+});
+
+test('shadow markers identify a loss cut separately from recovery and gamma profit', () => {
+  const { decisionText } = require('./charts.js');
+  const base = { time_ms: 100000, status: 'proposed', level: 'ORH', level_price: 50000,
+    clip_price: 50004, clip_btc: 0.05, speed_z: 2, post_delta: 0.17 };
+  const cut = decisionText({ ...base, kind: 'defensive', clip_pnl: -4 });
+  assert.match(cut, /Defense .*loss.*ORH.*Speed Z 2.00.*Post Δ 0.17000.*0.05 BTC/);
+  assert.doesNotMatch(cut, /profitable/);
+  assert.match(decisionText({ ...base, kind: 'gamma_scalp' }), /Scalp .*reclaimed/);
+});
+
+test('re-short review is manual and never displays buyback prices as entry quotes', () => {
+  const { decisionText } = require('./charts.js');
+  const d = { time_ms: 100001, status: 'below_target', clip_price: 50110, clip_btc: 0.01,
+    speed_z: -2, rehedge: { higher_rejection: false, level: 50100, delta: 0.16 } };
+  assert.match(decisionText(d), /Failed breakout.*Manual re-short review.*50,100.*0.16000/);
+  assert.doesNotMatch(decisionText(d), /BTC @/);
+  d.rehedge.higher_rejection = true;
+  assert.match(decisionText(d), /Higher target rejected/);
+});
+
+test('2D OR flashes early and after slight penetration, with no double count at one level', () => {
+  const { targetWatch } = require('./charts.js');
+  const perp = { high: 50565, projection: 50965.66, price: 50550, previous: 3, today: 1,
+    from_prior: true, high_number: 3, number: 3 };
+  const market = { two_day: { perp }, perp_live: true, perp_stream: true };
+  const read = () => targetWatch(market, false, false);
+  assert.equal(read().signal, 'AT LEVEL');
+  assert.deepEqual(read().lines.map(l => l.near), [true, false]);
+  perp.price = 50575;
+  assert.equal(read().signal, 'JUST ABOVE');
+  perp.price = 50600;
+  assert.equal(read().signal, '');
+  perp.price = 50565;
+  perp.projection = 50580;
+  assert.equal(read().signal, 'BOTH LEVELS');
+  perp.projection = perp.high;
+  assert.equal(read().lines.length, 1);
+  assert.equal(read().signal, 'AT LEVEL');
+  assert.equal(targetWatch(market, true, false).lines.length, 0);
+  assert.equal(targetWatch(market, false, true).signal, '');
+  market.perp_stream = false;
+  assert.equal(read().signal, '');
+  market.perp_stream = true;
+  market.demo = true;
+  assert.equal(read().signal, '');
+});
+
+test('2D OR keeps spot and perpetual records separate across incremental chart updates', () => {
+  const { targetWatch } = require('./charts.js');
+  const base = { bars: [{ time: 360 }], spot_live: true, spot_stream: true, two_day: {} };
+  const spot = { previous: 2, today: 1, high_number: 2, number: 2, high: 50000,
+    projection: 51000, price: 50999, from_prior: true };
+  const updated = mergeMarket(base, { ...base, tail: true, two_day: { spot } });
+  assert.deepEqual(targetWatch(updated, true, false).lines.map(l => l.near), [false, true]);
+  assert.equal(targetWatch(updated, false, false).signal, '');
 });

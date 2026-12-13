@@ -538,6 +538,12 @@ button[data-layer][aria-pressed=true]::before { background:var(--swatch,var(--bl
 .chart-readout,.market-notes,.risk-label,.exposure > div { justify-content:space-between; }
 .chart-readout,.market-notes,.chart-help,.exposure p { font-size:11px; color:var(--muted); }
 .chart-readout { min-height:32px; font-size:13px; color:var(--amber); }
+#decision-review { display:flex; align-items:center; gap:5px; flex-wrap:wrap; padding:5px 12px; background:var(--raised); font:12px/1.5 var(--mono); border-bottom:1px solid var(--rule); }
+#decision-review strong { color:var(--amber); margin-right:5px; }
+#decision-detail { flex:1 1 320px; }
+#exit-levels { display:flex; gap:5px 16px; flex-wrap:wrap; padding:6px 13px; font:13px var(--mono); background:var(--raised); border-block:1px solid var(--rule); }
+#exit-source,#exit-note { color:var(--muted); }
+#exit-note:empty { display:none; }
 #market-clock,#history-clock { color:var(--muted); font-size:10px; }
 #market-ohlc { white-space:pre-wrap; }
 .plot { position:relative; min-width:0; }
@@ -604,4 +610,18 @@ button[data-layer][aria-pressed=true]::before { background:var(--swatch,var(--bl
   .overlays button,.chart-foot button { padding:5px; }
   .chart-readout { font-size:10px; padding:6px 9px; }
   .command-body .composer-entry { grid-template-columns:minmax(0,1fr) auto; }
+}
+
+#two-day { display:flex; align-items:center; gap:6px 14px; flex-wrap:wrap; padding:6px 13px; font:12px/1.4 var(--mono); border-block:1px solid var(--rule); background:var(--raised); }
+#two-day-title { color:var(--text); }
+#two-day-high { color:#32eb82; }
+#two-day-projection { color:#60caff; }
+#two-day-note { margin-left:auto; color:var(--amber); }
+#two-day span { padding:3px 5px; }
+#two-day span.near { color:#000; background:#ffb331; font-weight:bold; }
+#two-day.confluence { border-color:#ffb331; background:#402a00; }
+#two-day.confluence #two-day-note { color:#fff; }
+@media (prefers-reduced-motion: no-preference) {
+  #two-day span.near { animation: target-pulse 1.3s ease-in-out infinite; }
+  @keyframes target-pulse { 50% { background:#ffe8ae; } }
 }

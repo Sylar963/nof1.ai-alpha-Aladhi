@@ -100,6 +100,120 @@ pub(crate) fn calculate(spot: &[Minute], perp: &[Minute], tf: i64, now: i64) -> 
     })
 }
 
+/// Compare consecutive Tijuana sessions before the incremental chart response
+/// drops older candles. A developing candle can alert but cannot set the record.
+pub(crate) fn two_session_targets(minutes: &[Minute], now: i64) -> Option<Value> {
+    let ranges = opening_ranges(minutes, now);
+    let [prior, current] = ranges.last_chunk::<2>()?;
+    let start = prior["start"].as_i64()?;
+    let split = current["start"].as_i64()?;
+    let end = current["end"].as_i64()?;
+    if prior["next"].as_i64()? != split || now < end || now >= current["next"].as_i64()? {
+        return None;
+    }
+    let rows = &minutes[minutes.partition_point(|m| m.time < start)..];
+    let last = rows.last()?;
+    if last.time != now.div_euclid(60) * 60
+        || rows
+            .iter()
+            .enumerate()
+            .any(|(i, m)| m.time != start + i as i64 * 60)
+    {
+        return None;
+    }
+    let reached = |session: &Value| -> Option<(usize, Option<f64>)> {
+        let from = session["end"].as_i64()?;
+        let until = session["next"].as_i64()?.min(now);
+        let high = rows
+            .iter()
+            .filter(|m| m.time >= from && m.time + 60 <= until && (m.time + 60) % 360 == 0)
+            .map(|m| m.close)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mut hit = (0, None);
+        for n in 1..=4 {
+            let price = session["levels"][format!("U{n}")].as_f64()?;
+            if high >= price || (high - price).abs() < 1e-8 {
+                hit = (n, Some(price));
+            }
+        }
+        Some(hit)
+    };
+    let (previous, old_price) = reached(prior)?;
+    let (today, new_price) = reached(current)?;
+    let number = previous.max(today);
+    let from_prior = old_price > new_price;
+    Some(json!({
+        "previous":previous, "today":today, "price":last.close,
+        "high":if from_prior { old_price } else { new_price },
+        "high_number": if from_prior { previous } else { today },
+        "from_prior":from_prior, "number":number,
+        "projection":current["levels"][format!("U{number}")],
+    }))
+}
+
+pub(crate) fn exit_context(
+    sample: &crate::chart_feed::PerpSample,
+    as_of_ns: u64,
+) -> Option<hedger_core::technical_exit::TechnicalContext> {
+    let now = i64::try_from(as_of_ns / NS).ok()?;
+    let ms = as_of_ns / 1_000_000;
+    if ms.checked_sub(sample.trade_ms)? > 5000 || ms.checked_sub(sample.received_ms)? > 5000 {
+        return None;
+    }
+    let rows = &sample.minutes;
+    let [before, first, second, current] = rows.last_chunk::<4>()?;
+    if current.time != now / 60 * 60 || before.time != current.time - 180 {
+        return None;
+    }
+    let sessions = opening_ranges(rows, now);
+    let session = sessions.last()?;
+    if now >= session["next"].as_i64()? || before.time < session["end"].as_i64()? {
+        return None;
+    }
+    let (level, level_price) = session["levels"]
+        .as_object()?
+        .iter()
+        .filter(|(name, _)| name.as_str() != "ORM")
+        .filter_map(|(name, price)| Some((name, price.as_f64()?)))
+        .min_by(|a, b| {
+            let rank = |p: f64| {
+                if p <= current.close {
+                    current.close - p
+                } else {
+                    p
+                }
+            };
+            rank(a.1).total_cmp(&rank(b.1))
+        })?;
+    let higher_target = session["levels"]
+        .as_object()?
+        .iter()
+        .filter(|(name, _)| name.starts_with('U') || name.starts_with('D'))
+        .filter_map(|(_, price)| price.as_f64())
+        .filter(|price| *price > level_price)
+        .min_by(f64::total_cmp);
+    let tail = &rows[rows.len().saturating_sub(tail_minutes(6))..];
+    let chart = calculate(&[], tail, 6, now);
+    let [prev, bar] = chart["bars"].as_array()?.last_chunk::<2>()?;
+    if bar["time"].as_i64()? != now / 360 * 360 {
+        return None;
+    }
+    Some(hedger_core::technical_exit::TechnicalContext {
+        trade_ms: sample.trade_ms,
+        received_ms: sample.received_ms,
+        session: session["start"].as_i64()?,
+        high: current.high,
+        higher_target,
+        level: level.clone(),
+        level_price,
+        move_bps: (current.close / prev["close"].as_f64()? - 1.0) * 10_000.0,
+        speed_z: bar["speed_z"].as_f64()?,
+        closes: [before.close, first.close, second.close],
+        low: current.low,
+        price: current.close,
+    })
+}
+
 fn valid_rows(minutes: &[Minute], now: i64) -> Vec<Minute> {
     let mut rows: Vec<Minute> = minutes
         .iter()
@@ -350,6 +464,89 @@ mod tests {
         assert!(response["bars"][62]["price_z"].is_null());
         assert!(response["bars"][62]["basis_z"].is_null());
         assert!(response["bars"][91]["price_z"].is_number());
+    }
+
+    #[test]
+    fn two_session_high_and_projection_use_only_completed_six_minute_closes() {
+        let (_, start, next) = RangeState::window(1_700_000_000 * NS, &Config::default()).unwrap();
+        let start = (start / i128::from(NS)) as i64;
+        let next = (next / i128::from(NS)) as i64;
+        let now = next + 24 * 60;
+        let mut rows: Vec<_> = (start..=now)
+            .step_by(60)
+            .map(|time| {
+                let (mid, half) = if time < next {
+                    (50_000., 50.)
+                } else {
+                    (50_200., 75.)
+                };
+                Minute {
+                    time,
+                    high: mid + half,
+                    low: mid - half,
+                    open: mid,
+                    close: mid,
+                }
+            })
+            .collect();
+        let empty = two_session_targets(&rows, now).unwrap();
+        assert!(empty["high"].is_null() && empty["projection"].is_null());
+        rows[17].high = 51_500.;
+        rows[17].close = 50_565.;
+        let last = rows.len() - 1;
+        rows[last - 1].close = 50_550.;
+        rows[last].close = 52_000.;
+        let pair = two_session_targets(&rows, now).unwrap();
+        assert_eq!(pair["previous"], 3);
+        assert_eq!(pair["today"], 1);
+        assert!((pair["high"].as_f64().unwrap() - 50_565.).abs() < 1e-8);
+        assert!((pair["projection"].as_f64().unwrap() - 50_965.66).abs() < 1e-8);
+        rows[last - 1].close = 50_680.;
+        let newer = two_session_targets(&rows, now).unwrap();
+        assert_eq!(newer["high_number"], 2);
+        assert_eq!(newer["number"], 3);
+        assert_eq!(newer["from_prior"], false);
+        assert!(two_session_targets(&rows[1..], now).is_none());
+        rows.remove(80);
+        assert!(two_session_targets(&rows, now).is_none());
+    }
+
+    #[test]
+    fn exit_inputs_match_six_minute_chart_and_reject_gaps_and_clock_skew() {
+        let (_, start, _) = RangeState::window(1_700_000_000 * NS, &Config::default()).unwrap();
+        let start = (start / i128::from(NS)) as i64;
+        let minutes: Vec<_> = (0..240)
+            .map(|i| Minute {
+                time: start + i * 60,
+                open: 100.,
+                high: 102.,
+                low: 98.,
+                close: 100. + (i % 7) as f64 / 10.,
+            })
+            .collect();
+        let now = minutes.last().unwrap().time;
+        let ms = now as u64 * 1000;
+        let mut sample = crate::chart_feed::PerpSample {
+            trade_ms: ms,
+            received_ms: ms,
+            minutes,
+        };
+        let ctx = exit_context(&sample, ms * 1_000_000).unwrap();
+        let chart = calculate(&[], &sample.minutes, 6, now);
+        assert_eq!(
+            ctx.speed_z,
+            chart["bars"].as_array().unwrap().last().unwrap()["speed_z"]
+                .as_f64()
+                .unwrap()
+        );
+        assert_eq!(
+            ctx.level_price,
+            chart["ranges"][0]["levels"][&ctx.level].as_f64().unwrap()
+        );
+        assert!(exit_context(&sample, (ms + 5001) * 1_000_000).is_none());
+        assert!(exit_context(&sample, (ms - 1) * 1_000_000).is_none());
+        sample.minutes.remove(223);
+        assert!(exit_context(&sample, ms * 1_000_000).is_none());
     }
 
     #[test]

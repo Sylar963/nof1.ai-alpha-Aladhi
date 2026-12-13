@@ -14,7 +14,7 @@ use tokio::time::sleep;
 const SPOT_URL: &str = "https://data-api.binance.vision/api/v3/klines";
 const PERP_URL: &str = "https://fapi.binance.com/fapi/v1/klines";
 const SYMBOL: &str = "BTCUSDT";
-const HISTORY_MINUTES: usize = 2_400;
+pub(crate) const HISTORY_MINUTES: usize = 3_000;
 const PAGE_LIMIT: usize = 1_000;
 const REFRESH_LIMIT: usize = 5;
 const RESPONSE_LIMIT: usize = 512 * 1024;
@@ -44,6 +44,8 @@ pub(crate) struct Feed {
 #[derive(Clone, Default)]
 pub(crate) struct Stream {
     key: (u64, u64),
+    receipt_ms: u64,
+    trade_price: f64,
     received: Option<Instant>,
 }
 
@@ -86,7 +88,34 @@ impl Stream {
             return;
         }
         self.key = (ms, id);
+        self.receipt_ms = wall_ms;
+        self.trade_price = price;
         self.received = Some(at);
+    }
+}
+
+/// Captured at account ingestion. Never consult the current feed during replay.
+pub(crate) struct PerpSample {
+    pub trade_ms: u64,
+    pub received_ms: u64,
+    pub minutes: Vec<Minute>,
+}
+
+impl Feed {
+    pub(crate) fn perp_sample(&self) -> Option<PerpSample> {
+        let stream = &self.perp_stream;
+        let last = self.perp.last()?;
+        if !stream.fresh()
+            || last.close != stream.trade_price
+            || last.time != (stream.key.0 / 60_000) as i64 * 60
+        {
+            return None;
+        }
+        Some(PerpSample {
+            trade_ms: stream.key.0,
+            received_ms: stream.receipt_ms,
+            minutes: self.perp.clone(),
+        })
     }
 }
 

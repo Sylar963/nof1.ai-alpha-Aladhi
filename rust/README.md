@@ -147,12 +147,12 @@ Ctrl-C stops observation; it does not undo an already submitted order.
 ### Chart workspace
 
 The live dashboard independently reads public Binance BTCUSDT spot and USDⓈ-M
-perpetual one-minute candles over HTTPS. It seeds up to 2,400 minutes per market,
+perpetual one-minute candles over HTTPS. It seeds up to 3,000 minutes per market,
 then updates developing candles from public aggregate trade WebSockets.
 The foreground chart requests the latest two bars every 500 ms and refreshes
 full history and range levels every five seconds. HTTPS reconciles candles
 every five seconds and provides the fallback labeled REST when the stream
-has no fresh trades. These feeds only update the display. Account credentials
+has no fresh trades. These feeds supply chart and shadow observations. Account credentials
 never go to Binance. The synthetic `--demo` workspace performs no live requests.
 
 - Select 1m, 3m, 6m (default), 15m or 1h. Drag to pan, scroll or use +/− to
@@ -180,13 +180,47 @@ never go to Binance. The synthetic `--demo` workspace performs no live requests.
   A marker starts with B (buy) or S (sell), followed by M (manual), A (bot)
   or ? (unconfirmed). A desk cover is manual. Conflicting executions are
   hidden. Hover or tap for execution time, quantity, price and known fee.
-  Stale or
-  missing account history cannot be reconstructed from Binance candles.
+  Stale or missing account history cannot be reconstructed from Binance candles.
   Amber shading marks journaled interruptions, observer restarts or more
   than 75 seconds between snapshots. The portfolio note describes the longest
   break in view or the break under the cursor. Times use America/Tijuana.
   Keep the observer running for continuous recording. Closing the browser
   alone does not stop it.
+- **2D OR** is on by default and works without a position. It compares the
+  current and previous Tijuana opening-range sessions separately for spot
+  and perpetual. High is the highest U1–U4 price reached on a completed
+  six-minute close after its own opening range. Projected maps the highest
+  number reached to today's range. The indicator waits for continuous minute
+  data and a finished opening range. It pulses within 4 bps on either side
+  using the live trade stream. BOTH LEVELS requires two distinct prices in
+  range simultaneously. REST fallback and demo feeds never flash. The
+  readout stays live while panning, with lines only on the latest view.
+  It is independent of the post-cover Review signal and sends no orders.
+- **Shadow** replays journal evidence using the current rules. It displays
+  up to 4,096 changes in the active short assessment over 48 hours. It uses the journal before ten-second chart
+  sampling. Cover indicates a recovery crossing, Scalp a profitable reclaim,
+  Defense a loss-taking half-cover and Review a manual re-short alert.
+  Hold indicates a waiting condition and Blocked a failed check. Hover, tap or use the arrows to
+  inspect a change. Latest follows the last change in the visible time range.
+  The full exit estimate covers the whole episode. Clip P&L shows the
+  incremental simulated buyback result. The timeline never sends orders.
+- **Net BE** and **Recovery** are optional Thalex BTC-PERPETUAL best-ask
+  estimates in USD for closing the entire observed short. Net BE targets zero
+  net episode P&L. Recovery targets a profit equal to the magnitude of the
+  worst observed negative net mark for that short. Recovery stays blank until
+  a loss is observed. Both exclude the option premium and option P&L.
+  Partial covers retain the episode's realized results and observed drawdown.
+- Rust starts with the whole-close FIFO estimate including paid fees and
+  attributed funding. It shifts all consumed asks by the same price change,
+  preserves their quantities, holds the fee index fixed and recomputes the
+  conservative exit fee at each trial price. The displayed best ask is rounded
+  down to a venue tick. Unavailable funding, missing fees, insufficient depth
+  or stale evidence can leave the estimates blank. The price estimates neither
+  indicate executable size at that price nor authorize a trade.
+- Dashed lines are current estimates. Step lines use the recorded ten-second
+  samples reconstructed from journal evidence. Hover for a historical readout.
+  Arrows indicate levels beyond the Binance USDT scale. **Fit levels** adds
+  the selected hedge estimates to the price scale without converting currencies.
 - The ±0.001 BTC band is a defensive reference. The short inventory gauge
   uses the shared 0.10 BTC add threshold. Neither control changes order settings.
 
@@ -426,13 +460,42 @@ application is `run-desktop.sh`.
 
 ## Cost-aware observed exit advisor
 
-The browser's **Shadow exit advisor** assesses a hypothetical 0.01 BTC buyback
-against the current observed FIFO short. It reports marked and liquidation P&L,
-the worst observed net loss/recovery amount, whole-short and clip cost estimates,
-remaining inventory and post-cover delta. It records at most one sampled crossing
-per episode and requires new below-to-above evidence after manual fills. A clip
-that would lose money after the estimated exit fee does not become a profit
-proposal even when the aggregate episode is profitable.
+The browser's **Shadow exit advisor** evaluates the combined observed FIFO
+short. All proposals are simulations. A new reconciled fill and fresh qualifying
+evidence are required before another suggestion. The loss history persists
+until flat. The full liquidation estimate and Recovery price line are informational.
+
+- **Recovery** uses a 0.01 BTC clip. Net marked hedge P&L must cross from below
+  to at least the magnitude of the worst observed net loss. When only slippage
+  fails, the advisor can wait for a new in-cap book while still recovered.
+- **Gamma scalp** uses a 0.01 BTC clip before recovery. The developing
+  one-minute low must touch or penetrate a level from above and the latest
+  trade reclaim it on a fast negative six-minute return (speed Z ≤ −1.5).
+  Both profit-taking rules require strictly positive incremental FIFO P&L
+  after the estimated exit fee.
+- **Defense** requires negative marked hedge P&L and a losing buyback. A
+  positive move (speed Z ≥ 1.5) must have two completed one-minute closes
+  above a level after a close at or below it. The simulation covers half of
+  current short inventory, rounded down to the venue lot, even if this
+  increases net long delta. It checks depth and impact for the entire half.
+  A subminimum size is blocked. Manual order controls remain separate.
+- **Review** follows a defensive proposal and an observed reduction within
+  the same short episode. It flags a fast downside failure through the
+  breakout or a fast upside rejection at the next higher numbered target,
+  once, while net delta is above +0.001 BTC. A new short addition cancels
+  the watch. The delta shown is a snapshot, not an executable order.
+
+The technical rules are provisional research settings. They require positive
+BTC portfolio gamma, fresh delta and a Binance BTCUSDT perpetual trade at
+most five seconds old. They use the current completed Tijuana opening range,
+ORH, ORL and U1–U4 / D1–D4. The trade must be within 4 bps of the relevant
+level. This proximity filter is separate from the 22 bps Thalex execution
+impact check. Speed uses the same developing six-minute close-to-close return
+and 30-bar Z score as the chart, regardless of the displayed timeframe.
+Confirmation starts after the latest fill. Missing technical data disables
+these signals without disabling recovery. Older journal rows cannot recreate
+technical setups without their original market context. The remaining hedge
+can still lose money.
 
 The journal preserves snapshot-bound book, funding, portfolio and fee-assumption
 evidence so replay uses the same inputs. Quotes expire at their original account,
@@ -445,7 +508,11 @@ The adapter maintains all levels from `book.BTC-PERPETUAL.none.all.1000ms`,
 including deltas and deletions, instead of the five-level `public/book` RPC.
 Clip price and impact are shown independently of the full-close quote. If even
 the full outright book cannot cover the short, the full-close estimate remains
-unavailable with an insufficient-depth explanation.
+unavailable with an insufficient-depth explanation. This alone leaves the
+clip eligible. The panel shows the sum of displayed asks (including implied
+sizes) alongside the outright sum across all levels. Both are diagnostics.
+Older journal rows lack displayed totals, which remain unknown. Once new
+rows are written use a reader that supports the optional displayed ask field.
 Quotes remain visible after a history gap or mid-position startup; FIFO profit,
 episode net P&L and recovery proposals still require continuous history.
 Exchange-reported BTC perpetual realized funding, unrealized funding, fees paid

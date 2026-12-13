@@ -670,6 +670,18 @@ function paintShadowExit(doc, snapshot, transportFailed = false) {
     hedge.journal_status === 'error' || hedge.journal_status === 'starting');
   const evidence = stale ? null : shadow;
   const clip = evidence?.clip;
+  const market = evidence?.technical;
+  const technical = market && hasNumber(market.speed_z) && hasNumber(market.level_price)
+    ? 'BTCUSDT perp · ' + market.level + ' ' + formatNumber(market.level_price) +
+      ' · Speed Z ' + market.speed_z.toFixed(2) + ' · ' +
+      (evidence.net_gamma > 0 ? 'Positive gamma' : 'Waiting for positive gamma')
+    : 'Technical exits waiting for fresh Binance speed and opening levels';
+  setText(byId('technical'), technical);
+  const review = evidence?.rehedge;
+  setOptionalText(byId('review'), review && hasNumber(review.level) && hasNumber(review.delta)
+    ? 'MANUAL RE-SHORT REVIEW · ' + (review.higher_rejection ? 'Higher target rejected' : 'Failed breakout') +
+      ' at ' + formatNumber(review.level) + ' USDT · Net Δ +' + review.delta.toFixed(5) + ' BTC · No order'
+    : '');
   const close = evidence?.whole_close;
   const margin = evidence?.margin;
   setBadge(byId('status'), stale ? feedBadges.stale : shadowBadge(shadowBadges, evidence?.status));
@@ -696,6 +708,9 @@ function paintShadowExit(doc, snapshot, transportFailed = false) {
   setText(byId('proposal-order'), order);
   setOptionalText(byId('proposal-reason'), textValue(proposal?.reason));
 
+  value('displayed', evidence?.displayed_ask_btc);
+  value('outright', evidence?.outright_ask_btc);
+  byId('depth-note').hidden = evidence?.insufficient_whole_depth !== true;
   value('clip-quantity', evidence?.clip_quantity);
   value('clip-pnl', clip?.incremental_pnl, 'money', true);
   byId('clip-note').hidden = !hasNumber(clip?.incremental_pnl);
@@ -1286,7 +1301,7 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
       const get = (field) => doc.getElementById(`shadow-${field}`);
       const shadow = {
         status: 'proposed', stale: false, shadow_only: true, orders_enabled: false, basis: 'observed_only',
-        clip_quantity: 0.01, net_pnl: 52, net_liquidation_pnl: 46, recovery_target: 45, provisional_recovery: 49,
+        displayed_ask_btc: 3, outright_ask_btc: 0.1, clip_quantity: 0.01, net_pnl: 52, net_liquidation_pnl: 46, recovery_target: 45, provisional_recovery: 49,
         funding: 0, funding_source: 'Observed funding', fee_rate_bps: 3.5, fee_source: 'Operator-configured shadow estimate',
         realised_funding: 0.01, unrealised_funding: 0.02, session_fees: 2, average_entry_price: 93000,
         whole_close: { quantity: 0.1, buy_cost: 9200, fee: 3.22, average_price: 92000, impact_bps: 2 },
@@ -1309,6 +1324,8 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
         paintShadowExit(doc, snapshot);
         assert.equal(get('status').textContent, 'Clip proposed');
         assert.equal(get('clip-quantity').textContent, '0.01');
+        assert.equal(get('displayed').textContent, '3');
+        assert.equal(get('outright').textContent, '0.1');
         assert.equal(get('clip-pnl').textContent, '$5.21');
         assert.equal(get('clip-remaining').textContent, '-0.09');
         assert.equal(get('clip-delta').textContent, '0.025');
@@ -1320,7 +1337,7 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
 
         paintShadowExit(doc, staleSnapshot, transportFailed);
         assert.equal(get('status').textContent, 'Stale');
-        for (const field of ['net-pnl', 'liquidation-pnl', 'recovery-target', 'provisional-recovery', 'clip-quantity', 'clip-pnl',
+        for (const field of ['displayed', 'outright', 'net-pnl', 'liquidation-pnl', 'recovery-target', 'provisional-recovery', 'clip-quantity', 'clip-pnl',
           'clip-remaining', 'clip-delta', 'clip-cost', 'clip-fee', 'clip-price', 'clip-impact', 'funding', 'fee-rate', 'close-quantity', 'close-cost', 'close-fee',
           'close-price', 'close-impact', 'realised-funding', 'unrealised-funding', 'session-fees', 'entry-price', 'margin-equity', 'margin-required', 'margin-available', 'post-equity', 'post-required', 'post-available']) {
           assert.equal(get(field).textContent, UNAVAILABLE, field);

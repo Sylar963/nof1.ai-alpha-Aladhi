@@ -294,6 +294,7 @@ async fn serve(options: Options, recorder: bool) -> crate::Result<()> {
             options.shadow_config,
             service.controls.covers(),
             service.history.clone(),
+            service.feed.clone(),
             move |account, mut view| {
                 if view["journal_status"] == "error"
                     && let Some(sender) = failure.take()
@@ -598,6 +599,10 @@ async fn charts(
             .clone()
     };
     tokio::task::spawn_blocking(move || {
+        let two_day = json!({
+            "perp":crate::chart_stats::two_session_targets(&feed.perp, now),
+            "spot":crate::chart_stats::two_session_targets(&feed.spot, now),
+        });
         if tail {
             // Keep enough complete periods for rolling acceleration plus a partial bar.
             for rows in [&mut feed.spot, &mut feed.perp] {
@@ -611,6 +616,7 @@ async fn charts(
         let mut data = service
             .history
             .chart(&feed, account.as_ref(), tf, since, now, service.demo);
+        data["two_day"] = two_day;
         if tail {
             data["tail"] = json!(true);
             if let Some(bars) = data["bars"].as_array_mut() {

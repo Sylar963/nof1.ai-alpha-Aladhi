@@ -97,6 +97,7 @@ const SHADOW_REASONS: &[&str] = &[
     "invalid book",
     "Available outright ask depth cannot cover the full short; clip quotes are shown separately.",
     "insufficient clip depth",
+    "Outright ask depth cannot cover the clip. Implied size is excluded.",
     "clip slippage exceeded",
     "unprofitable clip",
     "missing lot metadata",

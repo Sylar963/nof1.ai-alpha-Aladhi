@@ -44,3 +44,4 @@ pub mod portfolio;
 pub mod profit_exit_risk;
 pub mod shadow_exit;
 pub mod slsg;
+pub mod technical_exit;

@@ -1,11 +1,13 @@
 //! Display-only sampling of durable account snapshots. Never feeds the trading policy.
 use crate::{
     chart_feed::{Feed, Minute},
-    shadow_runtime::ShadowRecord,
+    shadow_runtime::{ExitLevels, ShadowRecord, ShadowState},
 };
 use hedger_core::{
     hedge_policy::{BASE_ATOMS_PER_UNIT, BOT_CAP, DEFENSIVE_BAND, QUOTE_ATOMS_PER_UNIT},
     portfolio::AccountKey,
+    shadow_exit::{ShadowAssessment, ShadowReason, ShadowStatus},
+    technical_exit::{ExitKind, RehedgeAlert},
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -21,7 +23,56 @@ pub(crate) struct History(Arc<Mutex<Series>>);
 struct Series {
     account: Option<AccountKey>,
     points: VecDeque<Point>,
+    decisions: VecDeque<Decision>,
+    has_active_decision: bool,
     pending: Option<&'static str>,
+}
+
+#[derive(Clone, Serialize)]
+struct Decision {
+    #[serde(skip)]
+    episode: u64,
+    revision: u64,
+    time_ms: u64,
+    status: ShadowStatus,
+    kind: Option<ExitKind>,
+    rehedge: Option<RehedgeAlert>,
+    post_delta: Option<f64>,
+    speed_z: Option<f64>,
+    level: Option<String>,
+    level_price: Option<f64>,
+    reasons: Vec<ShadowReason>,
+    marked_usd: Option<f64>,
+    net_usd: Option<f64>,
+    target_usd: Option<f64>,
+    clip_btc: f64,
+    clip_price: Option<f64>,
+    clip_pnl: Option<f64>,
+}
+
+impl Decision {
+    fn observed(a: &ShadowAssessment, record: &ShadowRecord) -> Option<Self> {
+        let market = record.technical.as_ref();
+        Some(Self {
+            episode: a.episode_id?,
+            revision: a.revision,
+            time_ms: a.as_of_wall_ns.div_ceil(1_000_000),
+            status: a.status,
+            rehedge: a.rehedge,
+            kind: a.proposal.map(|p| p.kind),
+            post_delta: a.clip.and_then(|c| c.post_cover_net_delta),
+            speed_z: market.map(|m| m.speed_z),
+            level: market.map(|m| m.level.clone()),
+            level_price: market.map(|m| m.level_price),
+            reasons: a.reasons.clone(),
+            marked_usd: usd(a.net_pnl_quote),
+            net_usd: usd(a.net_liquidation_quote),
+            target_usd: usd(a.recovery_target_quote),
+            clip_btc: a.clip_base as f64 / BASE_ATOMS_PER_UNIT as f64,
+            clip_price: usd(a.clip.map(|c| c.average_price_quote)),
+            clip_pnl: usd(a.clip.and_then(|c| c.pnl_after_taker_fee_quote)),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -43,6 +94,8 @@ struct Point {
     entry: Option<f64>,
     margin: Option<f64>,
     hedge: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exit_levels: Option<ExitLevels>,
 }
 
 fn usd(micros: Option<i64>) -> Option<f64> {
@@ -60,7 +113,13 @@ impl History {
         }
     }
 
-    pub(crate) fn record(&self, account: &AccountKey, record: &ShadowRecord, hedge: Option<i64>) {
+    pub(crate) fn record(
+        &self,
+        account: &AccountKey,
+        record: &ShadowRecord,
+        hedge: Option<i64>,
+        shadow: &ShadowState,
+    ) {
         let equity = usd(record.margin_equity_quote);
         let point = Point {
             gap: None,
@@ -75,8 +134,19 @@ impl History {
                 .filter(|(_, e)| *e > 0.0)
                 .map(|(r, e)| r / e * 100.0),
             hedge: usd(hedge),
+            exit_levels: shadow.exit_levels(),
         };
         if let Ok(mut series) = self.0.lock() {
+            if series.account.as_ref().is_some_and(|key| key != account)
+                || series.points.back().is_some_and(|p| p.time > point.time)
+            {
+                return;
+            }
+            // A crossing can disappear before the next ten-second sample.
+            let decision = shadow
+                .assessment()
+                .and_then(|a| Decision::observed(a, record));
+            series.record_decision(decision, point.time);
             series.push(account, point);
         }
     }
@@ -90,6 +160,22 @@ impl History {
         }
         let from = series.points.partition_point(|p| p.time < since);
         series.points.range(from..).copied().collect()
+    }
+
+    fn decisions(&self, account: Option<&AccountKey>, since: i64) -> Vec<Decision> {
+        let Ok(series) = self.0.lock() else {
+            return vec![];
+        };
+        if account.is_none() || series.account.as_ref() != account {
+            return vec![];
+        }
+        let ms = (since.max(0) as u64).saturating_mul(1000);
+        series
+            .decisions
+            .iter()
+            .filter(|d| d.time_ms >= ms)
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn chart(
@@ -109,6 +195,9 @@ impl History {
             self.samples(account, from)
         };
         data["history"] = json!(samples);
+        if !demo {
+            data["decisions"] = json!(self.decisions(account, from));
+        }
         data["timeframe"] = json!(tf);
         data["now"] = json!(now);
         data["demo"] = json!(demo);
@@ -140,6 +229,35 @@ impl History {
 }
 
 impl Series {
+    fn record_decision(&mut self, decision: Option<Decision>, time: i64) {
+        let cutoff = (time.saturating_sub(172_800).max(0) as u64).saturating_mul(1000);
+        while self.decisions.front().is_some_and(|d| d.time_ms < cutoff) {
+            self.decisions.pop_front();
+        }
+        let Some(next) = decision else {
+            self.has_active_decision = false;
+            return;
+        };
+        if self.has_active_decision
+            && self.pending.is_none()
+            && self.points.back().is_none_or(|p| time - p.time <= 75)
+            && self.decisions.back().is_some_and(|prev| {
+                prev.episode == next.episode
+                    && prev.rehedge == next.rehedge
+                    && prev.kind == next.kind
+                    && prev.status == next.status
+                    && prev.reasons == next.reasons
+            })
+        {
+            return;
+        }
+        self.has_active_decision = true;
+        if self.decisions.len() == 4096 {
+            self.decisions.pop_front();
+        }
+        self.decisions.push_back(next);
+    }
+
     fn push(&mut self, account: &AccountKey, point: Point) {
         if self.account.get_or_insert_with(|| account.clone()) != account {
             return;
@@ -192,7 +310,7 @@ pub(crate) fn demo_feed(now: i64) -> Feed {
         f64::from(seed) / f64::from(u32::MAX) - 0.5
     };
     let mut price: f64 = 75000.;
-    for n in (0..2400).rev() {
+    for n in (0..crate::chart_feed::HISTORY_MINUTES as i64).rev() {
         let t = n as f64;
         let time = now / 60 * 60 - n * 60;
         let open = price;
@@ -237,6 +355,7 @@ fn demo_history(bars: &[Minute], from: i64) -> Vec<Point> {
                 entry: None,
                 margin: Some(18. + (t / 126.).sin()),
                 hedge: None,
+                exit_levels: None,
             }
         })
         .rev()
@@ -253,6 +372,60 @@ mod tests {
         }
     }
     #[test]
+    fn decisions_keep_crossings_in_one_bucket_and_scope_to_account() {
+        let history = History::default();
+        let key = account("one");
+        let decision = |revision, status, reasons| Decision {
+            episode: 1,
+            revision,
+            time_ms: 100_000 + revision,
+            status,
+            kind: None,
+            rehedge: None,
+            post_delta: None,
+            speed_z: None,
+            level: None,
+            level_price: None,
+            reasons,
+            marked_usd: None,
+            net_usd: None,
+            target_usd: None,
+            clip_btc: 0.01,
+            clip_price: None,
+            clip_pnl: None,
+        };
+        {
+            let mut s = history.0.lock().unwrap();
+            s.account = Some(key.clone());
+            for (rev, status) in [
+                (1, ShadowStatus::BelowTarget),
+                (2, ShadowStatus::BelowTarget),
+                (3, ShadowStatus::Proposed),
+                (4, ShadowStatus::AlreadyProposed),
+            ] {
+                s.record_decision(Some(decision(rev, status, vec![])), 100);
+            }
+            for (rev, reason) in [(5, ShadowReason::StaleBook), (6, ShadowReason::InvalidBook)] {
+                s.record_decision(
+                    Some(decision(rev, ShadowStatus::Blocked, vec![reason])),
+                    100,
+                );
+            }
+        }
+        let rows = history.decisions(Some(&key), 100);
+        assert_eq!(
+            rows.iter().map(|d| d.revision).collect::<Vec<_>>(),
+            [1, 3, 4, 5, 6]
+        );
+        assert_eq!(json!(rows[1])["status"], "proposed");
+        assert!(history.decisions(None, 0).is_empty());
+        assert!(history.decisions(Some(&account("two")), 0).is_empty());
+        assert!(history.decisions(Some(&key), 101).is_empty());
+        history.0.lock().unwrap().record_decision(None, 173_000);
+        assert!(history.decisions(Some(&key), 0).is_empty());
+    }
+
+    #[test]
     fn samples_require_same_account_and_last_observation_in_bucket_wins() {
         let history = History::default();
         let a = account("one");
@@ -267,6 +440,7 @@ mod tests {
             entry: None,
             margin: None,
             hedge: None,
+            exit_levels: None,
         };
         {
             let mut s = history.0.lock().unwrap();

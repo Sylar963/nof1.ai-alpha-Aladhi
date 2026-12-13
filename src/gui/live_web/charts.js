@@ -36,11 +36,94 @@
     index: '#c392ff',
     mark: '#ff85dc',
     entry: '#ffec65',
+    net_be: '#50e4ff',
+    recovery: '#ff92dc',
     equity: '#32eb82',
     delta: '#54dbff',
     hedge: '#75aaff',
     margin: '#ffab27',
   };
+
+  const decisionKinds = {
+    proposed: ['Cover', 'Recovery crossed with a profitable clip'],
+    below_target: ['Hold', 'Net mark below recovery target'],
+    awaiting_loss: ['Hold', 'Waiting for an observed net loss'],
+    awaiting_fresh_crossing: ['Hold', 'Waiting for a new crossing from below'],
+    already_proposed: ['Hold', 'Waiting for a new hedge fill'],
+    blocked: ['Blocked', 'Assessment unavailable'],
+  };
+
+  function mergeDecisions(old, data) {
+    if (!data.authenticated || data.demo) return [];
+    const cutoff = (data.now - 172800) * 1000;
+    const rows = new Map();
+    for (const d of [...old, ...(data.decisions || [])]) {
+      if (finite(d.time_ms) && d.time_ms >= cutoff && Number.isSafeInteger(d.revision)
+          && Object.hasOwn(decisionKinds, d.status)) rows.set(d.revision, d);
+    }
+    return [...rows.values()].sort((a, b) => a.revision - b.revision).slice(-4096);
+  }
+
+  function decisionKind(d) {
+    if (d.rehedge) return ['Review', d.rehedge.higher_rejection ? 'Higher target rejected' : 'Failed breakout'];
+    if (d.status === 'proposed') {
+      if (d.kind === 'defensive') return ['Defense', 'Bullish break held · cut half at a loss'];
+      if (d.kind === 'gamma_scalp') return ['Scalp', 'Fast decline reclaimed a level'];
+    }
+    return decisionKinds[d.status];
+  }
+
+  function decisionText(d) {
+    const [kind, explanation] = decisionKind(d);
+    const reason = d.reasons?.map((r) => r === 'insufficient_clip_depth' ? 'insufficient outright clip depth' : r.replaceAll('_', ' ')).join(', ') || explanation;
+    const t = d.time_ms / 1000;
+    const seconds = new Date(d.time_ms).toISOString().slice(17, 23);
+    const parts = [date(t) + ' ' + stamp(t) + ':' + seconds + ' TJ', kind + ' · ' + reason];
+    if (d.rehedge) {
+      parts.push('Manual re-short review', num(d.rehedge.level) + ' USDT',
+        'Net Δ +' + num(d.rehedge.delta, 5) + ' BTC', 'Speed Z ' + num(d.speed_z));
+      return parts.join('  |  ');
+    }
+    if (d.level && finite(d.level_price)) parts.push(d.level + ' ' + num(d.level_price) + ' USDT');
+    if (finite(d.speed_z)) parts.push('Speed Z ' + num(d.speed_z));
+    if (finite(d.post_delta)) parts.push('Post Δ ' + num(d.post_delta, 5));
+    if (finite(d.marked_usd)) parts.push('Net mark ' + money(d.marked_usd));
+    if (finite(d.net_usd)) parts.push('Full exit ' + money(d.net_usd));
+    if (finite(d.target_usd)) parts.push('Target ' + money(d.target_usd));
+    if (finite(d.clip_price)) parts.push(d.clip_btc + ' BTC @ ' + money(d.clip_price));
+    if (finite(d.clip_pnl)) parts.push('Clip P&L ' + money(d.clip_pnl));
+    return parts.join('  |  ');
+  }
+
+  function targetWatch(market, spot, failed) {
+    const key = spot ? 'spot' : 'perp';
+    const name = spot ? 'Spot' : 'Perp';
+    const data = market?.two_day?.[key];
+    const empty = (note) => ({ title: '2D OR · ' + name, note, lines: [], signal: '' });
+    if (failed || !market?.[key + '_live']) return empty('Feed unavailable');
+    if (!data) return empty('Waiting for two complete opening ranges and continuous history');
+    const reached = (n) => n ? 'U' + n : '—';
+    const title = '2D OR · ' + name + ' · Prev ' + reached(data.previous) + ' / Today ' + reached(data.today);
+    if (!finite(data.high) || !finite(data.projection)) {
+      return { ...empty('No upside target reached on a 6m close'), title };
+    }
+    const live = market[key + '_stream'] && !market.demo;
+    const zone = (value, label, color) => {
+      const gap = (data.price / value - 1) * 10000;
+      const near = live && Math.abs(gap) <= 4 + 1e-9;
+      return { value, label, color, near, gap };
+    };
+    const same = Math.abs(data.high - data.projection) < 1e-8;
+    const lines = [
+      zone(data.high, (same ? 'High + projected' : 'High') +
+        (data.from_prior ? ' · Prev ' : ' · Today ') + reached(data.high_number), C.up),
+    ];
+    if (!same) lines.push(zone(data.projection, 'Projected · Today ' + reached(data.number), C.perp));
+    const hits = lines.filter((l) => l.near);
+    const signal = hits.length === 2 ? 'BOTH LEVELS' : hits.length ? (hits[0].gap > 0 ? 'JUST ABOVE' : 'AT LEVEL') : '';
+    const note = market.demo ? 'Demo' : !live ? 'Waiting for live trades' : signal || 'Watching ±4 bps';
+    return { title, lines, signal, note };
+  }
 
   function mergeMarket(old, data) {
     if (!data.tail) return data;
@@ -56,7 +139,7 @@
     const bars = old.bars
       .filter((bar) => bar.time < first)
       .concat(data.bars)
-      .slice(-2400);
+      .slice(-3000);
     return {
       ...data,
       bars,
@@ -152,6 +235,49 @@
     if (gap && t > gap.from) return null;
     const p = rows[low - 1];
     return p && t - p.time <= maxAge ? p : null;
+  }
+
+  const exitKeys = ['net_be', 'recovery'];
+  function liveExit(state, market, unavailable) {
+    const hedge = state?.hedge;
+    const quote = hedge?.shadow_exit;
+    if (
+      unavailable ||
+      !market?.authenticated ||
+      state?.instance_id !== market.instance_id ||
+      state?.connection?.account !== 'live' ||
+      state.connection.activity !== 'live' ||
+      hedge?.journal_status !== 'durable' ||
+      !hedge?.reconciled ||
+      !hedge.valuation_fresh ||
+      !(hedge.inventory < 0) ||
+      quote?.stale !== false ||
+      !(quote.exit_levels?.valid_until_ms > market.now * 1000)
+    )
+      return null;
+    return quote.exit_levels;
+  }
+
+  function pastExit(rows, time) {
+    const levels = asOf(rows, time)?.exit_levels;
+    return levels && levels.observed_ms <= time * 1000 && time * 1000 < levels.valid_until_ms ? levels : null;
+  }
+
+  function exitSegments(rows, key, until) {
+    const segments = [];
+    for (let i = 0; i < rows.length; i++) {
+      const levels = rows[i].exit_levels;
+      if (!finite(levels?.[key])) continue;
+      const next = rows[i + 1];
+      const start = levels.observed_ms / 1000;
+      const end = Math.min(
+        until,
+        levels.valid_until_ms / 1000,
+        next?.gap?.from ?? (next?.exit_levels ? next.exit_levels.observed_ms / 1000 : (next?.time ?? Infinity)),
+      );
+      if (end > start) segments.push({ start, end, value: levels[key], episode: levels.episode });
+    }
+    return segments;
   }
 
   function domain(values, pad = 0.1) {
@@ -260,10 +386,16 @@
   if (typeof document === 'undefined') {
     if (typeof module !== 'undefined')
       module.exports = {
+        mergeDecisions,
+        decisionText,
+        liveExit,
+        pastExit,
+        exitSegments,
         visibleFills,
         fillLabel,
         fillText,
         historyNotice,
+        targetWatch,
         mergeMarket,
         mergeHistory,
         asOf,
@@ -294,6 +426,7 @@
   let tf = [1, 3, 6, 15, 60].includes(prefs.tf) ? prefs.tf : 6;
   let span = [1800, 7200, 86400, 172800].includes(prefs.span) ? prefs.span : 7200;
   const layers = new Set(Array.isArray(prefs.layers) ? prefs.layers : defaults.layers);
+  if (prefs.twoDay !== false) layers.add('twoDay');
   for (const [id, key] of [
     ['z-kind', 'z'],
     ['metric-kind', 'metric'],
@@ -310,7 +443,7 @@
     try {
       localStorage.setItem(
         'hedge.layout.v1',
-        JSON.stringify({ tf, span, layers: [...layers], z: el('z-kind').value, metric: el('metric-kind').value }),
+        JSON.stringify({ tf, span, twoDay: layers.has('twoDay'), layers: [...layers], z: el('z-kind').value, metric: el('metric-kind').value }),
       );
     } catch {
       /* persistence is optional */
@@ -320,6 +453,9 @@
   let state = null,
     market = null,
     history = [],
+    decisions = [],
+    inView = [],
+    selected = null,
     hover = null,
     drag = null,
     range = null;
@@ -361,7 +497,12 @@
       const data = await r.json();
       if (seq !== generation || data.timeframe !== tf) return;
       if (state && state.instance_id !== data.instance_id) throw Error('waiting for desk restart');
-      if (market?.instance_id !== data.instance_id || !data.authenticated) history = [];
+      if (market?.instance_id !== data.instance_id || !data.authenticated) {
+        history = [];
+        decisions = [];
+        selected = null;
+      }
+      decisions = mergeDecisions(decisions, data);
       history = mergeHistory(history, data.history, data.now);
       const next = mergeMarket(market, data);
       if (!next) {
@@ -391,11 +532,14 @@
     const info = el('fill-details');
     info.hidden = true;
     text('fill-count', '');
+    el('exit-levels').hidden = true;
     const bars = market?.timeframe === tf ? market.bars : [];
     const panes = ['z', 'basis', 'comparison', 'portfolio'].filter(enabled);
+    el('decision-review').hidden = true;
+    const strip = enabled('shadow') ? 108 : 0;
     const paneH = 94;
     const mainH = between(Math.round(window.innerHeight * 0.41), 315, 620);
-    const height = mainH + paneH * panes.length + 28;
+    const height = mainH + strip + paneH * panes.length + 28;
     const graph = surface(canvas, height);
     const { ctx, w, label, line, series } = graph;
     const right = w - (w < 520 ? 68 : 84);
@@ -403,6 +547,18 @@
     const last = bars.at(-1);
     const live = market?.[market?.source + '_live'] && !failed;
     const source = market?.source === 'perp' ? 'Perpetual' : 'Spot';
+    const watch = targetWatch(market, enabled('spotRange') || market?.source === 'spot', failed || !last);
+    const panel = el('two-day');
+    panel.hidden = !enabled('twoDay');
+    panel.classList.toggle('confluence', watch.signal === 'BOTH LEVELS');
+    text('two-day-title', watch.title);
+    text('two-day-note', watch.note);
+    for (const [i, id] of ['two-day-high', 'two-day-projection'].entries()) {
+      const level = watch.lines[i];
+      el(id).hidden = !level;
+      el(id).classList.toggle('near', !!level?.near);
+      if (level) text(id, level.label + '  ' + num(level.value) + '  (' + (level.gap > 0 ? '+' : '') + num(level.gap, 1) + ' bp)');
+    }
     text('market-source', last ? (market.demo ? 'Demo · ' : 'Binance · ') + source : 'BTC · Binance');
     text('market-price', last ? num(last.close) : '—');
     el('market-price').style.color = !live ? C.axis : last?.close >= last?.open ? C.up : C.down;
@@ -478,6 +634,20 @@
         if (enabled(name.startsWith('OR') ? 'or' : 'targets')) priceValues.push(v);
       }
     }
+    const exits = exitKeys.filter(enabled);
+    const following = end === last.time;
+    const watched = following && enabled('twoDay') ? watch.lines : [];
+    if (enabled('fit')) for (const level of watched) priceValues.push(level.value);
+    const active = following ? liveExit(state, market, offline || failed) : null;
+    const traces = new Map();
+    for (const key of exits) {
+      const segments = exitSegments(account, key, Math.min(market.now, end + step));
+      traces.set(key, segments);
+      if (enabled('fit')) {
+        priceValues.push(active?.[key]);
+        for (const segment of segments) priceValues.push(segment.value);
+      }
+    }
     const [low, high] = domain(priceValues, 0.12);
     const y = (v) => mainH - 7 - ((v - low) / (high - low)) * (mainH - 18);
     const stride = Math.ceil(90 / dx);
@@ -493,6 +663,38 @@
       label(num(price, 0), right + 8, y(price));
     }
     const focus = hover?.time ?? Math.min(market.now, end + step - 1);
+    if (exits.length) {
+      const historical = !following || !!hover;
+      const chosen = historical ? pastExit(history, focus) : active;
+      el('exit-levels').hidden = false;
+      text('exit-source', 'THALEX ASK · ' + (historical ? 'HISTORY ' + stamp(focus) + ' TJ' : 'EST. FULL EXIT'));
+      let outside = false;
+      for (const key of exitKeys) {
+        const node = el('exit-' + key);
+        node.hidden = !enabled(key);
+        if (node.hidden) continue;
+        const value = chosen?.[key];
+        const arrow = finite(value) ? (value > high ? ' ↑' : value < low ? ' ↓' : '') : '';
+        outside ||= !!arrow;
+        const target =
+          key === 'recovery' && finite(chosen?.target_usd) ? ' (+' + money(chosen.target_usd) + ')' : '';
+        node.style.color = C[key];
+        text('exit-' + key, (key === 'net_be' ? 'Net BE ' : 'Recovery ') + money(value) + arrow + target);
+      }
+      let note = '';
+      if (!chosen)
+        note = historical
+          ? 'No valid estimate at cursor'
+          : offline || failed
+            ? 'Feed unavailable'
+            : state?.hedge?.inventory === 0
+              ? 'No open short'
+              : state?.hedge?.shadow_exit?.reasons?.[0] || 'Waiting for reconciled costs and depth';
+      else if (outside) note = 'Off scale · use Fit levels';
+      else if (enabled('recovery') && !finite(chosen.recovery))
+        note = finite(chosen.target_usd) ? 'No positive recovery price' : 'No observed net loss';
+      text('exit-note', note);
+    }
     const current = asOf(visible, focus, step - 0.001);
     text(
       'market-ohlc',
@@ -572,7 +774,48 @@
     if (enabled('sigma')) for (const key of ['upper', 'lower']) series(visible, key, center, y, '#a596efa0', step);
     for (const key of ['spot', 'perp']) if (enabled(key)) series(visible, key, center, y, C[key], step);
     for (const key of ['index', 'mark', 'entry']) if (enabled(key)) series(account, key, x, y, C[key], 75);
+    let labelY = -Infinity;
+    for (const [key, segments] of traces) {
+      let prior;
+      ctx.beginPath();
+      ctx.strokeStyle = C[key] + 'ad';
+      for (const segment of segments) {
+        const px = x(segment.start),
+          py = y(segment.value);
+        if (prior && prior.episode === segment.episode && prior.end === segment.start) ctx.lineTo(px, py);
+        else ctx.moveTo(px, py);
+        ctx.lineTo(x(segment.end), py);
+        prior = segment;
+      }
+      ctx.stroke();
+      if (!finite(active?.[key])) continue;
+      const value = active[key];
+      if (value < low || value > high) continue;
+      const py = y(value);
+      line(0, py, right, py, C[key], [7, 4]);
+      const title = (key === 'net_be' ? 'NET BE ' : 'REC ') + num(value);
+      const width = ctx.measureText(title).width + 10;
+      const top = between(Math.max(py, labelY + 17), 8, mainH - 8);
+      const left = top - labelY < 16 ? right - width - 4 : 3;
+      ctx.fillStyle = C[key];
+      ctx.fillRect(left, top - 8, width, 16);
+      label(title, left + 5, top, '#000');
+      labelY = top;
+    }
     const placed = [];
+    for (const [i, level] of watched.entries()) {
+      const { value, color } = level;
+      if (value < low || value > high) continue;
+      const py = y(value);
+      line(0, py, right, py, color, [4, 3]);
+      const title = i ? '2D PROJ' : watched.length === 1 ? '2D HIGH + PROJ' : '2D HIGH';
+      const width = ctx.measureText(title).width + 10;
+      const left = i ? right - width - 5 : 5;
+      ctx.fillStyle = level.near ? '#ffb331' : color;
+      ctx.fillRect(left, py - 8, width, 16);
+      label(title, left + 5, py, '#000');
+      placed.push([left + width, py]);
+    }
     for (const [key, v, stop, color] of levelLabels.sort(
       (a, b) => Number(b[0].startsWith('OR')) - Number(a[0].startsWith('OR')),
     )) {
@@ -621,8 +864,9 @@
       ctx.fillRect(right, y(last.close) - 10, w - right, 20);
       label(num(last.close), right + (w - right) / 2, y(last.close), '#000000', 'center');
     }
+    if (strip) paintDecisions(graph, mainH, right, start, end + step, x);
     panes.forEach((name, i) =>
-      paintPane(graph, name, mainH + i * paneH, paneH, right, visible, account, center, x, step, current, focus),
+      paintPane(graph, name, mainH + strip + i * paneH, paneH, right, visible, account, center, x, step, current, focus),
     );
     line(right, 0, right, bottom);
     if (hover && focus >= start && focus < end + step) {
@@ -640,6 +884,60 @@
       }
     }
   }
+
+  function paintDecisions({ ctx, label, line }, top, right, start, stop, x) {
+    el('decision-review').hidden = false;
+    inView = decisions.filter((d) => d.time_ms >= start * 1000 && d.time_ms < stop * 1000);
+    const lanes = {
+      Cover: [top + 9, C.up], Scalp: [top + 27, C.net_be], Defense: [top + 45, C.mark],
+      Review: [top + 63, C.entry], Hold: [top + 81, C.spot], Blocked: [top + 99, C.down],
+    };
+    for (const [name, [y, color]] of Object.entries(lanes)) {
+      line(0, y - 9, right, y - 9);
+      label(name, right + 5, y, color);
+    }
+    let nearest = 13;
+    for (const d of inView) {
+      const [y, color] = lanes[decisionKind(d)[0]];
+      const px = x(d.time_ms / 1000);
+      ctx.fillStyle = color;
+      ctx.fillRect(px - 2, y - 5, 4, 10);
+      if (hover?.source === 'main' && Math.abs(hover.y - y) < 9) {
+        const distance = Math.abs(hover.px - px);
+        if (distance < nearest) {
+          nearest = distance;
+          selected = d.revision;
+        }
+      }
+    }
+    let i = inView.findIndex((d) => d.revision === selected);
+    if (i < 0) {
+      selected = null;
+      i = inView.length - 1;
+    }
+    el('decision-prev').disabled = i <= 0;
+    el('decision-next').disabled = i >= inView.length - 1;
+    el('decision-last').disabled = selected === null;
+    const d = inView[i];
+    if (!d) {
+      text('decision-detail', market.authenticated ? 'No recorded changes in view' : 'Account unavailable');
+      return;
+    }
+    const [y] = lanes[decisionKind(d)[0]];
+    ctx.strokeStyle = C.text;
+    ctx.strokeRect(x(d.time_ms / 1000) - 4, y - 7, 8, 14);
+    text('decision-detail', (i + 1) + '/' + inView.length + ' · ' + decisionText(d));
+  }
+
+  function reviewDecision(offset) {
+    const i = selected === null ? inView.length - 1 : inView.findIndex((d) => d.revision === selected);
+    selected = offset ? inView[i + offset]?.revision ?? null : null;
+    hover = null;
+    draw();
+  }
+  el('decision-prev').onclick = () => reviewDecision(-1);
+  el('decision-next').onclick = () => reviewDecision(1);
+  el('decision-last').onclick = () => reviewDecision(0);
 
   function paintPane(g, name, top, h, right, bars, account, center, x, step, current, focus) {
     const { ctx, label, line, series } = g;
@@ -787,7 +1085,7 @@
   }
 
   function zoom(multiplier) {
-    count = between(Math.round(count * multiplier), 15, 2400);
+    count = between(Math.round(count * multiplier), 15, 3000);
     hover = null;
     draw();
   }

@@ -7,6 +7,7 @@ use hedger_core::portfolio::{Portfolio, PositionKind};
 use hedger_core::shadow_exit::{
     AskLevel, CloseEstimate, ShadowAdvisor, ShadowAssessment, ShadowEvidence,
 };
+use hedger_core::technical_exit::{ExitKind, TechnicalContext};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -40,6 +41,10 @@ pub(crate) struct ShadowRecord {
     pub(crate) mark_price_quote: Option<i64>,
     pub(crate) mark_age_ns: Option<u64>,
     pub(crate) net_delta: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) net_gamma: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) technical: Option<TechnicalContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) net_delta_valid_for_ns: Option<u64>,
     pub(crate) required_margin_quote: Option<i64>,
@@ -90,7 +95,8 @@ impl ShadowRecord {
                         FRESH_NS,
                     )
                     .and_then(|view| {
-                        let delta = view.greeks("BTC").delta?;
+                        let greeks = view.greeks("BTC");
+                        let delta = greeks.delta?;
                         let valid_for_ns = view
                             .positions
                             .iter()
@@ -103,7 +109,7 @@ impl ShadowRecord {
                                 let valid_for_ns = FRESH_NS.checked_sub(mark.source_age_ns?)?;
                                 mark.fresh.then_some(remaining.min(valid_for_ns))
                             })?;
-                        (valid_for_ns > 0).then_some((delta, valid_for_ns))
+                        (valid_for_ns > 0).then_some((delta, valid_for_ns, greeks.gamma))
                     })
             });
         Self {
@@ -120,8 +126,10 @@ impl ShadowRecord {
                 .as_ref()
                 .and_then(|ticker| ticker.mark.as_ref())
                 .and_then(|mark| mark.source_age_ns),
-            net_delta: net_delta.map(|(delta, _)| delta),
-            net_delta_valid_for_ns: net_delta.map(|(_, valid_for_ns)| valid_for_ns),
+            net_delta: net_delta.map(|(delta, _, _)| delta),
+            net_gamma: net_delta.and_then(|(_, _, gamma)| gamma),
+            technical: None,
+            net_delta_valid_for_ns: net_delta.map(|(_, valid_for_ns, _)| valid_for_ns),
             // Margin is conservatively quantized for diagnostic display only.
             // Values beyond the quote quantum remain unavailable rather than guessed.
             required_margin_quote: quote_micros(&snapshot.raw_account["required_margin"], true),
@@ -154,6 +162,40 @@ struct FundingBaseline {
     session_start_ns: u64,
     wall_ns: u64,
     total_attos: i128,
+}
+
+/// Estimated full-short best asks in Thalex USD. Never consumed by execution.
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct ExitLevels {
+    #[serde(serialize_with = "serialize_episode")]
+    episode: u64,
+    observed_ms: u64,
+    valid_until_ms: u64,
+    net_be: f64,
+    recovery: Option<f64>,
+    target_usd: Option<f64>,
+}
+
+fn serialize_episode<S: serde::Serializer>(id: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(id)
+}
+
+fn freshness(record: &ShadowRecord, assessment: &ShadowAssessment) -> u64 {
+    let account_age = assessment
+        .as_of_wall_ns
+        .saturating_sub(record.account_wall_ns);
+    let fresh_ns = FRESH_NS
+        .saturating_sub(account_age)
+        .min(FRESH_NS.saturating_sub(assessment.book_age_ns.unwrap_or(0)))
+        .min(FRESH_NS.saturating_sub(record.mark_age_ns.unwrap_or(FRESH_NS)))
+        .min(record.net_delta_valid_for_ns.unwrap_or(FRESH_NS));
+    record
+        .evidence
+        .funding
+        .portfolio_received_wall_ns
+        .map_or(fresh_ns, |wall| {
+            fresh_ns.min(FRESH_NS.saturating_sub(assessment.as_of_wall_ns.saturating_sub(wall)))
+        })
 }
 
 pub(crate) struct ShadowState {
@@ -298,7 +340,37 @@ impl ShadowState {
                 .map(|margin| margin.equity_quote),
         };
         self.revision = self.revision.saturating_add(1);
-        self.assessment = Some(self.advisor.observe(episode, &evidence, self.revision));
+        self.assessment = Some(self.advisor.observe_with_market(
+            episode,
+            &evidence,
+            self.revision,
+            record.technical.as_ref(),
+            record.net_gamma,
+        ));
+    }
+
+    pub(crate) fn assessment(&self) -> Option<&ShadowAssessment> {
+        self.assessment.as_ref()
+    }
+
+    pub(crate) fn exit_levels(&self) -> Option<ExitLevels> {
+        let record = self.record.as_ref()?;
+        let assessment = self.assessment.as_ref()?;
+        let tick = record.evidence.instrument.as_ref().ok()?.tick_quote_micros;
+        let ttl = freshness(record, assessment);
+        if ttl < 1_000_000 {
+            return None;
+        }
+        let usd = |amount: i64| amount as f64 / QUOTE_ATOMS_PER_UNIT as f64;
+        let price = |target| assessment.cover_ask_for_net(tick, target).map(usd);
+        Some(ExitLevels {
+            episode: assessment.episode_id?,
+            observed_ms: assessment.as_of_wall_ns.div_ceil(1_000_000),
+            valid_until_ms: assessment.as_of_wall_ns.checked_add(ttl)? / 1_000_000,
+            net_be: price(0)?,
+            recovery: assessment.recovery_target_quote.and_then(price),
+            target_usd: assessment.recovery_target_quote.map(usd),
+        })
     }
 
     pub(crate) fn view(&self) -> Value {
@@ -321,26 +393,37 @@ impl ShadowState {
         let proposal = assessment.proposal.as_ref().map(|proposal| json!({
             "id":format!("{}:{}",proposal.episode_id,proposal.revision),
             "quantity":base(proposal.quantity_base),"side":"buy","reduce_only":true,
-            "reason":"Observed net liquidation P&L crossed the recorded loss-recovery amount. Shadow observation only; execution checks remain blocked.",
+            "kind":proposal.kind,
+            "reason":match proposal.kind {
+                ExitKind::Recovery => "Recovery · Net marked P&L recovered the observed loss. The simulated clip is profitable after fees.",
+                ExitKind::GammaScalp => "Gamma scalp · Fast downside move reclaimed a level. The simulated clip is profitable after fees.",
+                ExitKind::Defensive => "Defensive · Bullish break held above a level. Simulate covering half at a loss to restore upside exposure.",
+            },
         }));
-        let account_age = assessment
-            .as_of_wall_ns
-            .saturating_sub(record.account_wall_ns);
-        let fresh_ns = FRESH_NS
-            .saturating_sub(account_age)
-            .min(FRESH_NS.saturating_sub(assessment.book_age_ns.unwrap_or(0)))
-            .min(FRESH_NS.saturating_sub(record.mark_age_ns.unwrap_or(FRESH_NS)))
-            .min(record.net_delta_valid_for_ns.unwrap_or(FRESH_NS));
-        let fresh_ns =
-            record
-                .evidence
-                .funding
-                .portfolio_received_wall_ns
-                .map_or(fresh_ns, |wall| {
-                    fresh_ns
-                        .min(FRESH_NS.saturating_sub(assessment.as_of_wall_ns.saturating_sub(wall)))
-                });
+        let mut fresh_ns = freshness(record, assessment);
+        if (assessment.rehedge.is_some()
+            || assessment
+                .proposal
+                .is_some_and(|p| p.kind != ExitKind::Recovery))
+            && let Some(market) = &record.technical
+        {
+            let until_ms = market.trade_ms.min(market.received_ms).saturating_add(5000);
+            fresh_ns = fresh_ns.min(
+                until_ms
+                    .saturating_mul(1_000_000)
+                    .saturating_sub(assessment.as_of_wall_ns),
+            );
+        }
         let mut reasons = labels(&assessment.reasons);
+        let book = record.evidence.book.as_ref().ok();
+        let displayed = book.and_then(|b| b.displayed_ask_nanos).map(base);
+        let outright = book
+            .and_then(|b| {
+                b.asks
+                    .iter()
+                    .try_fold(0_i64, |sum, ask| sum.checked_add(ask.quantity_base_nanos))
+            })
+            .map(base);
         if assessment.funding_quote.is_none() && assessment.episode_id.is_some() {
             reasons.push(self.funding_reason.into());
         }
@@ -371,6 +454,11 @@ impl ShadowState {
                 "basis":"conservative_venue_buyback_bound",
                 "status":if record.post_margin.is_some() { "pass" } else { "waiting" }});
         json!({
+            "exit_levels":self.exit_levels(),
+            "rehedge":assessment.rehedge,
+            "technical":record.technical,"net_gamma":record.net_gamma,
+            "displayed_ask_btc":displayed,"outright_ask_btc":outright,
+            "insufficient_whole_depth":assessment.insufficient_whole_depth,
             "status":assessment.status,"reasons":reasons,"execution_blockers":execution_blockers,
             "shadow_only":true,"orders_enabled":false,"basis":"observed_only","stale":false,
             "clip_quantity":base(assessment.clip_base),"max_slippage_bps":assessment.max_slippage_bps,
@@ -427,7 +515,9 @@ fn labels(value: &impl Serialize) -> Vec<String> {
             rows.iter()
                 .filter_map(Value::as_str)
                 .map(|text| match text {
-                    "insufficient_whole_depth" => "Available outright ask depth cannot cover the full short; clip quotes are shown separately.".into(),
+                    "insufficient_clip_depth" => {
+                        "Outright ask depth cannot cover the clip. Implied size is excluded.".into()
+                    }
                     _ => text.replace('_', " "),
                 })
                 .collect()
@@ -450,6 +540,13 @@ pub(crate) fn expire(view: &mut Value, reason: &str) {
     view["status"] = json!("blocked");
     view["reasons"] = json!([reason]);
     for name in [
+        "exit_levels",
+        "rehedge",
+        "technical",
+        "net_gamma",
+        "displayed_ask_btc",
+        "outright_ask_btc",
+        "insufficient_whole_depth",
         "net_pnl",
         "net_liquidation_pnl",
         "recovery_target",
@@ -542,6 +639,7 @@ mod tests {
             evidence: ExitEvidence {
                 as_of_wall_ns: Some(wall + 100_000_000),
                 book: Ok(ExitBook {
+                    displayed_ask_nanos: None,
                     asks: vec![ExitBookLevel {
                         price_quote_micros: mark * QUOTE_ATOMS_PER_UNIT,
                         quantity_base_nanos: BASE_ATOMS_PER_UNIT,
@@ -580,6 +678,8 @@ mod tests {
             mark_price_quote: Some(mark * QUOTE_ATOMS_PER_UNIT),
             mark_age_ns: Some(100_000_000),
             net_delta: Some(0.2),
+            net_gamma: None,
+            technical: None,
             net_delta_valid_for_ns: Some(FRESH_NS),
             required_margin_quote: Some(10_000 * QUOTE_ATOMS_PER_UNIT),
             available_margin_quote: Some(90_000 * QUOTE_ATOMS_PER_UNIT),
@@ -603,6 +703,13 @@ mod tests {
         shadow.update(&tracker, &scope(), Some(&record(30, -100_000_000, 100_440)));
         let below = shadow.view();
         assert_eq!(below["recovery_target"], 45.0);
+        // Fee bound is $5.10 after per-lot rounding at the higher fee index.
+        assert_eq!(below["exit_levels"]["net_be"], 99_939.0);
+        assert_eq!(below["exit_levels"]["recovery"], 99_489.0);
+        assert_eq!(below["exit_levels"]["target_usd"], 45.0);
+        let mut expired = below.clone();
+        age_quote(&mut expired, Some(ORIGIN + 50 * SECOND));
+        assert!(expired["exit_levels"].is_null());
         assert_eq!(below["funding"], 0.0);
         assert!(below["proposal"].is_null());
         tracker.apply(&position(40, -100_000_000, 99_000)).unwrap();
@@ -628,6 +735,7 @@ mod tests {
         tracker.apply(&position(30, -100_000_000, 100_440)).unwrap();
         shadow.update(&tracker, &scope(), Some(&record(30, -100_000_000, 100_440)));
         assert!(shadow.view()["funding"].is_null());
+        assert!(shadow.exit_levels().is_none());
         assert!(shadow.view()["proposal"].is_null());
         let mut tracker = ObservedEpisode::new(scope());
         let mut shadow = ShadowState::default();

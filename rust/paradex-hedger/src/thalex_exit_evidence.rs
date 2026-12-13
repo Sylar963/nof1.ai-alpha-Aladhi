@@ -63,6 +63,9 @@ pub(crate) struct ExitEvidence {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExitBook {
     pub(crate) asks: Vec<ExitBookLevel>,
+    /// Sum of displayed ask sizes including implied liquidity, for diagnostics only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) displayed_ask_nanos: Option<i64>,
     pub(crate) best_bid_quote_micros: i64,
     pub(crate) best_ask_quote_micros: i64,
     pub(crate) source_wall_ns: u64,
@@ -242,8 +245,8 @@ pub(crate) fn normalize_book(
     let age_ns = as_of_wall_ns
         .and_then(|wall| wall.checked_sub(source_wall_ns))
         .ok_or(ExitEvidenceReason::BookTimestampInvalid)?;
-    let bids = book_levels(&book.value["bids"], false, instrument)?;
-    let mut asks = book_levels(&book.value["asks"], true, instrument)?;
+    let (bids, _) = book_levels(&book.value["bids"], false, instrument)?;
+    let (mut asks, displayed_ask_nanos) = book_levels(&book.value["asks"], true, instrument)?;
     let best_bid_quote_micros = bids
         .first()
         .ok_or(ExitEvidenceReason::BookEmpty)?
@@ -258,6 +261,7 @@ pub(crate) fn normalize_book(
     asks.retain(|level| level.quantity_base_nanos > 0);
     Ok(ExitBook {
         asks,
+        displayed_ask_nanos,
         best_bid_quote_micros,
         best_ask_quote_micros,
         source_wall_ns,
@@ -271,7 +275,8 @@ fn book_levels(
     side: &Value,
     ascending_price: bool,
     instrument: Option<&ExitInstrument>,
-) -> Result<Vec<ExitBookLevel>, ExitEvidenceReason> {
+) -> Result<(Vec<ExitBookLevel>, Option<i64>), ExitEvidenceReason> {
+    let mut displayed = Some(0_i64);
     let malformed = ExitEvidenceReason::BookMalformed;
     let rows = side
         .as_array()
@@ -285,6 +290,7 @@ fn book_levels(
         };
         let price_quote_micros = positive_atoms(price, QUOTE_PLACES).ok_or(malformed)?;
         let total = positive_atoms(total, BASE_PLACES).ok_or(malformed)?;
+        displayed = displayed.and_then(|sum| sum.checked_add(total));
         let quantity_base_nanos = atoms(outright, BASE_PLACES)
             .filter(|outright| (0..=total).contains(outright))
             .ok_or(malformed)?;
@@ -306,7 +312,7 @@ fn book_levels(
         });
         previous_price = Some(price_quote_micros);
     }
-    Ok(levels)
+    Ok((levels, displayed))
 }
 
 fn positive_atoms(value: &Value, places: i32) -> Option<i64> {
@@ -791,6 +797,7 @@ mod tests {
         ));
         let book = normalize_snapshot(&snapshot).book.unwrap();
         assert_eq!(book.age_ns, 3 * SECOND);
+        assert_eq!(book.displayed_ask_nanos, Some(70_000_000));
         assert_eq!(book.best_ask_quote_micros, 101_000_000);
         assert_eq!(
             book.asks,

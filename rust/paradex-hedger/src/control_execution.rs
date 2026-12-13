@@ -141,8 +141,35 @@ mod unix {
 
     const MAX_RECEIPT_BYTES: u64 = 256 * 1024;
     const COVER_BASE_NANOS: i64 = 10_000_000;
-    const NO_SHORT: &str =
-        "testnet cover requires an existing BTC perpetual short of at least 0.01 BTC";
+    use crate::testnet_cover::Preflight;
+    use crate::thalex_account::ThalexPrivateError;
+
+    fn preflight_reply(error: &(dyn std::error::Error + 'static)) -> ExecutionReply {
+        if let Some(reason) = error.downcast_ref::<Preflight>() {
+            return ExecutionReply::new("not_sent", format!("No order sent. {reason}"));
+        }
+        // Private RPC errors carry static method names and numeric codes. Never
+        // forward response bodies, credential details or filesystem paths.
+        let reason = match error.downcast_ref::<ThalexPrivateError>() {
+            Some(
+                e @ (ThalexPrivateError::Timeout(_)
+                | ThalexPrivateError::Transport
+                | ThalexPrivateError::Protocol(_)
+                | ThalexPrivateError::Rejected(_, _)
+                | ThalexPrivateError::AccountMismatch
+                | ThalexPrivateError::Clock),
+            ) => format!("{e}."),
+            Some(ThalexPrivateError::Output(_) | ThalexPrivateError::Serialize) => {
+                "The desk could not save the private order receipt.".into()
+            }
+            Some(_) => "The desk could not prepare the authenticated testnet connection.".into(),
+            None if error.is::<io::Error>() => {
+                "The desk could not initialize local cover resources.".into()
+            }
+            None => "The testnet cover could not complete its preflight checks.".into(),
+        };
+        ExecutionReply::new("failed", format!("No order sent. {reason}"))
+    }
 
     pub(super) fn execute_with(
         receipts_dir: &Path,
@@ -169,14 +196,11 @@ mod unix {
         match read_existing_receipt(&receipt) {
             Ok(Some(reply)) => reply,
             Ok(None) => match result {
-                Err(error) if error.to_string() == NO_SHORT => ExecutionReply::new(
-                    "not_sent",
-                    "No order sent. This cover requires a BTC perpetual short of at least 0.01 BTC.",
-                ),
-                Err(_) => ExecutionReply::new(
-                    "failed",
-                    "No order sent. The testnet cover could not complete its preflight checks.",
-                ),
+                Err(error) => {
+                    let reply = preflight_reply(error.as_ref());
+                    eprintln!("Testnet cover preflight failed. {}", reply.message);
+                    reply
+                }
                 Ok(()) => unknown(),
             },
             Err(_) => unknown(),
@@ -716,10 +740,22 @@ mod unix {
         #[test]
         fn missing_receipt_reports_redacted_preflight_errors() {
             let temp = TempDirectory::new();
-            let flat = temp.execute(ID, |_| Err(NO_SHORT.into()));
+            let flat = temp.execute(ID, |_| Err(Preflight::Short.into()));
             assert_eq!(flat.status, "not_sent");
             assert!(flat.message.contains("at least 0.01 BTC"));
 
+            let thin = temp.execute(ID, |_| Err(Preflight::Depth { available: 0.0078 }.into()));
+            assert_eq!(thin.status, "not_sent");
+            assert!(thin.message.contains("0.0078 BTC"));
+            let timeout = temp.execute(ID, |_| {
+                Err(ThalexPrivateError::Timeout("public/book").into())
+            });
+            assert!(timeout.message.contains("public/book timed out"));
+            let write = temp.execute(ID, |_| {
+                Err(ThalexPrivateError::Output(io::Error::other("/secret")).into())
+            });
+            assert!(write.message.contains("receipt"));
+            assert!(!write.message.contains("/secret"));
             let failed = temp.execute(ID, |_| Err("/private/path/private-key.pem".into()));
             assert_eq!(failed.status, "failed");
             assert!(!failed.message.contains("/private"));

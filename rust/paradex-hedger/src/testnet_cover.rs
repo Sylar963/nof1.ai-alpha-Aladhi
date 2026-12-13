@@ -5,7 +5,9 @@ use crate::thalex_account::{
     ThalexCredentials, ThalexPrivateError, ThalexRpcObservation, decode_rpc_result,
     write_private_output,
 };
-use crate::thalex_exit_evidence::{ExitBook, normalize_book, normalize_instrument};
+use crate::thalex_exit_evidence::{
+    ExitBook, ExitEvidenceReason, normalize_book, normalize_instrument,
+};
 use crate::thalex_profit::atoms;
 use crate::thalex_public::{MARKET, URL};
 use futures_util::{SinkExt, StreamExt};
@@ -43,6 +45,35 @@ const BREAKDOWN: &str = "private/account_breakdown";
 const OPEN_ORDERS: &str = "private/open_orders";
 const CONDITIONAL_ORDERS: &str = "private/open_conditional_orders";
 const IOC: &str = "immediate_or_cancel";
+
+/// Only these local, typed reasons may be displayed without a receipt.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Preflight {
+    #[error("This cover requires an existing BTC perpetual short of at least 0.01 BTC.")]
+    Short,
+    #[error("An active or conditional order can change the BTC perpetual position.")]
+    Pending,
+    #[error("The BTC perpetual instrument parameters are missing or invalid.")]
+    Instrument,
+    #[error("The venue minimum or lot increment does not allow a 0.01 BTC cover.")]
+    Size,
+    #[error("The BTC perpetual position does not match the venue lot increment.")]
+    Position,
+    #[error(
+        "The BTC perpetual order book timestamp is missing, invalid or ahead of the local clock."
+    )]
+    BookTime,
+    #[error("The BTC perpetual order book is empty on at least one side.")]
+    Empty,
+    #[error("The BTC perpetual order book is missing or malformed.")]
+    Book,
+    #[error("Only {available} BTC of outright ask depth was available for the 0.01 BTC cover.")]
+    Depth { available: f64 },
+    #[error("The estimated sweep exceeds the {MAX_IMPACT_BPS} bps impact limit.")]
+    Impact,
+    #[error("The desk could not generate an order identifier.")]
+    Identifier,
+}
 
 pub(crate) fn run(args: impl Iterator<Item = OsString>) -> crate::Result<()> {
     let (env_file, output) = parse_args(args)?;
@@ -298,7 +329,7 @@ fn check_pending(value: &Value, account: &AccountKey, method: &'static str) -> c
     {
         verify_scope(row, account)?;
         if order_targets_perpetual(row, method)? {
-            return Err("an active order can change this account's BTC perpetual position".into());
+            return Err(Preflight::Pending.into());
         }
     }
     Ok(())
@@ -312,12 +343,15 @@ fn worst_swept_ask(book: &ExitBook) -> crate::Result<i64> {
             let reference = i128::from(book.best_ask_quote_micros);
             let worst = i128::from(ask.price_quote_micros);
             if (worst - reference) * 10_000 > reference * i128::from(MAX_IMPACT_BPS) {
-                return Err("observed BTC perpetual sweep exceeds the 22 bps preflight cap".into());
+                return Err(Preflight::Impact.into());
             }
             return Ok(ask.price_quote_micros);
         }
     }
-    Err("BTC perpetual book lacks 0.01 BTC of outright ask depth".into())
+    Err(Preflight::Depth {
+        available: (AMOUNT_BASE_NANOS - remaining) as f64 / 1_000_000_000.0,
+    }
+    .into())
 }
 
 fn order_params(client_order_id: u64, label: &str) -> Value {
@@ -338,7 +372,7 @@ fn new_client_order_id() -> crate::Result<u64> {
     let mut bytes = [0; 8];
     SystemRandom::new()
         .fill(&mut bytes)
-        .map_err(|_| "could not generate a client order id")?;
+        .map_err(|_| Preflight::Identifier)?;
     Ok(u64::from_ne_bytes(bytes) & ((1 << 53) - 1))
 }
 
@@ -374,32 +408,36 @@ async fn cover(
     let before = session.read(BREAKDOWN, json!({})).await?;
     let before_position = position(&before.rpc.value, account)?;
     if before_position > -AMOUNT_BASE_NANOS {
-        return Err(
-            "testnet cover requires an existing BTC perpetual short of at least 0.01 BTC".into(),
-        );
+        return Err(Preflight::Short.into());
     }
     let instrument = session
         .read("public/instrument", json!({"instrument_name": MARKET}))
         .await?;
-    let instrument = normalize_instrument(Some(&instrument.rpc))
-        .map_err(|_| "missing or invalid BTC perpetual instrument parameters")?;
+    let instrument =
+        normalize_instrument(Some(&instrument.rpc)).map_err(|_| Preflight::Instrument)?;
     if AMOUNT_BASE_NANOS < instrument.min_base_nanos
         || AMOUNT_BASE_NANOS % instrument.lot_base_nanos != 0
     {
-        return Err("0.01 BTC fails the venue's minimum amount or lot increment".into());
+        return Err(Preflight::Size.into());
     }
     let conditional = session.read(CONDITIONAL_ORDERS, json!({})).await?;
     check_pending(&conditional.rpc.value, account, CONDITIONAL_ORDERS)?;
     let pending = session.read(OPEN_ORDERS, json!({})).await?;
     check_pending(&pending.rpc.value, account, OPEN_ORDERS)?;
     if before_position % instrument.lot_base_nanos != 0 {
-        return Err("BTC perpetual position fails the venue lot increment".into());
+        return Err(Preflight::Position.into());
     }
     let book = session
         .read("public/book", json!({"instrument_name": MARKET}))
         .await?;
-    let book = normalize_book(Some(&book.rpc), Some(wall_ns()?), Some(&instrument))
-        .map_err(|_| "missing or invalid BTC perpetual book evidence")?;
+    let book =
+        normalize_book(Some(&book.rpc), Some(wall_ns()?), Some(&instrument)).map_err(|reason| {
+            match reason {
+                ExitEvidenceReason::BookEmpty => Preflight::Empty,
+                ExitEvidenceReason::BookTimestampInvalid => Preflight::BookTime,
+                _ => Preflight::Book,
+            }
+        })?;
     let worst_ask = worst_swept_ask(&book)?;
 
     let client_order_id = new_client_order_id()?;
@@ -887,6 +925,7 @@ mod tests {
         Flat,
         PendingRoll,
         ExcessImpact,
+        ThinBook,
         StaleBook,
         PartialFill,
         WrongAckId,
@@ -962,7 +1001,7 @@ mod tests {
                         json!({
                             "time": time_json(source),
                             "bids": [[99.99, 0.02, 0.02]],
-                            "asks": [[100.0, 0.02, 0.004], [worst, 0.02, 0.006]],
+                            "asks": if scenario==Scenario::ThinBook {json!([[100.0,0.02,0.005]])} else {json!([[100.0, 0.02, 0.004], [worst, 0.02, 0.006]])},
                         })
                     }
                     INSERT => {
@@ -1119,6 +1158,18 @@ mod tests {
         );
         assert_eq!(methods, [BREAKDOWN]);
         assert!(!receipt.0.exists());
+    }
+
+    #[tokio::test]
+    async fn insufficient_depth_identifies_available_outright_quantity_before_intent() {
+        let receipt = TempReceipt::new();
+        let (outcome, methods) = run_mock(Scenario::ThinBook, &receipt).await;
+        let error = outcome.unwrap_err();
+        assert!(
+            matches!(error.downcast_ref::<Preflight>(),Some(Preflight::Depth{available}) if *available==0.005)
+        );
+        assert!(!receipt.0.exists());
+        assert!(methods.iter().all(|method| method != INSERT));
     }
 
     #[tokio::test]

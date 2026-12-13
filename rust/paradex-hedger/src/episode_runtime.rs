@@ -54,7 +54,7 @@ enum Command {
     },
     Batch(Batch),
     Gap,
-    Snapshot(Box<ThalexSnapshot>),
+    Snapshot(Box<ThalexSnapshot>, Option<crate::chart_feed::PerpSample>),
     Trade {
         account: AccountKey,
         row: Value,
@@ -65,6 +65,7 @@ enum Command {
 #[derive(Clone)]
 pub(crate) struct EpisodeSink {
     sender: SyncSender<Queued>,
+    feed: Arc<std::sync::Mutex<crate::chart_feed::Feed>>,
     sequence: Arc<AtomicU64>,
     failed: Arc<AtomicBool>,
 }
@@ -126,7 +127,12 @@ impl EpisodeSink {
     }
 
     pub(crate) fn snapshot(&self, snapshot: Box<ThalexSnapshot>) -> Result<u64, &'static str> {
-        self.send(Command::Snapshot(snapshot))
+        let sample = self
+            .feed
+            .try_lock()
+            .ok()
+            .and_then(|feed| feed.perp_sample());
+        self.send(Command::Snapshot(snapshot, sample))
     }
 }
 
@@ -141,6 +147,7 @@ pub(crate) fn start(
         ShadowConfig::default(),
         DeskCovers::default(),
         History::default(),
+        Default::default(),
         publish,
     )
 }
@@ -150,6 +157,7 @@ pub(crate) fn start_with_config(
     config: ShadowConfig,
     covers: DeskCovers,
     history: History,
+    feed: Arc<std::sync::Mutex<crate::chart_feed::Feed>>,
     mut publish: impl FnMut(Option<AccountKey>, Value) + Send + 'static,
 ) -> std::io::Result<(EpisodeSink, JoinHandle<()>)> {
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
@@ -190,6 +198,7 @@ pub(crate) fn start_with_config(
         })?;
     Ok((
         EpisodeSink {
+            feed,
             sender,
             failed,
             sequence: Arc::new(AtomicU64::new(0)),
@@ -251,7 +260,7 @@ fn run(
                 batch.into_iter().collect()
             }
             Command::Batch(batch) => vec![batch],
-            Command::Snapshot(snapshot) => {
+            Command::Snapshot(snapshot, sample) => {
                 state.validate_account(&snapshot.observation.account)?;
                 let native = crate::thalex_reconcile::reconcile(&snapshot).ok();
                 let rebuild = native
@@ -276,7 +285,10 @@ fn run(
                 if native.is_none() {
                     guard_history_order(&mut events, state.tracker.as_ref());
                 }
-                let shadow = ShadowRecord::from_snapshot(&snapshot, config);
+                let mut shadow = ShadowRecord::from_snapshot(&snapshot, config);
+                shadow.technical = sample.and_then(|sample| {
+                    crate::chart_stats::exit_context(&sample, shadow.evidence.as_of_wall_ns?)
+                });
                 events
                     .chunks(BATCH_EVENTS)
                     .enumerate()
@@ -495,7 +507,12 @@ impl Replay {
             history.interruption(reason);
         }
         if let Some(record) = batch.shadow.as_ref() {
-            history.record(&batch.scope.account, record, marked_pnl(view.as_ref()));
+            history.record(
+                &batch.scope.account,
+                record,
+                marked_pnl(view.as_ref()),
+                &self.shadow,
+            );
         }
         Ok(())
     }
@@ -1256,6 +1273,7 @@ mod tests {
             ShadowConfig::default(),
             covers.clone(),
             History::default(),
+            Default::default(),
             move |_, value| {
                 let _ = tx.send(value);
             },

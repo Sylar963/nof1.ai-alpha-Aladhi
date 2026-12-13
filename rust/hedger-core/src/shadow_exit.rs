@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::hedge_episode::{EpisodeStatus, ObservedEpisode};
 use crate::hedge_policy::BASE_ATOMS_PER_UNIT;
 use crate::hedge_profit::ProfitScope;
+use crate::technical_exit::{Breakout, ExitKind, RehedgeAlert, TechnicalContext};
 
 /// Maximum age of an account or book observation used by the advisor.
 pub const MAX_EVIDENCE_AGE_NS: u64 = 15 * crate::NS;
@@ -90,7 +91,7 @@ pub enum ShadowStatus {
     Blocked,
     /// No verified negative marked observation has supplied a recovery target.
     AwaitingLoss,
-    /// The validated liquidation estimate is below the observed recovery target.
+    /// The observed net mark is below the observed recovery target.
     BelowTarget,
     /// A new below-to-above crossing is needed.
     AwaitingFreshCrossing,
@@ -200,6 +201,8 @@ pub struct CloseEstimate {
 /// The episode and evidence at which a sampled shadow crossing was observed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct ObservedShadowProposal {
+    /// Which simulated rule fired.
+    pub kind: ExitKind,
     /// Identifier of the observed short episode.
     pub episode_id: u64,
     /// Assessment revision that recorded the crossing.
@@ -209,9 +212,9 @@ pub struct ObservedShadowProposal {
     /// Exact base-atom quantity used for the hypothetical cover.
     pub quantity_base: i64,
     /// Positive magnitude of the observed worst marked net PnL.
-    pub recovery_target_quote: i64,
-    /// Estimated whole-episode liquidation PnL at the crossing, in quote atoms.
-    pub net_liquidation_quote: i64,
+    pub recovery_target_quote: Option<i64>,
+    /// Marked episode PnL after fees and attributed funding at the crossing.
+    pub net_pnl_quote: i64,
 }
 
 /// An observed-only assessment and optional sampled proposal for display.
@@ -287,15 +290,79 @@ pub struct ShadowAssessment {
     pub projected_available_margin_quote: Option<i64>,
     /// Hypothetical clip's projected margin equity in quote atoms, when supplied.
     pub projected_margin_equity_quote: Option<i64>,
+    /// Insufficient full depth affects the liquidation estimate only.
+    pub insufficient_whole_depth: bool,
     /// Sweep estimate for the full current observed short.
     pub whole_close: Option<CloseEstimate>,
     /// Sweep estimate for the exact hypothetical clip.
     pub clip: Option<CloseEstimate>,
     /// A new proposal recorded by this revision, if any.
     pub proposal: Option<ObservedShadowProposal>,
+    /// Optional manual-entry alert after an observed reduction.
+    pub rehedge: Option<RehedgeAlert>,
 }
 
 impl ShadowAssessment {
+    /// Highest tick-aligned best ask for a simulated full buyback earning at
+    /// least `target_quote`. Shift all consumed asks equally, keeping the observed
+    /// quantities and fee index fixed. This is a chart estimate, never an order.
+    #[must_use]
+    pub fn cover_ask_for_net(&self, tick_quote: i64, target_quote: i64) -> Option<i64> {
+        let whole = self.whole_close?;
+        let best = self.best_ask_price_quote?;
+        let quantity = whole.quantity_base;
+        let step = self.lot_step_base?;
+        if tick_quote <= 0
+            || target_quote < 0
+            || best <= 0
+            || best % tick_quote != 0
+            || step <= 0
+            || quantity <= 0
+            || quantity % step != 0
+            || quantity < self.min_order_base?
+            || whole.remaining_short_base != 0
+            || whole.worst_price_quote < best
+            || self.net_pnl_quote.is_none()
+        {
+            return None;
+        }
+
+        // The full-close result already includes FIFO realization, actual fees,
+        // funding and sweep impact. Replace ONLY the hypothetical exit fee.
+        let before_fee =
+            i128::from(self.net_liquidation_quote?) + i128::from(whole.taker_fee_quote?);
+        let model = FeeModel {
+            rate_ppb: self.taker_fee_ppb?,
+            basis_price_quote: self.fee_basis_price_quote?,
+            minimum_quote: self.minimum_fee_quote?,
+            quantum_quote: self.fee_quantum_quote?,
+            lot_step_base: step,
+        };
+        let tick = i128::from(tick_quote);
+        let base = i128::from(BASE_ATOMS_PER_UNIT);
+        let q = i128::from(quantity);
+        let goal = i128::from(target_quote);
+        let worst_offset = whole.worst_price_quote - best;
+        // Ignoring exit fees gives a safe upper bound. Fee steps are monotone.
+        let upper = i128::from(best) + ((before_fee - goal) * base).div_euclid(q);
+        let mut high = upper.min(i128::from(i64::MAX - worst_offset)) / tick;
+        let mut low = 0;
+        while low < high {
+            let mid = (low + high + 1) / 2;
+            let ask = mid * tick;
+            let worst = i64::try_from(ask).ok()?.checked_add(worst_offset)?;
+            let fee = model.fee_for(quantity, worst)?;
+            // Round the change in proceeds down, even when the shift is negative.
+            let change = ((i128::from(best) - ask) * q).div_euclid(base);
+            if before_fee + change - i128::from(fee) >= goal {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        i64::try_from(low * tick).ok().filter(|&v| v > 0)
+    }
+
     fn new(as_of_wall_ns: u64, revision: u64, clip_base: i64, max_slippage_bps: u32) -> Self {
         Self {
             revision,
@@ -337,9 +404,11 @@ impl ShadowAssessment {
             projected_required_margin_quote: None,
             projected_available_margin_quote: None,
             projected_margin_equity_quote: None,
+            insufficient_whole_depth: false,
             whole_close: None,
             clip: None,
             proposal: None,
+            rehedge: None,
         }
     }
 
@@ -395,6 +464,8 @@ impl ShadowAssessment {
 }
 
 struct EpisodeCrossing {
+    breakout: Option<Breakout>,
+    last_short: i64,
     id: u64,
     fill_count: usize,
     worst_net_quote: Option<i64>,
@@ -431,7 +502,7 @@ impl ShadowAdvisor {
         }
     }
 
-    /// Advance one observed assessment and record a new crossing at most once per episode.
+    /// Assess recovery alone, at most once per unchanged fill history.
     ///
     /// Call this when new observations arrive. Readers can display the result
     /// without advancing the advisor.
@@ -441,6 +512,19 @@ impl ShadowAdvisor {
         episode: &ObservedEpisode,
         evidence: &ShadowEvidence,
         revision: u64,
+    ) -> ShadowAssessment {
+        self.observe_with_market(episode, evidence, revision, None, None)
+    }
+
+    /// Evaluate all three rules against the same cost and position evidence.
+    #[must_use]
+    pub fn observe_with_market(
+        &mut self,
+        episode: &ObservedEpisode,
+        evidence: &ShadowEvidence,
+        revision: u64,
+        market: Option<&TechnicalContext>,
+        gamma: Option<f64>,
     ) -> ShadowAssessment {
         let mut assessment = ShadowAssessment::new(
             evidence.as_of_wall_ns,
@@ -493,6 +577,8 @@ impl ShadowAdvisor {
             .is_none_or(|state| state.id != active.id)
         {
             self.episode = Some(EpisodeCrossing {
+                breakout: None,
+                last_short: active.short_base,
                 id: active.id,
                 fill_count: active.fill_count,
                 worst_net_quote: None,
@@ -525,7 +611,12 @@ impl ShadowAdvisor {
         }
 
         if state.fill_count != active.fill_count {
+            if active.short_base >= state.last_short {
+                state.breakout = None;
+            }
+            state.last_short = active.short_base;
             state.fill_count = active.fill_count;
+            state.proposed = false;
             state.below_target_book_ns = None;
         }
         let Some(snapshot) = episode.latest_snapshot().filter(|snapshot| {
@@ -584,7 +675,21 @@ impl ShadowAdvisor {
             }
         }
 
-        let clip = eligible_clip(self.clip_base, active.short_base, evidence);
+        let setup = market.and_then(|market| {
+            gamma.filter(|v| v.is_finite() && *v > 0.0)?;
+            assessment
+                .current_net_delta
+                .filter(|delta| delta.is_finite())?;
+            market.signal(evidence.as_of_wall_ns, episode.latest_fill_ns())
+        });
+        let defensive = !state.proposed
+            && setup == Some(ExitKind::Defensive)
+            && assessment.net_pnl_quote.is_some_and(|net| net < 0);
+        if defensive && let Some(step) = evidence.lot_step_base.filter(|step| *step > 0) {
+            // Round down so half an odd number of lots never exceeds 50%.
+            assessment.clip_base = active.short_base / step / 2 * step;
+        }
+        let clip = eligible_clip(assessment.clip_base, active.short_base, evidence);
         if let Err(reason) = clip {
             assessment.reasons.push(reason);
         }
@@ -602,7 +707,45 @@ impl ShadowAdvisor {
             Ok(_) => assessment.reasons.push(ShadowReason::AwaitingPostFillBook),
             Err(reason) => assessment.reasons.push(reason),
         }
-        state.assess_crossing(&mut assessment);
+        let technical = setup.filter(|kind| {
+            assessment.clip.is_some_and(|clip| {
+                clip.post_cover_net_delta.is_some_and(f64::is_finite)
+                    && clip
+                        .pnl_after_taker_fee_quote
+                        .is_some_and(|pnl| match kind {
+                            ExitKind::GammaScalp => pnl > 0,
+                            ExitKind::Defensive => defensive && pnl < 0,
+                            ExitKind::Recovery => false,
+                        })
+            })
+        });
+        state.assess_crossing(&mut assessment, technical);
+        if let Some(proposal) = assessment.proposal {
+            state.breakout = market
+                .filter(|_| proposal.kind == ExitKind::Defensive)
+                .map(|m| Breakout {
+                    inventory: active.short_base,
+                    session: m.session,
+                    level: m.level_price,
+                    higher: m.higher_target,
+                });
+        } else if let (Some(watch), Some(market), Some(delta)) =
+            (&state.breakout, market, assessment.current_net_delta)
+            && !state.proposed
+            && assessment.reasons.is_empty()
+            && gamma.is_some_and(|g| g.is_finite() && g > 0.)
+        {
+            assessment.rehedge = watch.review(
+                market,
+                evidence.as_of_wall_ns,
+                episode.latest_fill_ns(),
+                active.short_base,
+                delta,
+            );
+            if assessment.rehedge.is_some() {
+                state.breakout = None;
+            }
+        }
         assessment
     }
 }
@@ -616,8 +759,21 @@ impl EpisodeCrossing {
             .map(|worst| -worst);
     }
 
-    fn assess_crossing(&mut self, assessment: &mut ShadowAssessment) {
+    fn assess_crossing(&mut self, assessment: &mut ShadowAssessment, technical: Option<ExitKind>) {
         if !assessment.reasons.is_empty() {
+            // A valid mark can cross while the clip is too expensive. Keep the
+            // prior arm only while still recovered and waiting for a better book.
+            if assessment.reasons == [ShadowReason::ClipSlippageExceeded]
+                && let (Some(mark), Some(target), Some(_)) = (
+                    assessment.net_pnl_quote,
+                    assessment.recovery_target_quote,
+                    self.below_target_book_ns,
+                )
+                && mark >= target
+            {
+                self.below_target_book_ns = Some(self.last_book_ns);
+                return;
+            }
             self.below_target_book_ns = None;
             return;
         }
@@ -625,38 +781,48 @@ impl EpisodeCrossing {
             assessment.status = ShadowStatus::AlreadyProposed;
             return;
         }
-        let Some(target) = assessment.recovery_target_quote else {
-            self.below_target_book_ns = None;
-            assessment.status = ShadowStatus::AwaitingLoss;
-            return;
-        };
-        let (Some(net), Some(clip)) = (assessment.net_liquidation_quote, assessment.clip) else {
+        let (Some(net), Some(clip)) = (assessment.net_pnl_quote, assessment.clip) else {
             self.below_target_book_ns = None;
             return;
         };
-        if net < target {
-            self.below_target_book_ns = Some(self.last_book_ns);
-            assessment.status = ShadowStatus::BelowTarget;
-        } else if self
-            .below_target_book_ns
-            .is_none_or(|below| self.last_book_ns <= below)
-        {
-            assessment.status = ShadowStatus::AwaitingFreshCrossing;
-        } else if clip.pnl_after_taker_fee_quote.is_some_and(|pnl| pnl <= 0) {
-            self.below_target_book_ns = None;
-            assessment.reasons.push(ShadowReason::UnprofitableClip);
+        let target = assessment.recovery_target_quote;
+        let recovered = target.is_some_and(|threshold| net >= threshold);
+        let crossing = recovered
+            && self
+                .below_target_book_ns
+                .is_some_and(|below| self.last_book_ns > below);
+        let profitable = clip.pnl_after_taker_fee_quote.is_some_and(|pnl| pnl > 0);
+        // A single buyback can satisfy multiple rules. Prefer recovery, and
+        // reserve a loss-making clip exclusively for defensive risk reduction.
+        let kind = if crossing && profitable {
+            Some(ExitKind::Recovery)
         } else {
+            technical.filter(|kind| *kind == ExitKind::Defensive || !recovered)
+        };
+        if let Some(kind) = kind {
             self.below_target_book_ns = None;
             self.proposed = true;
             assessment.status = ShadowStatus::Proposed;
             assessment.proposal = Some(ObservedShadowProposal {
+                kind,
                 episode_id: self.id,
                 revision: assessment.revision,
                 observed_wall_ns: assessment.as_of_wall_ns,
                 quantity_base: clip.quantity_base,
                 recovery_target_quote: target,
-                net_liquidation_quote: net,
+                net_pnl_quote: net,
             });
+        } else if target.is_none() {
+            self.below_target_book_ns = None;
+            assessment.status = ShadowStatus::AwaitingLoss;
+        } else if !recovered {
+            self.below_target_book_ns = Some(self.last_book_ns);
+            assessment.status = ShadowStatus::BelowTarget;
+        } else if !crossing {
+            assessment.status = ShadowStatus::AwaitingFreshCrossing;
+        } else {
+            self.below_target_book_ns = None;
+            assessment.reasons.push(ShadowReason::UnprofitableClip);
         }
     }
 }
@@ -705,9 +871,16 @@ impl FeeModel {
     }
 
     fn estimate(&self, sweep: &Sweep) -> Option<i64> {
+        self.fee_for(sweep.quantity, sweep.worst_price)
+    }
+
+    fn fee_for(&self, quantity: i64, worst_price: i64) -> Option<i64> {
+        if self.quantum_quote <= 0 || self.lot_step_base <= 0 {
+            return None;
+        }
         // Charging every native lot separately bounds per-fill minimums and
         // rounding. Value each lot at the higher of the fee basis and worst ask.
-        let basis = i128::from(self.basis_price_quote.max(sweep.worst_price));
+        let basis = i128::from(self.basis_price_quote.max(worst_price));
         let quantum = i128::from(self.quantum_quote);
         let fee_per_lot =
             (basis * i128::from(self.lot_step_base)).checked_mul(i128::from(self.rate_ppb))?;
@@ -719,7 +892,7 @@ impl FeeModel {
         rate_quanta
             .max(minimum_quanta)
             .checked_mul(self.quantum_quote)?
-            .checked_mul(sweep.quantity / self.lot_step_base)
+            .checked_mul(quantity / self.lot_step_base)
     }
 }
 
@@ -795,6 +968,9 @@ impl<'a> Book<'a> {
         } else {
             match estimate(short, ShadowReason::InsufficientWholeDepth) {
                 Ok(whole) => assessment.whole_close = Some(whole),
+                Err(ShadowReason::InsufficientWholeDepth) => {
+                    assessment.insufficient_whole_depth = true
+                }
                 Err(reason) => assessment.reasons.push(reason),
             }
         }
@@ -1029,6 +1205,274 @@ mod tests {
         }
     }
 
+    fn technical(bullish: bool) -> TechnicalContext {
+        TechnicalContext {
+            session: 0,
+            higher_target: Some(50_500.),
+            high: 50_010.,
+            trade_ms: 600_000,
+            received_ms: 600_000,
+            level: "ORH".into(),
+            level_price: 50_000.,
+            move_bps: if bullish { 20. } else { -20. },
+            speed_z: if bullish { 2. } else { -2. },
+            closes: [49_990., 50_002., 50_004.],
+            low: 49_998.,
+            price: 50_005.,
+        }
+    }
+
+    #[test]
+    fn technical_exits_share_cost_guards_and_have_distinct_clip_signs() {
+        let now = 600 * crate::NS;
+        let mut episode = observed_short();
+        snapshot(&mut episode, now, 2 * CLIP, MARK);
+        for (bullish, ask, expected) in [
+            (true, 50_100, ExitKind::Defensive),
+            (false, 49_900, ExitKind::GammaScalp),
+        ] {
+            let market = technical(bullish);
+            let mut book = evidence(now, ask);
+            let observe = |b: &ShadowEvidence, gamma| {
+                ShadowAdvisor::new(CLIP, 22).observe_with_market(
+                    &episode,
+                    b,
+                    1,
+                    Some(&market),
+                    gamma,
+                )
+            };
+            for gamma in [None, Some(-0.01), Some(0.0)] {
+                assert!(observe(&book, gamma).proposal.is_none());
+            }
+            let mut advisor = ShadowAdvisor::new(CLIP, 22);
+            let result =
+                advisor.observe_with_market(&episode, &book, 1, Some(&market), Some(0.00001));
+            assert_eq!(result.proposal.unwrap().kind, expected);
+            assert!(!result.orders_enabled);
+            assert_eq!(
+                advisor
+                    .observe_with_market(&episode, &book, 2, Some(&market), Some(0.00001))
+                    .status,
+                ShadowStatus::AlreadyProposed
+            );
+            book.funding_verified = false;
+            assert!(observe(&book, Some(0.01)).proposal.is_none());
+            book.funding_verified = true;
+            book.asks[0].quantity_base = CLIP - LOT;
+            assert!(observe(&book, Some(0.01)).proposal.is_none());
+        }
+    }
+
+    #[test]
+    fn a_fill_requires_a_new_level_encounter_before_rearming() {
+        let mut advisor = ShadowAdvisor::new(CLIP, 22);
+        let mut episode = observed_short();
+        let now = 600 * crate::NS;
+        snapshot(&mut episode, now, 2 * CLIP, MARK);
+        let mut market = technical(false);
+        let book = |t| evidence(t, 49_900);
+        let first = advisor.observe_with_market(&episode, &book(now), 1, Some(&market), Some(0.01));
+        assert_eq!(first.proposal.unwrap().kind, ExitKind::GammaScalp);
+        fill(
+            &mut episode,
+            now + 1,
+            HedgeSide::Sell,
+            CLIP,
+            50_000,
+            250_000,
+        );
+        snapshot(&mut episode, now + 2, 3 * CLIP, MARK);
+        assert!(
+            advisor
+                .observe_with_market(&episode, &book(now + 3), 2, Some(&market), Some(0.01))
+                .proposal
+                .is_none()
+        );
+        let next = now + 60 * crate::NS;
+        snapshot(&mut episode, next, 3 * CLIP, MARK);
+        market.trade_ms += 60_000;
+        market.received_ms = market.trade_ms;
+        let second =
+            advisor.observe_with_market(&episode, &book(next), 3, Some(&market), Some(0.01));
+        assert_eq!(second.proposal.unwrap().kind, ExitKind::GammaScalp);
+    }
+
+    #[test]
+    fn technical_signals_require_fresh_speed_at_a_confirmed_level() {
+        let mut m = technical(true);
+        let now = 600 * crate::NS;
+        assert_eq!(m.signal(now, 0), Some(ExitKind::Defensive));
+        assert_eq!(m.signal(now + 6 * crate::NS, 0), None);
+        assert_eq!(m.signal(now, now - 60 * crate::NS), None);
+        m.closes[1] = 49_998.;
+        assert_eq!(m.signal(now, 0), None);
+        let mut m = technical(false);
+        m.price = 50_100.;
+        assert_eq!(m.signal(now, 0), None);
+        m.price = 50_005.;
+        m.speed_z = -0.5;
+        assert_eq!(m.signal(now, 0), None);
+    }
+
+    #[test]
+    fn defense_prices_half_of_combined_inventory_even_when_already_long_delta() {
+        let now = 600 * crate::NS;
+        let mut episode = observed_short();
+        fill(&mut episode, 40, HedgeSide::Sell, 8 * CLIP + LOT, 50_000, 0);
+        snapshot(&mut episode, now, 10 * CLIP + LOT, MARK);
+        let mut book = evidence(now, 50_100);
+        book.current_net_delta = Some(0.12);
+        let assess = |book: &ShadowEvidence| {
+            ShadowAdvisor::new(CLIP, 22).observe_with_market(
+                &episode,
+                book,
+                1,
+                Some(&technical(true)),
+                Some(0.01),
+            )
+        };
+        let result = assess(&book);
+        let proposal = result.proposal.unwrap();
+        assert_eq!(proposal.kind, ExitKind::Defensive);
+        assert_eq!(proposal.quantity_base, 5 * CLIP);
+        assert_eq!(result.clip.unwrap().remaining_short_base, 5 * CLIP + LOT);
+        assert!((result.clip.unwrap().post_cover_net_delta.unwrap() - 0.17).abs() < 1e-10);
+        book.asks[0].quantity_base = CLIP;
+        let blocked = assess(&book);
+        assert!(
+            blocked
+                .reasons
+                .contains(&ShadowReason::InsufficientClipDepth)
+        );
+        assert!(blocked.proposal.is_none());
+        book.asks.push(AskLevel {
+            price_quote: 50_600 * Q,
+            quantity_base: 4 * CLIP,
+        });
+        assert_eq!(assess(&book).reasons, [ShadowReason::ClipSlippageExceeded]);
+    }
+
+    #[test]
+    fn rehedge_requires_an_actual_reduction_and_new_rejection_and_never_places_an_order() {
+        for higher in [false, true] {
+            let mut advisor = ShadowAdvisor::new(CLIP, 22);
+            let mut episode = observed_short();
+            let now = 600 * crate::NS;
+            snapshot(&mut episode, now, 2 * CLIP, MARK);
+            let mut market = technical(true);
+            let quote = |time| {
+                let mut b = evidence(time, 50_100);
+                b.current_net_delta = Some(0.12);
+                b
+            };
+            let defense =
+                advisor.observe_with_market(&episode, &quote(now), 1, Some(&market), Some(0.01));
+            assert_eq!(defense.proposal.unwrap().kind, ExitKind::Defensive);
+            market.trade_ms += 60_000;
+            market.received_ms = market.trade_ms;
+            market.price = if higher { 50_495. } else { 49_995. };
+            market.high = if higher { 50_501. } else { 50_005. };
+            market.low = 49_992.;
+            if !higher {
+                market.speed_z = -2.;
+                market.move_bps = -20.;
+            }
+            let next = now + 60 * crate::NS;
+            snapshot(&mut episode, next, 2 * CLIP, MARK);
+            assert!(
+                advisor
+                    .observe_with_market(&episode, &quote(next), 2, Some(&market), Some(0.01))
+                    .rehedge
+                    .is_none()
+            );
+            fill(
+                &mut episode,
+                next + 1,
+                HedgeSide::Buy,
+                CLIP,
+                50_100,
+                250_000,
+            );
+            snapshot(&mut episode, next + 2, CLIP, MARK);
+            assert!(
+                advisor
+                    .observe_with_market(&episode, &quote(next + 3), 3, Some(&market), Some(0.01))
+                    .rehedge
+                    .is_none()
+            );
+            let later = next + 60 * crate::NS;
+            market.trade_ms += 60_000;
+            market.received_ms = market.trade_ms;
+            snapshot(&mut episode, later, CLIP, MARK);
+            let alert =
+                advisor.observe_with_market(&episode, &quote(later), 4, Some(&market), Some(0.01));
+            assert_eq!(alert.rehedge.unwrap().higher_rejection, higher);
+            assert!(alert.proposal.is_none());
+            assert!(!alert.orders_enabled);
+            assert!(
+                advisor
+                    .observe_with_market(&episode, &quote(later + 1), 5, Some(&market), Some(0.01))
+                    .rehedge
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn exit_levels_include_depth_funding_and_the_observed_loss() {
+        let episode = observed_short();
+        let mut advisor = ShadowAdvisor::new(CLIP, 22);
+        let mut data = evidence(31, BELOW_ASK);
+        let first = advisor.observe(&episode, &data, 1);
+        // 0.02 BTC at 50,000, $0.50 paid, $0.50 to close, worst net -$0.70.
+        assert_eq!(first.cover_ask_for_net(Q, 0), Some(49_950 * Q));
+        assert_eq!(
+            first.cover_ask_for_net(Q, first.recovery_target_quote.unwrap()),
+            Some(49_915 * Q)
+        );
+        data = evidence(32, BELOW_ASK);
+        data.funding_quote = Some(200_000);
+        data.asks[0].quantity_base = CLIP;
+        data.asks.push(AskLevel {
+            price_quote: (BELOW_ASK + 4) * Q,
+            quantity_base: CLIP,
+        });
+        let second = advisor.observe(&episode, &data, 2);
+        // $0.20 funding credit adds $10/BTC, second level costs $2/BTC.
+        assert_eq!(second.cover_ask_for_net(Q, 0), Some(49_958 * Q));
+        assert_eq!(
+            second.cover_ask_for_net(Q, second.recovery_target_quote.unwrap()),
+            Some(49_923 * Q)
+        );
+        assert_eq!(second.cover_ask_for_net(Q, i64::MAX), None);
+        assert_eq!(second.cover_ask_for_net(0, 0), None);
+    }
+
+    #[test]
+    fn partial_realization_changes_the_remaining_short_threshold() {
+        let mut episode = observed_short();
+        let mut advisor = ShadowAdvisor::new(CLIP, 22);
+        let _ = advisor.observe(&episode, &evidence(31, BELOW_ASK), 1);
+        fill(&mut episode, 32, HedgeSide::Buy, CLIP, 49_900, 100_000);
+        snapshot(&mut episode, 33, CLIP, MARK);
+        let mut data = evidence(34, ABOVE_ASK);
+        data.fee_basis_price_quote = Some(60_000 * Q);
+        let partial = advisor.observe(&episode, &data, 2);
+        // $1 gross realized - $0.60 fees paid - $0.30 estimated exit fee.
+        assert_eq!(partial.cover_ask_for_net(Q, 0), Some(50_010 * Q));
+        assert_eq!(
+            partial.cover_ask_for_net(Q, partial.recovery_target_quote.unwrap()),
+            Some(49_940 * Q)
+        );
+        data = evidence(35, BELOW_ASK);
+        data.funding_verified = false;
+        assert_eq!(
+            advisor.observe(&episode, &data, 3).cover_ask_for_net(Q, 0),
+            None
+        );
+    }
+
     #[test]
     fn fragmented_fee_uses_the_higher_index_or_worst_ask_and_rounds_each_lot() {
         let episode = observed_short();
@@ -1133,7 +1577,59 @@ mod tests {
     }
 
     #[test]
-    fn fresh_clip_still_requires_full_depth_and_respects_the_worst_ask_slippage_cap() {
+    fn marked_recovery_can_cover_one_profitable_clip_without_liquidating_all_lots() {
+        for size in [CLIP, 2 * CLIP] {
+            let mut episode = observed_short();
+            let mut advisor = ShadowAdvisor::new(CLIP, 22);
+            let mut below = evidence(31, BELOW_ASK);
+            below.asks[0].quantity_base = size;
+            assert_eq!(
+                advisor.observe(&episode, &below, 1).status,
+                ShadowStatus::BelowTarget
+            );
+            snapshot(&mut episode, 32, 2 * CLIP, 49_900);
+            let mut above = evidence(32, 49_950);
+            above.mark_price_quote = Some(49_900 * Q);
+            above.asks[0].quantity_base = size;
+            let result = advisor.observe(&episode, &above, 2);
+            assert_eq!(result.insufficient_whole_depth, size == CLIP);
+            assert_eq!(result.net_liquidation_quote, (size != CLIP).then_some(0));
+            assert_eq!(result.proposal.unwrap().net_pnl_quote, 1_500_000);
+            assert_eq!(
+                result.clip.unwrap().pnl_after_taker_fee_quote,
+                Some(250_000)
+            );
+        }
+    }
+
+    #[test]
+    fn marked_crossing_waits_for_a_new_in_cap_book_and_never_ignores_missing_clip_depth() {
+        for missing in [false, true] {
+            let mut episode = observed_short();
+            let mut advisor = ShadowAdvisor::new(CLIP, 22);
+            let _ = advisor.observe(&episode, &evidence(31, BELOW_ASK), 1);
+            snapshot(&mut episode, 32, 2 * CLIP, 49_700);
+            let mut bad = evidence(32, 49_600);
+            bad.mark_price_quote = Some(49_700 * Q);
+            bad.asks[0].quantity_base = CLIP - LOT;
+            if !missing {
+                bad.asks.push(AskLevel {
+                    price_quote: 49_800 * Q,
+                    quantity_base: LOT,
+                });
+            }
+            let blocked = advisor.observe(&episode, &bad, 2);
+            assert_eq!(blocked.status, ShadowStatus::Blocked);
+            assert!(blocked.proposal.is_none());
+            let mut good = evidence(33, 49_700);
+            good.mark_price_quote = bad.mark_price_quote;
+            let result = advisor.observe(&episode, &good, 3);
+            assert_eq!(result.proposal.is_some(), !missing);
+        }
+    }
+
+    #[test]
+    fn clip_respects_worst_ask_slippage_when_full_depth_is_unavailable() {
         let episode = observed_short();
         let mut evidence = evidence(31, 49_000);
         evidence.asks[0].quantity_base = CLIP - LOT;
@@ -1142,13 +1638,7 @@ mod tests {
             quantity_base: LOT,
         });
         let estimate = ShadowAdvisor::new(CLIP, 22).observe(&episode, &evidence, 1);
-        assert_eq!(
-            estimate.reasons,
-            [
-                ShadowReason::InsufficientWholeDepth,
-                ShadowReason::ClipSlippageExceeded
-            ]
-        );
+        assert_eq!(estimate.reasons, [ShadowReason::ClipSlippageExceeded]);
         assert_eq!(estimate.clip.unwrap().worst_impact_bps, 23);
         assert_eq!(estimate.net_liquidation_quote, None);
     }
@@ -1156,13 +1646,13 @@ mod tests {
     #[test]
     fn recovered_episode_cannot_propose_a_fifo_clip_without_positive_pnl_after_fee() {
         const MIXED_MARK: i64 = 51_500;
-        let mut episode = ObservedEpisode::new(scope());
-        snapshot(&mut episode, 10, 0, MIXED_MARK);
-        fill(&mut episode, 20, HedgeSide::Sell, CLIP, 49_000, 250_000);
-        fill(&mut episode, 21, HedgeSide::Sell, 2 * CLIP, 52_000, 520_000);
-        snapshot(&mut episode, 30, 3 * CLIP, MIXED_MARK);
-
         for (ask, clip_pnl) in [(49_850, -8_750_000), (48_975, 0)] {
+            let mut episode = ObservedEpisode::new(scope());
+            snapshot(&mut episode, 10, 0, MIXED_MARK);
+            fill(&mut episode, 20, HedgeSide::Sell, CLIP, 49_000, 250_000);
+            fill(&mut episode, 21, HedgeSide::Sell, 2 * CLIP, 52_000, 520_000);
+            snapshot(&mut episode, 30, 3 * CLIP, MIXED_MARK);
+
             let mut advisor = ShadowAdvisor::new(CLIP, 22);
             let mut below = evidence(31, 51_501);
             below.mark_price_quote = Some(MIXED_MARK * Q);
@@ -1172,7 +1662,9 @@ mod tests {
             );
 
             let mut above = evidence(32, ask);
-            above.mark_price_quote = below.mark_price_quote;
+
+            snapshot(&mut episode, 32, 3 * CLIP, ask);
+            above.mark_price_quote = Some(ask * Q);
             let assessment = advisor.observe(&episode, &above, 2);
             assert!(
                 assessment.net_liquidation_quote.unwrap()
@@ -1224,16 +1716,19 @@ mod tests {
             ShadowStatus::BelowTarget
         );
 
+        let mut episode = episode;
+        snapshot(&mut episode, 32, 2 * CLIP, ABOVE_ASK);
         let mut evidence_unverified = evidence(32, ABOVE_ASK);
+        evidence_unverified.mark_price_quote = Some(ABOVE_ASK * Q);
         evidence_unverified.funding_verified = false;
         let blocked = advisor.observe(&episode, &evidence_unverified, 2);
         assert_eq!(blocked.reasons, [ShadowReason::UnverifiedFunding]);
         assert_eq!(blocked.recovery_target_quote, Some(700_000));
         assert_eq!(blocked.net_liquidation_quote, None);
+        let mut verified = evidence(33, ABOVE_ASK);
+        verified.mark_price_quote = Some(ABOVE_ASK * Q);
         assert_eq!(
-            advisor
-                .observe(&episode, &evidence(33, ABOVE_ASK), 3)
-                .status,
+            advisor.observe(&episode, &verified, 3).status,
             ShadowStatus::AwaitingFreshCrossing
         );
     }
@@ -1260,10 +1755,14 @@ mod tests {
         assert_eq!(recovered.net_liquidation_quote, Some(2_500_000));
         assert_eq!(recovered.status, ShadowStatus::AwaitingFreshCrossing);
 
+        snapshot(&mut episode, 47, CLIP, 50_100);
+        let mut lower = evidence(47, 50_100);
+        lower.mark_price_quote = Some(50_100 * Q);
         assert_eq!(
-            advisor.observe(&episode, &evidence(47, 50_100), 4).status,
+            advisor.observe(&episode, &lower, 4).status,
             ShadowStatus::BelowTarget
         );
+        snapshot(&mut episode, 48, CLIP, MARK);
         let crossed = advisor.observe(&episode, &evidence(48, ABOVE_ASK), 5);
         assert_eq!(crossed.proposal.unwrap().quantity_base, CLIP);
         assert_eq!(crossed.execution_blockers.len(), 3);
@@ -1322,10 +1821,10 @@ mod tests {
             assert_eq!(blocked.episode_id, None);
         }
 
+        let mut recovered = evidence(32, ABOVE_ASK);
+        recovered.funding_quote = Some(3 * Q);
         assert_eq!(
-            advisor
-                .observe(&episode, &evidence(32, ABOVE_ASK), 2)
-                .status,
+            advisor.observe(&episode, &recovered, 2).status,
             ShadowStatus::Proposed
         );
     }
