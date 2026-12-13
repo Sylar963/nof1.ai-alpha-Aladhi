@@ -4,6 +4,8 @@ use crate::public_transport::{PublicFeed, TransportEvent, subscribe};
 use hedger_core::Source;
 use reqwest::{Client, StatusCode, redirect, retry};
 use serde_json::Value;
+use std::error::Error;
+use std::fmt::Write;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -170,10 +172,16 @@ async fn run_market(
             last.elapsed() >= Duration::from_secs((REFRESH_LIMIT as u64) * 60)
         });
         let started = Instant::now();
-        let result = if needs_seed {
-            fetch_history(&client, endpoint).await
-        } else {
-            fetch_candles(&client, endpoint, REFRESH_LIMIT, None).await
+        let refresh = async {
+            if needs_seed {
+                fetch_history(&client, endpoint).await
+            } else {
+                fetch_with_retries(&client, endpoint, REFRESH_LIMIT, None).await
+            }
+        };
+        let result = tokio::select! {
+            _ = stop.changed() => return,
+            result = refresh => result,
         };
 
         match result {
@@ -244,17 +252,39 @@ async fn fetch_with_retries(
     end_time: Option<i64>,
 ) -> Result<Vec<Minute>, String> {
     let mut delay = Duration::from_millis(500);
-    for attempt in 0..3 {
+    let mut retries = 2;
+    loop {
         match fetch_candles(client, endpoint, limit, end_time).await {
             Ok(candles) => return Ok(candles),
-            Err(error) if attempt == 2 => return Err(error),
-            Err(_) => {
+            Err(FetchError::Response(message)) => return Err(message),
+            Err(FetchError::Transport(error)) if retries == 0 || error.is_builder() => {
+                return Err(describe_error(&error));
+            }
+            Err(FetchError::Transport(_)) => {
                 sleep(delay).await;
-                delay = (delay * 2).min(Duration::from_secs(2));
+                delay *= 2;
+                retries -= 1;
             }
         }
     }
-    Err("Binance request retries exhausted".to_owned())
+}
+
+#[derive(Debug, thiserror::Error)]
+enum FetchError {
+    #[error(transparent)]
+    Transport(#[from] reqwest::Error),
+    #[error("{0}")]
+    Response(String),
+}
+
+fn describe_error(error: &dyn Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let _ = write!(message, ": {cause}");
+        source = cause.source();
+    }
+    message
 }
 
 async fn fetch_candles(
@@ -262,38 +292,45 @@ async fn fetch_candles(
     endpoint: &str,
     limit: usize,
     end_time: Option<i64>,
-) -> Result<Vec<Minute>, String> {
+) -> Result<Vec<Minute>, FetchError> {
     // Both endpoint and query values are constants or internally generated integers.
     let mut url = format!("{endpoint}?symbol={SYMBOL}&interval=1m&limit={limit}");
     if let Some(end_time) = end_time {
         url.push_str(&format!("&endTime={end_time}"));
     }
-    let mut response = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| error.to_string())?;
+    let mut response = client.get(url).send().await?;
     if response.status() != StatusCode::OK {
-        return Err(format!("HTTP status {}", response.status()));
+        return Err(FetchError::Response(format!(
+            "HTTP status {}",
+            response.status()
+        )));
     }
     if response
         .content_length()
         .is_some_and(|length| length > RESPONSE_LIMIT as u64)
     {
-        return Err("Binance kline response exceeded size limit".to_owned());
+        return Err(FetchError::Response(
+            "Binance kline response exceeded size limit".to_owned(),
+        ));
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+    while let Some(chunk) = response.chunk().await? {
         if chunk.len() > RESPONSE_LIMIT - body.len() {
-            return Err("Binance kline response exceeded size limit".to_owned());
+            return Err(FetchError::Response(
+                "Binance kline response exceeded size limit".to_owned(),
+            ));
         }
         body.extend_from_slice(&chunk);
     }
-    let payload: Value = serde_json::from_slice(&body).map_err(|error| error.to_string())?;
+    let payload: Value =
+        serde_json::from_slice(&body).map_err(|error| FetchError::Response(error.to_string()))?;
     let rows = payload
         .as_array()
-        .ok_or_else(|| "Binance kline payload is not an array".to_owned())?;
-    rows.iter().map(parse_candle).collect()
+        .ok_or_else(|| FetchError::Response("Binance kline payload is not an array".to_owned()))?;
+    rows.iter()
+        .map(parse_candle)
+        .collect::<Result<_, _>>()
+        .map_err(FetchError::Response)
 }
 
 fn parse_candle(row: &Value) -> Result<Minute, String> {
@@ -396,6 +433,71 @@ fn sort_and_trim(candles: &mut Vec<Minute>) {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn mock_refresh(drop_first: bool, response: &[u8]) -> Result<Vec<Minute>, String> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/klines", listener.local_addr().unwrap());
+        let client = Client::builder()
+            .no_proxy()
+            .retry(retry::never())
+            .build()
+            .unwrap();
+        let server = async move {
+            let expected = b"GET /klines?symbol=BTCUSDT&interval=1m&limit=5 ";
+            let mut buf = [0; 1024];
+            if drop_first {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.read_exact(&mut buf[..1]).await.unwrap();
+            }
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut n = 0;
+            while !buf[..n].ends_with(b"\r\n\r\n") {
+                buf[n] = socket.read_u8().await.unwrap();
+                n += 1;
+            }
+            assert_eq!(&buf[..expected.len()], expected);
+            socket.write_all(response).await.unwrap();
+        };
+        let refresh = fetch_with_retries(&client, &url, REFRESH_LIMIT, None);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, refresh).1
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn refresh_recovers_after_dropped_connection() {
+        let bars = mock_refresh(
+            true,
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n[[60000,\"10\",\"12\",\"9\",\"11\"]]",
+        )
+        .await
+        .unwrap();
+        assert_eq!(bars[0].close, 11.);
+    }
+
+    #[tokio::test]
+    async fn throttling_skips_transport_retries() {
+        let error = mock_refresh(
+            false,
+            b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await
+        .unwrap_err();
+        assert!(error.starts_with("HTTP status 429"));
+    }
+
+    #[test]
+    fn diagnostics_include_underlying_cause() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("send failed")]
+        struct SendError(#[source] std::io::Error);
+        let error = SendError(std::io::Error::other("connection reset"));
+        assert_eq!(describe_error(&error), "send failed: connection reset");
+    }
 
     #[test]
     fn parses_binance_minute_kline_into_epoch_seconds_ohlc() {
