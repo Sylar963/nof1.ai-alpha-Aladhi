@@ -129,6 +129,9 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> crate::Result<()> {
 
 #[derive(Clone)]
 struct Service {
+    feed: Arc<Mutex<crate::chart_feed::Feed>>,
+    history: crate::chart_history::History,
+    ownership: Option<EpisodeSink>,
     store: Arc<Mutex<DashboardState>>,
     origin: Instant,
     authority: String,
@@ -207,13 +210,22 @@ async fn serve(options: Options) -> crate::Result<()> {
             options.env_file.as_deref(),
         ));
     }
-    let service = Service {
+    let controls = Controls::new(control_credentials, receipts_dir.clone())?;
+    if !options.demo {
+        let covers = controls.covers();
+        tokio::task::spawn_blocking(move || covers.reload(&receipts_dir)).await?;
+        initial_state.desk_covers = controls.covers();
+    }
+    let mut service = Service {
+        feed: Default::default(),
+        history: Default::default(),
+        ownership: None,
         store: Arc::new(Mutex::new(initial_state)),
         origin,
         authority: browser_authority(listener.local_addr()?),
         instance_id: URL_SAFE_NO_PAD.encode(instance_bytes),
         demo: options.demo,
-        controls: Controls::new(control_credentials, receipts_dir)?,
+        controls,
         advisor,
     };
     let (episode_sink, episode_worker) = if options.demo {
@@ -224,6 +236,8 @@ async fn serve(options: Options) -> crate::Result<()> {
         let (sink, worker) = episode_runtime::start_with_config(
             options.episode_journal,
             options.shadow_config,
+            service.controls.covers(),
+            service.history.clone(),
             move |account, mut view| {
                 if let Some(shadow) = view.get_mut("shadow_exit") {
                     shadow["publication_ms"] =
@@ -236,7 +250,14 @@ async fn serve(options: Options) -> crate::Result<()> {
         )?;
         (Some(sink), Some(worker))
     };
+    service.ownership = episode_sink.clone();
     let mut workers = Vec::new();
+    if !options.demo {
+        workers.push(tokio::spawn(crate::chart_feed::run(
+            service.feed.clone(),
+            stopped.clone(),
+        )));
+    }
     if let Some(worker) = advisor_worker {
         workers.push(worker);
     }
@@ -358,7 +379,21 @@ fn router(service: Service) -> Router {
             "/style.css",
             get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], STYLE) }),
         )
+        .route(
+            "/charts.js",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../../../src/gui/live_web/charts.js"),
+                )
+            }),
+        )
+        .route("/api/live/charts/{tf}/{since}", get(charts))
         .route("/api/live/state", get(state))
+        .route(
+            "/api/live/manual-short",
+            axum::routing::post(confirm_manual).layer(axum::extract::DefaultBodyLimit::max(256)),
+        )
         .with_state(service.clone())
         .merge(crate::dashboard_control::routes(service.controls.clone()))
         .merge(crate::advisor_api::routes(
@@ -395,6 +430,88 @@ async fn protect(State(service): State<Service>, request: Request, next: Next) -
     response
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManualConfirmation {
+    token: String,
+}
+
+// This endpoint only enriches an existing execution in the accounting journal.
+// It cannot submit exchange orders or take order parameters.
+async fn confirm_manual(
+    State(service): State<Service>,
+    headers: axum::http::HeaderMap,
+    Json(request): Json<ManualConfirmation>,
+) -> StatusCode {
+    if service.demo || !service.controls.enabled() || !service.controls.authorized(&headers) {
+        return StatusCode::FORBIDDEN;
+    }
+    let Some(episode) = &service.ownership else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    let receipt = {
+        let Ok(mut store) = service.store.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        };
+        let view = store.view(service.now_ms());
+        if view["hedge"]["short_ownership"]["review"]["token"].as_str()
+            != Some(request.token.as_str())
+            || service.controls.view()["cover_available"] != true
+        {
+            return StatusCode::CONFLICT;
+        }
+        match episode.confirm_manual(request.token) {
+            Ok((sequence, result)) => {
+                store.episode_pending(sequence);
+                result
+            }
+            Err(reason) => {
+                store.episode_error(reason);
+                return StatusCode::SERVICE_UNAVAILABLE;
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(5), receipt).await {
+        Ok(Ok(true)) => StatusCode::NO_CONTENT,
+        Ok(Ok(false)) => StatusCode::CONFLICT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+async fn charts(
+    State(service): State<Service>,
+    axum::extract::Path((tf, since)): axum::extract::Path<(i64, i64)>,
+) -> Result<Response, StatusCode> {
+    if !matches!(tf, 1 | 3 | 6 | 15 | 60) || since < 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let now = wall_ms().ok_or(StatusCode::SERVICE_UNAVAILABLE)? as i64 / 1000;
+    let account = service
+        .store
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .chart_account();
+    let feed = if service.demo {
+        crate::chart_history::demo_feed(now)
+    } else {
+        service
+            .feed
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .clone()
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut data = service
+            .history
+            .chart(&feed, account.as_ref(), tf, since, now, service.demo);
+        data["instance_id"] = json!(service.instance_id);
+        data["authenticated"] = json!(account.is_some() || service.demo);
+        Json(data).into_response()
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
 async fn state(State(service): State<Service>) -> Response {
     let Ok(store) = service.store.lock() else {
         return (
@@ -404,6 +521,11 @@ async fn state(State(service): State<Service>) -> Response {
             .into_response();
     };
     let mut view = store.view(if service.demo { 0 } else { service.now_ms() });
+    if service.demo {
+        // The synthetic chart ends at the demo margin balance. Live equity always
+        // comes from the authenticated account projection.
+        view["summary"]["equity"] = view["summary"]["margin_equity"].clone();
+    }
     view["instance_id"] = json!(service.instance_id);
     view["demo"] = json!(service.demo);
     view["mode"] = json!(if service.controls.enabled() {
@@ -693,6 +815,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let authority = listener.local_addr().unwrap().to_string();
         let service = Service {
+            feed: Default::default(),
+            history: Default::default(),
+            ownership: None,
             store: Arc::new(Mutex::new(DashboardState::demo(0))),
             origin: Instant::now(),
             authority: authority.clone(),
@@ -705,7 +830,13 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, router(service)).await.unwrap() });
         let client = reqwest::Client::new();
         let url = format!("http://{authority}");
-        for path in ["/", "/app.js", "/style.css", "/api/live/state"] {
+        for path in [
+            "/",
+            "/app.js",
+            "/charts.js",
+            "/style.css",
+            "/api/live/state",
+        ] {
             let response = client.get(format!("{url}{path}")).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
@@ -721,6 +852,34 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
+        let chart: Value = serde_json::from_str(
+            &client
+                .get(format!("{url}/api/live/charts/6/0"))
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(chart["timeframe"], 6);
+        assert_eq!(chart["demo"], true);
+        assert_eq!(chart["instance_id"], body["instance_id"]);
+        assert!(!chart["bars"].as_array().unwrap().is_empty());
+        assert_eq!(
+            chart["history"].as_array().unwrap().last().unwrap()["equity"],
+            body["summary"]["equity"]
+        );
+        assert_eq!(
+            client
+                .get(format!("{url}/api/live/charts/2/0"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
         assert_eq!(body["orders_enabled"], false);
         assert_eq!(body["automatic_orders_enabled"], false);
         assert_eq!(body["control"]["cover_available"], false);
@@ -769,6 +928,18 @@ mod tests {
         );
         let token = body["control"]["token"].as_str().unwrap();
         let id = "12345678-1234-1234-1234-123456789abc";
+        for origin in [url.as_str(), "http://attacker.invalid"] {
+            let response = client
+                .post(format!("{url}/api/live/manual-short"))
+                .header("content-type", "application/json")
+                .header("origin", origin)
+                .header("x-control-token", token)
+                .body(json!({"token":"fake-lot"}).to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
         let chat_url = format!("{url}/api/live/advisor/messages");
         let chat = json!({"message":"cover 0.01 BTC", "request_id":id}).to_string();
         for (origin, supplied_token) in [

@@ -45,6 +45,39 @@ and private trade/order activity uses an independent authenticated WebSocket.
 These polling intervals are observation cadence, not execution latency claims.
 Ctrl-C stops observation; it does not undo an already submitted order.
 
+### Chart workspace
+
+The live dashboard independently reads public Binance BTCUSDT spot and USDⓈ-M
+perpetual one-minute candles over HTTPS. It seeds up to 2,400 minutes per market,
+then polls every five seconds. This is a chart feed only. Account credentials
+never go to Binance. The synthetic `--demo` workspace performs no live requests.
+
+- Select 1m, 3m, 6m (default), 15m or 1h. Drag to pan, scroll or use +/− to
+  zoom, and double-click or choose Latest to follow price. Expand moves the
+  portfolio and commands below the chart. Layout preferences stay in this browser.
+- OR and Targets use the core levels from 20:00–20:15 America/Tijuana.
+  Spot OR selects the independent spot range. Fit levels includes off-screen
+  targets in the price scale. A complete range needs all 15 minute candles.
+- Use Indices for matched spot and perpetual lines. Positive basis means
+  the perpetual is above spot. Basis is measured in bps of spot. Thalex
+  USD overlays are unconverted and independent of the Binance USDT basis.
+- The four Z-scores use 30 consecutive chart bars including the developing
+  bar and population standard deviation. Price is the close. Velocity is
+  the change from the previous close in bps. Acceleration is the difference
+  between consecutive velocity values. Gaps restart the warmup. Flat windows
+  have no Z-score. These statistics do not drive the execution policy.
+- Portfolio history is read from the authenticated account's durable episode
+  snapshots. The server keeps the last observation per ten-second bucket for
+  up to 48 hours. Marked hedge P&L is available for reconciled active shorts
+  with known fees and excludes funding and close costs. Average entry excludes
+  costs. Fills show only the recent BTC perpetual activity window. Stale or
+  missing account history cannot be reconstructed from Binance candles.
+- The ±0.001 BTC band is a defensive reference. The short inventory gauge
+  uses the shared 0.10 BTC add threshold. Neither control changes order settings.
+
+Run `node src/gui/live_web/charts.test.js` for the chart utility tests and
+`node src/gui/live_web/app.js --self-test` for dashboard controls.
+
 The dashboard shows equity, margin, native P&L, backend-computed portfolio and
 position Greeks, recent fills, data freshness, hedge inventory, and readiness.
 For Thalex, equity uses the native `margin` balance (collateral plus unsettled
@@ -89,6 +122,28 @@ before restarting. Read requests and IDs are retained only in bounded memory.
 A live activity connection does not certify a complete fill watermark. Fills without
 verified ownership remain `unknown`; the UI does not infer that every non-bot
 fill was manual.
+
+The activity table labels an operator-requested BTC perpetual buy as
+`manual (desk)` when its authenticated fill matches a reconciled dashboard
+cover receipt on venue, account, order, trade, leg, quantity and price. Receipt
+lookup runs at startup and after reconciled dashboard commands. A fill arriving
+first can gain its label on the next account refresh. The journal records
+confirmed origin when it sees the matching execution again. The original
+short retains its own attribution and covers consume FIFO lots.
+
+Only private `cover-<compact UUID>.ndjson` files in the dashboard receipt
+directory participate. Standalone CLI receipts elsewhere are outside this
+lookup. Duplicate order claims, incomplete evidence and unverified external
+orders cannot establish ownership. The lookup returns no matches if the scan
+exceeds 4,096 directory entries or 16 MiB of receipt content. It does not
+grant execution authority or certify history completeness.
+
+In the current hedge panel, **Mark as my short** records your declaration
+for the oldest outstanding unattributed sell. Check the opening time, price,
+original size and remaining quantity first. This action only updates observed
+FIFO accounting. It cannot submit an order or certify the exchange history.
+The activity table keeps the independently observed order source. See the
+[testnet checklist](../docs/superpowers/reports/2026-12-12-manual-short-testnet.md).
 
 Readiness distinguishes **Awaiting data** (a refresh or durable acknowledgment is
 pending), **Needs configuration**, **Partial data**, **Unavailable** (required

@@ -52,6 +52,8 @@ pub(crate) struct ActivityRow {
     price: f64,
     fee: Option<f64>,
     origin: &'static str,
+    #[serde(skip)]
+    cover_terms: Option<(i64, i64)>,
     source: ActivitySource,
     #[serde(skip)]
     time_ns: u64,
@@ -81,9 +83,26 @@ impl ActivityRow {
                 value => Some(number(value)?),
             },
             origin: "unknown",
+            cover_terms: if instrument == PERP_INSTRUMENT && side == "buy" {
+                crate::thalex_profit::atoms(&row["amount"], 9)
+                    .zip(crate::thalex_profit::atoms(&row["price"], 6))
+            } else {
+                None
+            },
             source,
             time_ns,
         })
+    }
+
+    fn attribute(&mut self, account: &AccountKey, covers: &crate::control_execution::DeskCovers) {
+        self.origin = if self
+            .cover_terms
+            .is_some_and(|(qty, price)| covers.matches(account, &self.id, qty, price))
+        {
+            "manual (desk)"
+        } else {
+            "unknown"
+        };
     }
 
     fn sort_key(&self) -> (u64, &str) {
@@ -96,6 +115,7 @@ impl ActivityRow {
             || self.side != row.side
             || self.quantity != row.quantity
             || self.price != row.price
+            || self.cover_terms != row.cover_terms
             || self.fee.zip(row.fee).is_some_and(|(old, new)| old != new)
         {
             return Err(ACTIVITY_CONFLICT);
@@ -106,7 +126,8 @@ impl ActivityRow {
         } else {
             self.source
         };
-        let changed = fee != self.fee || source != self.source;
+        let changed = fee != self.fee || source != self.source || self.origin != row.origin;
+        self.origin = row.origin;
         self.fee = fee;
         self.source = source;
         Ok(changed)
@@ -121,6 +142,7 @@ struct Connection {
 
 #[derive(Default)]
 pub(crate) struct DashboardState {
+    pub(crate) desk_covers: crate::control_execution::DeskCovers,
     revision: u64,
     advisor_generation: u64,
     scope: Option<AccountKey>,
@@ -141,6 +163,14 @@ pub(crate) struct DashboardState {
 impl DashboardState {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn chart_account(&self) -> Option<AccountKey> {
+        self.latest.as_ref()?;
+        if self.episode_failed {
+            return None;
+        }
+        self.scope.clone()
     }
 
     pub(crate) fn configure_operator_limits(
@@ -308,6 +338,10 @@ impl DashboardState {
         });
         self.account_status(ConnectionStatus::Live, None);
         self.bump_revision();
+        // The private stream can precede the durable order receipt.
+        for trade in &mut self.trades {
+            trade.attribute(&observation.account, &self.desk_covers);
+        }
         for native in snapshot
             .account_trades
             .rows
@@ -327,9 +361,10 @@ impl DashboardState {
     pub(crate) fn on_activity(
         &mut self,
         account: &AccountKey,
-        row: ActivityRow,
+        mut row: ActivityRow,
     ) -> Result<(), &'static str> {
         self.bind_scope(account)?;
+        row.attribute(account, &self.desk_covers);
         if let Some(previous) = self
             .trades
             .iter_mut()
@@ -661,6 +696,9 @@ impl DashboardState {
         } else {
             None
         };
+        if shadow_reason.is_some() || hedge["reconciled"] != true {
+            hedge["short_ownership"] = Value::Null;
+        }
         if hedge.get("shadow_exit").is_none() {
             hedge["shadow_exit"] =
                 crate::shadow_runtime::unavailable("Waiting for shadow evidence.");
@@ -1462,17 +1500,22 @@ mod tests {
     fn hedge_publication_waits_for_the_latest_durable_acknowledgment() {
         let mut state = DashboardState::demo(1_000);
         let account = demo_snapshot().observation.account;
-        let projection = json!({"state":"observing","journal_status":"durable","history_status":"observing","reconciled":true,"valuation_fresh":true,"receipt_sequence":1,"unrealized_pnl":20.0,"worst_pnl":-40.0});
+        let projection = json!({"state":"observing","journal_status":"durable","history_status":"observing","reconciled":true,"valuation_fresh":true,"receipt_sequence":1,"short_ownership":{"unknown_btc":0.125},"unrealized_pnl":20.0,"worst_pnl":-40.0});
         state.episode_update(Some(account.clone()), projection.clone());
         state.episode_pending(2);
         let pending = state.view(1_000);
         assert_eq!(pending["hedge"]["reconciled"], false);
+        assert!(pending["hedge"]["short_ownership"].is_null());
         assert!(pending["hedge"]["unrealized_pnl"].is_null());
         assert_eq!(pending["hedge"]["worst_pnl"], -40.0);
         let mut durable = projection;
         durable["receipt_sequence"] = json!(2);
         state.episode_update(Some(account), durable);
         assert_eq!(state.view(1_000)["hedge"]["unrealized_pnl"], 20.0);
+        assert_eq!(
+            state.view(1_000)["hedge"]["short_ownership"]["unknown_btc"],
+            0.125
+        );
         let expired_mark = state.view(15_500);
         assert_eq!(expired_mark["connection"]["account"], "live");
         assert_eq!(expired_mark["hedge"]["valuation_fresh"], false);

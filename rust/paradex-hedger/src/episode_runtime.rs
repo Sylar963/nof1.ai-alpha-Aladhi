@@ -1,19 +1,25 @@
 //! Durable observed hedge accounting on a bounded worker, independent of the UI loop.
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use ring::digest::{SHA256, digest};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::JoinHandle;
+use tokio::sync::oneshot;
 
 use hedger_core::hedge_episode::{EpisodeEvent, EpisodeFill, EpisodeSnapshot, ObservedEpisode};
 use hedger_core::hedge_ledger::FillAttribution;
-use hedger_core::hedge_policy::{BASE_ATOMS_PER_UNIT, HedgeSide, QUOTE_ATOMS_PER_UNIT};
+use hedger_core::hedge_policy::{BASE_ATOMS_PER_UNIT, BOT_CAP, HedgeSide, QUOTE_ATOMS_PER_UNIT};
 use hedger_core::hedge_profit::ProfitScope;
 use hedger_core::portfolio::AccountKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::chart_history::History;
+use crate::control_execution::DeskCovers;
 use crate::episode_journal::Journal;
 use crate::shadow_runtime::{ShadowConfig, ShadowRecord, ShadowState};
 use crate::thalex_account::{PERP_INSTRUMENT, ThalexSnapshot, trade_identity, unix_time_ns};
@@ -41,10 +47,17 @@ struct Queued {
 }
 
 enum Command {
+    ConfirmManual {
+        token: String,
+        result: oneshot::Sender<bool>,
+    },
     Batch(Batch),
     Gap,
     Snapshot(Box<ThalexSnapshot>),
-    Trade { account: AccountKey, row: Value },
+    Trade {
+        account: AccountKey,
+        row: Value,
+    },
 }
 
 /// Producer handles never perform filesystem I/O or wait for the journal worker.
@@ -68,6 +81,15 @@ impl EpisodeSink {
             return Err("Hedge journal unavailable or overloaded; episode continuity lost");
         }
         Ok(sequence)
+    }
+
+    pub(crate) fn confirm_manual(
+        &self,
+        token: String,
+    ) -> Result<(u64, oneshot::Receiver<bool>), &'static str> {
+        let (result, receipt) = oneshot::channel();
+        let sequence = self.send(Command::ConfirmManual { token, result })?;
+        Ok((sequence, receipt))
     }
 
     pub(crate) fn connected(&self, account: &AccountKey) -> Result<u64, &'static str> {
@@ -113,12 +135,20 @@ pub(crate) fn start(
     path: PathBuf,
     publish: impl FnMut(Option<AccountKey>, Value) + Send + 'static,
 ) -> std::io::Result<(EpisodeSink, JoinHandle<()>)> {
-    start_with_config(path, ShadowConfig::default(), publish)
+    start_with_config(
+        path,
+        ShadowConfig::default(),
+        DeskCovers::default(),
+        History::default(),
+        publish,
+    )
 }
 
 pub(crate) fn start_with_config(
     path: PathBuf,
     config: ShadowConfig,
+    covers: DeskCovers,
+    history: History,
     mut publish: impl FnMut(Option<AccountKey>, Value) + Send + 'static,
 ) -> std::io::Result<(EpisodeSink, JoinHandle<()>)> {
     let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
@@ -133,6 +163,8 @@ pub(crate) fn start_with_config(
                 &path,
                 config,
                 &receiver,
+                &covers,
+                &history,
                 &worker_failed,
                 &mut |account, view| {
                     last_scope = account.clone();
@@ -168,6 +200,8 @@ fn run(
     path: &std::path::Path,
     config: ShadowConfig,
     receiver: &mpsc::Receiver<Queued>,
+    covers: &DeskCovers,
+    history: &History,
     failed: &AtomicBool,
     publish: &mut impl FnMut(Option<AccountKey>, Value),
 ) -> Result<(), &'static str> {
@@ -178,6 +212,7 @@ fn run(
         let batch: Batch =
             serde_json::from_value(record).map_err(|_| "Invalid hedge journal event schema")?;
         state.apply(&batch)?;
+        state.record_chart(&batch, history);
     }
     // A restart cannot establish what happened while the observer was offline.
     if let Some(scope) = state.scope.clone() {
@@ -201,7 +236,13 @@ fn run(
     );
     while let Ok(queued) = receiver.recv() {
         check_input(failed, &mut state, &mut journal)?;
+        let mut confirmation = None;
         let batches = match queued.command {
+            Command::ConfirmManual { token, result } => {
+                let batch = state.confirm_manual(&token);
+                confirmation = Some((result, batch.is_some()));
+                batch.into_iter().collect()
+            }
             Command::Batch(batch) => vec![batch],
             Command::Snapshot(snapshot) => {
                 state.validate_account(&snapshot.observation.account)?;
@@ -283,6 +324,36 @@ fn run(
             }
         };
         for mut batch in batches {
+            // A native rebuild after a gap starts a fresh tracker. Carry over only
+            // exact opening executions confirmed in the durable account journal.
+            if let Some(tracker) = state.tracker.as_ref() {
+                for event in &mut batch.events {
+                    if let EpisodeEvent::Fill(fill) = event
+                        && fill.origin == FillAttribution::Unknown
+                        && fill.side == HedgeSide::Sell
+                        && !state.manual_openings.is_empty()
+                        && (batch.native_rebuild || !tracker.has_seen_fill(fill))
+                        && state.manual_openings.contains(&opening_key(fill))
+                    {
+                        fill.origin = FillAttribution::Manual;
+                    }
+                }
+            }
+            for event in &mut batch.events {
+                if let EpisodeEvent::Fill(fill) = event
+                    && fill.origin == FillAttribution::Unknown
+                    && fill.scope.market == PERP_INSTRUMENT
+                    && fill.side == HedgeSide::Buy
+                    && covers.matches(
+                        &fill.scope.account,
+                        &fill.id,
+                        fill.quantity_base,
+                        fill.price_quote,
+                    )
+                {
+                    fill.origin = FillAttribution::Manual;
+                }
+            }
             check_input(failed, &mut state, &mut journal)?;
             state.validate_scope(&batch)?;
             batch.events.retain(|event| match event {
@@ -302,6 +373,7 @@ fn run(
                 .append(&value)
                 .map_err(|_| "Hedge journal write failed")?;
             state.apply(&batch)?;
+            state.record_chart(&batch, history);
             check_input(failed, &mut state, &mut journal)?;
         }
         let mut view = state.view();
@@ -318,6 +390,9 @@ fn run(
             state.scope.as_ref().map(|scope| scope.account.clone()),
             view,
         );
+        if let Some((result, accepted)) = confirmation {
+            let _ = result.send(accepted);
+        }
     }
     Ok(())
 }
@@ -357,8 +432,32 @@ fn check_input(
     Ok(())
 }
 
+// Fees can arrive late. They do not identify the opening execution.
+fn opening_key(fill: &EpisodeFill) -> [u8; 32] {
+    let bytes = serde_json::to_vec(&(
+        &fill.scope,
+        &fill.id,
+        fill.side,
+        fill.source_ns,
+        fill.price_quote,
+        fill.quantity_base,
+    ))
+    .expect("serializable fill identity");
+    digest(&SHA256, &bytes)
+        .as_ref()
+        .try_into()
+        .expect("SHA256 length")
+}
+
+struct ManualReview {
+    token: String,
+    fill: EpisodeFill,
+    remaining: i64,
+}
+
 #[derive(Default)]
 struct Replay {
+    manual_openings: BTreeSet<[u8; 32]>,
     scope: Option<ProfitScope>,
     tracker: Option<ObservedEpisode>,
     shadow: ShadowState,
@@ -366,6 +465,50 @@ struct Replay {
 }
 
 impl Replay {
+    fn record_chart(&self, batch: &Batch, history: &History) {
+        if let Some(record) = batch.shadow.as_ref() {
+            let pnl = self
+                .tracker
+                .as_ref()
+                .map(ObservedEpisode::view)
+                .filter(|v| v.reconciled && v.valuation_fresh)
+                .and_then(|v| v.active?.marked_pnl_quote);
+            history.record(&batch.scope.account, record, pnl);
+        }
+    }
+
+    fn review(&self) -> Option<ManualReview> {
+        let tracker = self.tracker.as_ref()?;
+        let (fill, remaining) = tracker.unassigned_short()?;
+        let active = tracker.view().active?;
+        let terms = serde_json::to_vec(&(
+            opening_key(&fill),
+            remaining,
+            active.id,
+            active.short_base,
+            active.fill_count,
+        ))
+        .ok()?;
+        Some(ManualReview {
+            token: URL_SAFE_NO_PAD.encode(digest(&SHA256, &terms).as_ref()),
+            fill,
+            remaining,
+        })
+    }
+
+    fn confirm_manual(&self, token: &str) -> Option<Batch> {
+        let review = self.review().filter(|review| review.token == token)?;
+        let mut fill = review.fill;
+        fill.origin = FillAttribution::Manual;
+        Some(Batch {
+            schema_version: 1,
+            scope: fill.scope.clone(),
+            native_rebuild: false,
+            events: vec![EpisodeEvent::Fill(fill)],
+            shadow: None,
+        })
+    }
+
     fn needs_native_rebuild(&self, native: &crate::thalex_reconcile::Reconciliation) -> bool {
         let Some(tracker) = &self.tracker else {
             return true;
@@ -488,7 +631,26 @@ impl Replay {
         for event in &batch.events {
             // The domain quarantines rejected evidence; replay must reproduce the
             // rejection rather than prevent later independently observed flat recovery.
-            let _ = tracker.apply(event);
+            if tracker.apply(event).is_ok() {
+                match event {
+                    EpisodeEvent::Fill(fill)
+                        if fill.side == HedgeSide::Sell
+                            && fill.origin == FillAttribution::Manual
+                            && tracker.has_seen_fill(fill) =>
+                    {
+                        self.manual_openings.insert(opening_key(fill));
+                    }
+                    EpisodeEvent::Snapshot(snapshot)
+                        if !batch.native_rebuild
+                            && snapshot.position_base == 0
+                            && snapshot.outstanding_orders == 0
+                            && tracker.view().reconciled =>
+                    {
+                        self.manual_openings.clear();
+                    }
+                    _ => {}
+                }
+            }
             if matches!(event, EpisodeEvent::Gap { .. }) {
                 self.shadow.gap();
             }
@@ -504,6 +666,22 @@ impl Replay {
         };
         let view = tracker.view();
         let active = view.active.as_ref();
+        let ownership = tracker.short_ownership().map(|lots| {
+            let btc = |atoms: i64| atoms as f64 / BASE_ATOMS_PER_UNIT as f64;
+            json!({
+                "review":self.review().map(|r|json!({
+                    "token":r.token,
+                    "time_ms":r.fill.source_ns/1_000_000,
+                    "opened_btc":btc(r.fill.quantity_base),
+                    "remaining_btc":btc(r.remaining),
+                    "price":r.fill.price_quote as f64/QUOTE_ATOMS_PER_UNIT as f64,
+                })),
+                "manual_btc":btc(lots.manual_base),
+                "bot_btc":btc(lots.bot_base),
+                "unknown_btc":btc(lots.unknown_base),
+                "at_add_threshold":lots.manual_base + lots.bot_base + lots.unknown_base >= BOT_CAP,
+            })
+        });
         let as_quote =
             |value: Option<i64>| value.map(|value| value as f64 / QUOTE_ATOMS_PER_UNIT as f64);
         let max_inventory =
@@ -537,6 +715,7 @@ impl Replay {
             .unwrap_or_else(|| "fills match the observed account position".into());
         json!({
             "state":active_state,
+            "short_ownership":ownership,
             "journal_status":"durable",
             "history_status":view.status,
             "history_continuous":active.is_some_and(|episode| episode.history_continuous),
@@ -906,6 +1085,139 @@ mod tests {
     }
 
     #[test]
+    fn manual_confirmation_is_durable_per_lot_and_cannot_rebook_stale_inventory() {
+        let temp = Temp::new();
+        let open = fill("entry", 200, HedgeSide::Sell, 30_000_000, 100_000);
+        let cover = fill("cover", 400, HedgeSide::Buy, 10_000_000, 99_000);
+        let (tx, rx) = mpsc::channel();
+        let (sink, worker) = start(temp.journal(), move |_, value| {
+            let _ = tx.send(value);
+        })
+        .unwrap();
+        let send = |events| {
+            let seq = sink.send(Command::Batch(batch(events))).unwrap();
+            receive(&rx, |v| v["receipt_sequence"] == seq)
+        };
+        let token = |v: &Value| {
+            v["short_ownership"]["review"]["token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let initial = send(vec![
+            snapshot(100, 0, 100_000),
+            open.clone(),
+            snapshot(300, -30_000_000, 100_000),
+        ]);
+        let partial = send(vec![cover.clone(), snapshot(500, -20_000_000, 99_000)]);
+        assert_eq!(partial["short_ownership"]["review"]["remaining_btc"], 0.02);
+        assert_eq!(partial["short_ownership"]["review"]["opened_btc"], 0.03);
+        let confirm = |token| {
+            let (seq, ack) = sink.confirm_manual(token).unwrap();
+            let view = receive(&rx, |v| v["receipt_sequence"] == seq);
+            (ack.blocking_recv().unwrap(), view)
+        };
+        assert!(!confirm(token(&initial)).0);
+        let (ok, updated) = confirm(token(&partial));
+        assert!(ok);
+        assert_eq!(updated["short_ownership"]["manual_btc"], 0.02);
+        assert!(updated["short_ownership"]["review"].is_null());
+        for key in ["realized_pnl", "fees", "worst_pnl"] {
+            assert_eq!(updated[key], partial[key]);
+        }
+        assert!(!confirm(token(&partial)).0);
+        drop(sink);
+        worker.join().unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let (sink, worker) = start(temp.journal(), move |_, value| {
+            let _ = tx.send(value);
+        })
+        .unwrap();
+        let restart = receive(&rx, |v| v["history_status"] == "incomplete");
+        assert!(restart["short_ownership"].is_null());
+        let mut rebuild = batch(vec![
+            snapshot(100, 0, 100_000),
+            open,
+            cover,
+            snapshot(600, -20_000_000, 99_000),
+        ]);
+        rebuild.native_rebuild = true;
+        let seq = sink.send(Command::Batch(rebuild)).unwrap();
+        let view = receive(&rx, |v| v["receipt_sequence"] == seq);
+        assert_eq!(view["short_ownership"]["manual_btc"], 0.02);
+        let seq = sink
+            .send(Command::Batch(batch(vec![
+                fill("other", 700, HedgeSide::Sell, 10_000_000, 100_000),
+                snapshot(800, -30_000_000, 100_000),
+            ])))
+            .unwrap();
+        let view = receive(&rx, |v| v["receipt_sequence"] == seq);
+        assert_eq!(view["short_ownership"]["manual_btc"], 0.02);
+        assert_eq!(view["short_ownership"]["unknown_btc"], 0.01);
+        drop(sink);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn receipt_arriving_after_stream_is_journaled_once_without_rebooking_cover() {
+        let temp = Temp::new();
+        let covers = DeskCovers::default();
+        let (tx, rx) = mpsc::channel();
+        let (sink, worker) = start_with_config(
+            temp.journal(),
+            ShadowConfig::default(),
+            covers.clone(),
+            History::default(),
+            move |_, value| {
+                let _ = tx.send(value);
+            },
+        )
+        .unwrap();
+        let mut cover = fill("trade:order:0", 300, HedgeSide::Buy, 10_000_000, 99_000);
+        if let EpisodeEvent::Fill(row) = &mut cover {
+            row.fee_quote = Some(0);
+        }
+        let first = sink
+            .send(Command::Batch(batch(vec![
+                snapshot(100, 0, 100_000),
+                fill("open", 200, HedgeSide::Sell, 20_000_000, 100_000),
+                cover.clone(),
+                snapshot(400, -10_000_000, 99_000),
+            ])))
+            .unwrap();
+        let before = receive(&rx, |value| value["receipt_sequence"] == first);
+        assert_eq!(before["realized_pnl"], 10.0);
+        covers.record_fixture(
+            &account().account,
+            "order",
+            "trade",
+            10_000_000,
+            99_000 * QUOTE_ATOMS_PER_UNIT,
+        );
+        for _ in 0..2 {
+            let sequence = sink
+                .send(Command::Batch(batch(vec![cover.clone()])))
+                .unwrap();
+            let after = receive(&rx, |value| value["receipt_sequence"] == sequence);
+            assert_eq!(after["realized_pnl"], 10.0);
+            assert_eq!(after["short_ownership"]["unknown_btc"], 0.01);
+        }
+        drop(sink);
+        worker.join().unwrap();
+        let (_journal, records) = Journal::open(&temp.journal()).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1]["events"][0]["origin"], "manual");
+        let mut replay = Replay::default();
+        for record in records {
+            replay
+                .apply(&serde_json::from_value(record).unwrap())
+                .unwrap();
+        }
+        assert_eq!(replay.view()["realized_pnl"], 10.0);
+    }
+
+    #[test]
     fn durable_actor_replays_drawdown_without_claiming_offline_continuity() {
         let temp = Temp::new();
         let (tx, rx) = mpsc::channel();
@@ -922,6 +1234,8 @@ mod tests {
         .unwrap();
         let loss = receive(&rx, |value| value["worst_pnl"] == -41.0);
         assert_eq!(loss["observed_recovery_amount"], 41.0);
+        assert_eq!(loss["short_ownership"]["unknown_btc"], 0.1);
+        assert_eq!(loss["short_ownership"]["at_add_threshold"], true);
         let sequence = sink
             .send(Command::Batch(batch(vec![
                 fill("add", 400, HedgeSide::Sell, 100_000_000, 100_200),
@@ -946,6 +1260,7 @@ mod tests {
         .unwrap();
         let restored = receive(&rx, |value| value["worst_pnl"] == -41.0);
         assert_eq!(restored["history_status"], "incomplete");
+        assert!(restored["short_ownership"].is_null());
         assert_eq!(restored["realized_pnl"], 10.0);
         assert!(restored["unrealized_pnl"].is_null());
         assert_eq!(restored["valuation_fresh"], false);
@@ -1318,5 +1633,40 @@ mod tests {
         )
         .unwrap();
         assert!(old.shadow.is_none());
+    }
+
+    #[test]
+    fn replay_keeps_mixed_short_ownership_and_releases_threshold_after_cover() {
+        let mut bot = fill("bot", 200, HedgeSide::Sell, 60_000_000, 100_000);
+        let mut trader = fill("manual", 300, HedgeSide::Sell, 40_000_000, 100_000);
+        if let EpisodeEvent::Fill(row) = &mut bot {
+            row.origin = FillAttribution::Bot;
+        }
+        if let EpisodeEvent::Fill(row) = &mut trader {
+            row.origin = FillAttribution::Manual;
+        }
+        let batches = [
+            batch(vec![
+                snapshot(100, 0, 100_000),
+                bot,
+                trader,
+                snapshot(400, -100_000_000, 100_000),
+            ]),
+            batch(vec![
+                fill("cover", 500, HedgeSide::Buy, 10_000_000, 99_000),
+                snapshot(600, -90_000_000, 99_000),
+            ]),
+        ];
+        let mut replay = Replay::default();
+        for batch in batches {
+            let encoded = serde_json::to_vec(&batch).unwrap();
+            replay
+                .apply(&serde_json::from_slice(&encoded).unwrap())
+                .unwrap();
+        }
+        assert_eq!(
+            replay.view()["short_ownership"],
+            json!({"review":null,"manual_btc":0.04,"bot_btc":0.05,"unknown_btc":0.0,"at_add_threshold":false})
+        );
     }
 }

@@ -226,20 +226,7 @@ impl RangeState {
                 "range prices are unavailable".into(),
             ));
         };
-        let midpoint = (high + low) / 2.0;
-        let step = 2.0 * (high - low);
-        self.levels.extend([
-            ("ORH".into(), high),
-            ("ORL".into(), low),
-            ("ORM".into(), midpoint),
-        ]);
-        let (targets, _) = LEVEL_ORDER[3..].as_chunks::<2>();
-        for (index, &[up, down]) in targets.iter().enumerate() {
-            let distance = index as f64 * step;
-            self.levels.insert(up.into(), midpoint * 1.0033 + distance);
-            self.levels
-                .insert(down.into(), midpoint * 0.9967 - distance);
-        }
+        self.levels = levels_from_high_low(high, low);
         Ok(())
     }
 
@@ -281,6 +268,27 @@ impl RangeState {
             trade_count: self.count,
         }
     }
+}
+
+/// Compute opening-range levels from the observed high and low.
+///
+/// The first targets are offset by 0.33% from the midpoint; each later pair
+/// adds another 200% of the opening-range width.
+pub fn levels_from_high_low(high: f64, low: f64) -> BTreeMap<String, f64> {
+    let midpoint = (high + low) / 2.0;
+    let step = 2.0 * (high - low);
+    let mut levels = BTreeMap::from([
+        ("ORH".into(), high),
+        ("ORL".into(), low),
+        ("ORM".into(), midpoint),
+    ]);
+    let (targets, _) = LEVEL_ORDER[3..].as_chunks::<2>();
+    for (index, &[up, down]) in targets.iter().enumerate() {
+        let distance = index as f64 * step;
+        levels.insert(up.into(), midpoint * 1.0033 + distance);
+        levels.insert(down.into(), midpoint * 0.9967 - distance);
+    }
+    levels
 }
 
 fn opening_ns(local: NaiveDateTime, zone: Tz) -> Result<i128, CoreError> {

@@ -28,6 +28,7 @@ pub(crate) struct Controls(Arc<Inner>);
 struct Inner {
     enabled: bool,
     receipts_dir: PathBuf,
+    covers: control_execution::DeskCovers,
     token: String,
     jobs: Mutex<Jobs>,
     runner: Arc<Runner>,
@@ -89,6 +90,7 @@ impl Controls {
             .map_err(|_| "Could not initialize dashboard controls")?;
         Ok(Self(Arc::new(Inner {
             enabled: credentials.is_some(),
+            covers: control_execution::DeskCovers::default(),
             receipts_dir,
             token: URL_SAFE_NO_PAD.encode(bytes),
             jobs: Mutex::new(Jobs::default()),
@@ -100,6 +102,10 @@ impl Controls {
                 },
             }),
         })))
+    }
+
+    pub(crate) fn covers(&self) -> control_execution::DeskCovers {
+        self.0.covers.clone()
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -256,7 +262,11 @@ impl Controls {
         let controls = self.clone();
         let request_id = id.clone();
         let result = tokio::task::spawn_blocking(move || {
-            (controls.0.runner)(&controls.0.receipts_dir, &request_id)
+            let result = (controls.0.runner)(&controls.0.receipts_dir, &request_id);
+            if result.status == "reconciled" {
+                controls.0.covers.reload(&controls.0.receipts_dir);
+            }
+            result
         })
         .await
         .unwrap_or_else(|_| ExecutionReply {

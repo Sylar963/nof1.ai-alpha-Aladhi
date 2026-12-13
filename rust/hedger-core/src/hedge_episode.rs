@@ -235,13 +235,29 @@ impl From<&EpisodeFill> for FillDetails {
     }
 }
 
+/// Remaining FIFO shorts grouped by the opening execution, in positive base atoms.
+/// Observed ownership does not certify upstream history or authorize an order.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ShortOwnership {
+    /// Opened by confirmed trader orders.
+    pub manual_base: i64,
+    /// Opened by confirmed bot orders.
+    pub bot_base: i64,
+    /// Opening orders without proven attribution.
+    pub unknown_base: i64,
+}
+
 struct SeenFill {
+    origin: FillAttribution,
+    ordinal: usize,
     details: FillDetails,
     fee_quote: Option<i64>,
     episode_id: u64,
 }
 
 struct ShortLot {
+    origin: FillAttribution,
+    ordinal: usize,
     quantity_base: i64,
     price_quote: i64,
 }
@@ -301,6 +317,8 @@ impl Episode {
                     .ok_or(EpisodeError::Overflow)?;
                 self.max_short_base = self.max_short_base.max(self.short_base);
                 self.lots.push_back(ShortLot {
+                    origin: fill.origin,
+                    ordinal: self.fill_count,
                     quantity_base: fill.quantity_base,
                     price_quote: fill.price_quote,
                 });
@@ -501,7 +519,7 @@ impl ObservedEpisode {
 
     /// Return whether a journal may omit this fill as a duplicate or old history.
     ///
-    /// Duplicates without new fee evidence and unseen fills at or before an
+    /// Duplicates without new fee or ownership evidence and unseen fills at or before an
     /// established flat boundary may be omitted. Without a baseline, unseen
     /// fills at or before the latest accepted snapshot would also precede any
     /// future flat baseline. Newer fills remain eligible for historical replay.
@@ -513,6 +531,7 @@ impl ObservedEpisode {
         match self.seen.get(&fill.id) {
             Some(previous) => {
                 previous.details == FillDetails::from(fill)
+                    && (fill.origin == FillAttribution::Unknown || previous.origin == fill.origin)
                     && fill
                         .fee_quote
                         .is_none_or(|fee| previous.fee_quote == Some(fee))
@@ -544,6 +563,64 @@ impl ObservedEpisode {
                 fill.details.price_quote,
             )
         })
+    }
+
+    /// Report only matched snapshots. A confirmed flat account has three zero balances.
+    #[must_use]
+    pub fn short_ownership(&self) -> Option<ShortOwnership> {
+        if !self.reconciled
+            || !matches!(
+                self.status,
+                EpisodeStatus::Flat | EpisodeStatus::Observing | EpisodeStatus::MarkUnavailable
+            )
+        {
+            return None;
+        }
+        let mut totals = ShortOwnership::default();
+        if let Some(episode) = &self.episode {
+            // All lots are positive and bounded by the checked short balance.
+            for lot in &episode.lots {
+                match lot.origin {
+                    FillAttribution::Manual => totals.manual_base += lot.quantity_base,
+                    FillAttribution::Bot => totals.bot_base += lot.quantity_base,
+                    FillAttribution::Unknown => totals.unknown_base += lot.quantity_base,
+                }
+            }
+        }
+        Some(totals)
+    }
+
+    /// Return the oldest unattributed open sell and its remaining FIFO quantity.
+    /// Re-observing this exact fill with a confirmed origin cannot open another lot.
+    #[must_use]
+    pub fn unassigned_short(&self) -> Option<(EpisodeFill, i64)> {
+        if !self.reconciled
+            || self.status != EpisodeStatus::Observing
+            || self.latest_snapshot.as_ref()?.outstanding_orders != 0
+        {
+            return None;
+        }
+        let episode = self.episode.as_ref()?;
+        let lot = episode
+            .lots
+            .iter()
+            .find(|lot| lot.origin == FillAttribution::Unknown)?;
+        let (id, seen) = self.seen.iter().find(|(_, seen)| {
+            seen.episode_id == episode.summary.id && seen.ordinal == lot.ordinal
+        })?;
+        Some((
+            EpisodeFill {
+                scope: self.scope.clone(),
+                id: id.clone(),
+                side: seen.details.side,
+                quantity_base: seen.details.quantity_base,
+                price_quote: seen.details.price_quote,
+                source_ns: seen.details.source_ns,
+                fee_quote: seen.fee_quote,
+                origin: seen.origin,
+            },
+            lot.quantity_base,
+        ))
     }
 
     /// Read the current diagnostic view and the most recent archived episode.
@@ -666,12 +743,31 @@ impl ObservedEpisode {
         let details = FillDetails::from(fill);
         if let Some(previous) = self.seen.get_mut(&fill.id) {
             if previous.details != details
+                || (fill.origin != FillAttribution::Unknown
+                    && previous.origin != FillAttribution::Unknown
+                    && previous.origin != fill.origin)
                 || previous
                     .fee_quote
                     .zip(fill.fee_quote)
                     .is_some_and(|(before, after)| before != after)
             {
                 return Err(EpisodeError::ConflictingFill);
+            }
+            if previous.origin == FillAttribution::Unknown
+                && fill.origin != FillAttribution::Unknown
+            {
+                previous.origin = fill.origin;
+                // The opening lot may already be partially or fully consumed.
+                if fill.side == HedgeSide::Sell
+                    && let Some(episode) = &mut self.episode
+                    && episode.summary.id == previous.episode_id
+                    && let Some(lot) = episode
+                        .lots
+                        .iter_mut()
+                        .find(|lot| lot.ordinal == previous.ordinal)
+                {
+                    lot.origin = fill.origin;
+                }
             }
             if let (None, Some(fee)) = (previous.fee_quote, fill.fee_quote) {
                 previous.fee_quote = Some(fee);
@@ -706,10 +802,13 @@ impl ObservedEpisode {
         let episode = self
             .episode
             .get_or_insert_with(|| Episode::new(fill.source_ns));
+        let ordinal = episode.fill_count;
         episode.book(fill)?;
         self.seen.insert(
             fill.id.clone(),
             SeenFill {
+                ordinal,
+                origin: fill.origin,
                 details,
                 fee_quote: fill.fee_quote,
                 episode_id: episode.summary.id,
@@ -1661,5 +1760,72 @@ mod tests {
             value["unknown_field"] = true.into();
             assert!(serde_json::from_value::<EpisodeEvent>(value).is_err());
         }
+    }
+
+    #[test]
+    fn ownership_follows_opening_lots_across_partial_covers_and_late_evidence() {
+        let mut tracker = ObservedEpisode::new(scope());
+        assert_eq!(tracker.short_ownership(), None);
+        tracker.apply(&snapshot(10, 0, None)).unwrap();
+        assert_eq!(tracker.short_ownership(), Some(ShortOwnership::default()));
+        let EpisodeEvent::Fill(mut entry) = fill(20, HedgeSide::Sell, 2 * CLIP, 1000, Some(0))
+        else {
+            unreachable!()
+        };
+        entry.origin = FillAttribution::Unknown;
+        tracker.apply(&EpisodeEvent::Fill(entry.clone())).unwrap();
+        assert_eq!(tracker.short_ownership(), None);
+        apply_all(
+            &mut tracker,
+            &[
+                fill(21, HedgeSide::Sell, CLIP, 1010, Some(0)),
+                fill(22, HedgeSide::Buy, CLIP, 990, Some(0)),
+                snapshot(30, -2 * CLIP, Some(1000)),
+            ],
+        );
+        assert_eq!(
+            tracker.short_ownership(),
+            Some(ShortOwnership {
+                manual_base: CLIP,
+                bot_base: 0,
+                unknown_base: CLIP
+            })
+        );
+        let before = tracker.view();
+        entry.origin = FillAttribution::Bot;
+        assert!(!tracker.can_skip_fill(&entry));
+        tracker.apply(&EpisodeEvent::Fill(entry.clone())).unwrap();
+        assert!(tracker.can_skip_fill(&entry));
+        assert_eq!(before, tracker.view());
+        assert_eq!(
+            tracker.short_ownership(),
+            Some(ShortOwnership {
+                manual_base: CLIP,
+                bot_base: CLIP,
+                unknown_base: 0
+            })
+        );
+        apply_all(
+            &mut tracker,
+            &[
+                fill(40, HedgeSide::Buy, CLIP + CLIP / 2, 990, Some(0)),
+                snapshot(50, -CLIP / 2, Some(990)),
+            ],
+        );
+        assert_eq!(
+            tracker.short_ownership(),
+            Some(ShortOwnership {
+                manual_base: CLIP / 2,
+                bot_base: 0,
+                unknown_base: 0
+            })
+        );
+        entry.origin = FillAttribution::Manual;
+        assert!(!tracker.can_skip_fill(&entry));
+        assert_eq!(
+            tracker.apply(&EpisodeEvent::Fill(entry)),
+            Err(EpisodeError::ConflictingFill)
+        );
+        assert_eq!(tracker.short_ownership(), None);
     }
 }

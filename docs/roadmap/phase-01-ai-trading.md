@@ -1,6 +1,35 @@
 # Phase 1 AI trading implementation plan
 
-## Current scope override — 2026-12-08
+## Shared BTC hedge policy — 2026-12-12
+
+The trader approved emergency reductions across both manual and bot shorts.
+The opt-in Rust policy is for offline evaluation only. It has no live caller.
+The earlier restriction on automatic additions remains in force for execution.
+
+- Start with 0.01 BTC clips. Reserve pending sells against the 0.10 BTC bot
+  limit and 0.30 BTC combined ceiling. Stricter account limits still apply.
+  The trader plans to add up to 0.20 BTC manually and controls those orders.
+- Block new bot shorts while combined manual and bot short exposure including
+  pending sells is at least 0.10 BTC. Below 0.10 BTC, a new qualifying signal
+  can permit a clip without waiting for a flat position. Pending buys do not
+  release capacity. This gate uses BTC short size, independent of option delta.
+- Only a configured delta emergency allows this policy to buy back confirmed
+  manual lots. Reassess after each reduce-only clip. Target ±0.001 BTC only
+  in defense. Skip clips that would cross the opposite edge of the band.
+- The observed FIFO ledger and dashboard separate manual, bot and unattributed
+  opening lots. Covers consume oldest lots regardless of who initiated the buy.
+  The displayed threshold counts filled shorts only. It is informational.
+  Authenticated Thalex cover fills matching private, reconciled dashboard
+  receipts are operator-initiated. They appear as `manual (desk)` in activity.
+  For external shorts the trader can mark the oldest unattributed open sell
+  as manual, one fill at a time. The journal binds the declaration to that fill.
+  It affects observed accounting only. See the [first testnet checklist](../superpowers/reports/2026-12-12-manual-short-testnet.md).
+- Before runtime integration, establish evidence for future bot entries,
+  define emergency thresholds and entry evidence, validate
+  alerts and manual override, and replay adverse moves. News alone has no
+  execution authority. No automated order route has been enabled.
+
+## Earlier scope override — 2026-12-08
 
 The user prioritizes the trader-led hedge assistant and defers autonomous
 strategy entries. This override and the

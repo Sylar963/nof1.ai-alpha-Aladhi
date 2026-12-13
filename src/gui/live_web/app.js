@@ -126,6 +126,19 @@ function formatNumber(value, kind = 'number') {
   return kind === 'bps' ? `${number} bps` : number;
 }
 
+function shortOwnershipNote(lots) {
+  if (!lots || ![lots.manual_btc, lots.bot_btc, lots.unknown_btc].every(n => hasNumber(n) && n >= 0)) return '';
+  const parts = [
+    'Open shorts (BTC, FIFO)',
+    `Manual ${formatNumber(lots.manual_btc)}`,
+    `Bot ${formatNumber(lots.bot_btc)}`,
+    `Unattributed ${formatNumber(lots.unknown_btc)}`,
+  ];
+  if (lots.at_add_threshold === true) parts.push('Overwatch threshold reached');
+  if (lots.unknown_btc > 0) parts.push('Ownership unverified');
+  return parts.join(' · ');
+}
+
 function formatAge(value) {
   if (!hasNumber(value) || value < 0) return UNAVAILABLE;
   if (value < 1000) return `${numberFormat.format(value)} ms`;
@@ -714,6 +727,29 @@ function paintShadowExit(doc, snapshot, transportFailed = false) {
   value('post-available', margin?.post_available, 'money');
 }
 
+function manualReview(snapshot, offline) {
+  const hedge = snapshot?.hedge;
+  const lot = hedge?.short_ownership?.review;
+  if (offline || snapshot?.mode !== 'manual_testnet' || snapshot.control?.cover_available !== true ||
+      snapshot.connection?.account !== 'live' || snapshot.connection?.activity !== 'live' ||
+      !hedge?.reconciled || hedge.journal_status !== 'durable' || !lot?.token ||
+      ![lot.time_ms, lot.price, lot.opened_btc, lot.remaining_btc].every(n => hasNumber(n) && n > 0) ||
+      lot.remaining_btc > lot.opened_btc) return null;
+  const opened = new Date(lot.time_ms).toLocaleString();
+  const label = `Sold ${lot.opened_btc} BTC at $${lot.price} on ${opened}. ${lot.remaining_btc} BTC remains open.`;
+  return { label, token: lot.token, control: snapshot.control.token };
+}
+
+async function recordManualLot(review) {
+  const response = await fetch('/api/live/manual-short', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Control-Token': review.control },
+    body: JSON.stringify({ token: review.token }), signal: AbortSignal.timeout(7000),
+  });
+  if (response.status === 204) return 'Recorded your manual short. No order sent.';
+  if (response.status === 409) return 'Hedge evidence changed. Review the current fill before confirming.';
+  return 'Confirmation unavailable. Check the ownership breakdown and journal status.';
+}
+
 function startDashboard(doc) {
   const byId = (id) => doc.getElementById(id);
   const value = (id, input, kind, signed) => setValue(byId(id), input, kind, signed);
@@ -721,9 +757,31 @@ function startDashboard(doc) {
   const optional = (id, text) => setOptionalText(byId(id), text);
   const updateCommandDesk = startCommandDesk(doc);
   let latest = null;
+  let review = null;
+  let recording = false;
+  const markManual = byId('confirm-manual');
+  markManual.addEventListener('click', async () => {
+    const selected = review;
+    if (!selected || recording || !window.confirm(selected.label + '\n\nDid you open this short yourself? This records ownership only. No order will be sent.')) return;
+    recording = true;
+    markManual.disabled = true;
+    optional('manual-result', 'Recording ownership…');
+    try {
+      optional('manual-result', await recordManualLot(selected));
+    } catch {
+      optional('manual-result', 'Confirmation response lost. Check the ownership breakdown before trying again.');
+    } finally {
+      recording = false;
+    }
+  });
 
   function paintHealth(snapshot, transportError = '') {
     updateCommandDesk(snapshot, transportError);
+    globalThis.hedgeCharts?.update(snapshot, transportError);
+    review = manualReview(snapshot, transportError);
+    byId('manual-review').hidden = !review;
+    markManual.disabled = recording || !review;
+    setText(byId('manual-lot'), review?.label || '');
     const connection = snapshot?.connection;
     const accountFeed = transportError ? feedAfterFailure(Boolean(snapshot)) : connection?.account;
     const activityFeed = transportError ? feedAfterFailure(Boolean(snapshot)) : connection?.activity;
@@ -747,6 +805,8 @@ function startDashboard(doc) {
     const hedgeFreshness = freshnessBadge(accountFeed, hasHedgeData);
     badge('hedge-freshness', hedgeFreshness === feedBadges.stale ? hedgeFreshness : null);
     badge('hedge-valuation', episodeValuationBadge(hedge, transportError));
+    const matched = accountFeed === 'live' && activityFeed === 'live' && hedge?.reconciled === true;
+    optional('short-ownership', matched ? shortOwnershipNote(hedge.short_ownership) : '');
     paintShadowExit(doc, snapshot, Boolean(transportError));
     badge('readiness-freshness', transportError ? freshnessBadge(accountFeed, snapshot?.readiness.length > 0) : null);
   }
@@ -858,6 +918,40 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
   if (require.main === module && process.argv.includes('--self-test')) {
     const assert = require('node:assert/strict');
     const { test } = require('node:test');
+
+    test('manual attribution is unavailable on stale, pending or read-only snapshots', () => {
+      const snapshot = { mode: 'manual_testnet', control: { cover_available: true, token: 'secret' },
+        connection: { account: 'live', activity: 'live' },
+        hedge: { reconciled: true, journal_status: 'durable', short_ownership: { review: {
+          token: 'lot', time_ms: 1900000000000, remaining_btc: 0.01, opened_btc: 0.02, price: 95000,
+        } } } };
+      assert.match(manualReview(snapshot, false).label, /0.02 BTC.*95000.*0.01 BTC/);
+      assert.equal(manualReview(snapshot, true), null);
+      assert.equal(manualReview({ ...snapshot, mode: 'read_only' }, false), null);
+      snapshot.hedge.reconciled = false;
+      assert.equal(manualReview(snapshot, false), null);
+    });
+
+    test('manual confirmation sends only the reviewed token and never retries', async (context) => {
+      const calls = [];
+      context.mock.method(globalThis, 'fetch', async (url, options) => {
+        calls.push([url, options]);
+        return { status: 409 };
+      });
+      assert.match(await recordManualLot({ token: 'lot', control: 'secret' }), /changed/);
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0][0], '/api/live/manual-short');
+      assert.equal(calls[0][1].headers['X-Control-Token'], 'secret');
+      assert.deepEqual(JSON.parse(calls[0][1].body), { token: 'lot' });
+    });
+
+    test('FIFO inventory shows unknown exposure and clears missing data', () => {
+      assert.equal(shortOwnershipNote(null), '');
+      assert.equal(shortOwnershipNote({ manual_btc: 0.1 }), '');
+      const lots = { manual_btc: 0, bot_btc: 0, unknown_btc: 0.1, at_add_threshold: true };
+      assert.match(shortOwnershipNote(lots), /Unattributed 0.1.*Overwatch threshold reached.*Ownership unverified/);
+      assert.doesNotMatch(shortOwnershipNote({ ...lots, at_add_threshold: false }), /Overwatch/);
+    });
 
     test('readiness distinguishes configuration, unsupported proofs and partial data', () => {
       assert.deepEqual(readinessBadges.needs_config, ['Needs configuration', 'amber']);

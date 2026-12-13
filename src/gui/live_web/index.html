@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="dark">
   <title>Hedge Desk · Thalex testnet</title>
   <link rel="stylesheet" href="/style.css">
+  <script src="/charts.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -18,17 +19,20 @@
           <p id="dashboard-mode">Thalex testnet · Read only</p>
         </div>
       </div>
+      <nav class="desk-nav" aria-label="Desk sections">
+        <a href="#market">Market</a><a href="#hedge-title">Hedge</a><a href="#positions-title">Positions</a><a href="#activity-title">Fills</a><a href="#command-desk">Commands</a>
+      </nav>
       <div class="feeds" aria-label="Connection health">
         <div class="feed">
-          <span class="feed-name">Account feed</span>
+          <span class="feed-name">Account</span>
           <span id="account-feed" class="badge" data-tone="amber" role="status" tabindex="-1">Connecting</span>
         </div>
         <div class="feed">
-          <span class="feed-name">Activity feed</span>
+          <span class="feed-name">Activity</span>
           <span id="activity-feed" class="badge" data-tone="amber" role="status">Connecting</span>
         </div>
         <div class="feed account-age">
-          <span class="feed-name">Account data age</span>
+          <span class="feed-name">Age</span>
           <span id="account-age" class="age-value unavailable">Unavailable</span>
         </div>
       </div>
@@ -39,6 +43,67 @@
     <p id="demo-banner" class="demo-banner" role="status" hidden><strong>Demo</strong> <span>Synthetic data</span></p>
     <p id="connection-note" class="connection-note" role="status" hidden></p>
 
+    <dl class="ticker-strip panel" aria-label="Current portfolio">
+      <div><dt>Equity · USD</dt><dd id="desk-equity">—</dd></div>
+      <div><dt>Open P&amp;L</dt><dd id="desk-pnl">—</dd></div>
+      <div><dt>Net Δ · BTC</dt><dd id="desk-delta">—</dd></div>
+      <div><dt>Cash Γ</dt><dd id="desk-gamma">—</dd></div>
+      <div><dt>Margin used</dt><dd id="desk-margin">—</dd></div>
+      <div><dt>Perp · BTC</dt><dd id="desk-inventory">—</dd></div>
+    </dl>
+
+    <div class="terminal" id="market">
+      <section class="panel market-chart" aria-label="BTC market charts">
+        <div class="chart-head">
+          <div class="symbol-block"><span class="coin" aria-hidden="true">₿</span><div><strong>BTCUSDT</strong><small id="market-source">Loading market data</small></div></div>
+          <strong id="market-price">—</strong>
+          <div id="timeframes" class="segmented" aria-label="Candle interval">
+            <button data-tf="1">1m</button><button data-tf="3">3m</button><button data-tf="6" aria-pressed="true">6m</button><button data-tf="15">15m</button><button data-tf="60">1h</button>
+          </div>
+          <button id="expand-chart" aria-pressed="false" title="Expand chart or restore portfolio panel">Expand</button>
+        </div>
+        <div class="overlays" aria-label="Price overlays">
+          <button data-layer="or" title="20:00–20:15 Tijuana opening range">OR</button>
+          <button data-layer="targets">Targets</button>
+          <button data-layer="fit" title="Include the current session levels in the price scale">Fit levels</button>
+          <button data-layer="spotRange" title="Use the separate spot opening range instead of the candle source">Spot OR</button>
+          <button data-layer="sessions" title="Local trading session windows, independent of the opening range">Sessions</button>
+          <button data-layer="spot">Spot</button>
+          <button data-layer="perp">Perp</button>
+          <button data-layer="index" title="Thalex BTC/USD index in USD, compared to BTCUSDT">Thalex index</button>
+          <button data-layer="mark" title="Thalex BTC perpetual mark in USD">Mark</button>
+          <button data-layer="entry" title="Observed average perp entry, before costs">Avg entry</button>
+          <button data-layer="sigma" title="Price mean plus and minus two standard deviations over 30 candles">±2σ</button>
+          <button data-layer="fills" title="Recent BTC-PERPETUAL fills at execution price">Fills</button>
+        </div>
+        <div class="chart-foot">
+          <button data-layer="z">Z-score</button>
+          <select id="z-kind" aria-label="Z-score series"><option value="speed_z">Velocity</option><option value="price_z">Price</option><option value="accel_z">Acceleration</option><option value="basis_z">Basis</option></select>
+          <button data-layer="basis">Basis</button>
+          <button data-layer="comparison">Indices</button>
+          <button data-layer="portfolio">Portfolio</button>
+          <div class="zoom"><button id="zoom-out" aria-label="Zoom out">−</button><button id="zoom-in" aria-label="Zoom in">+</button><button id="follow">Latest</button></div>
+        </div>
+        <div class="chart-readout"><span id="market-ohlc">Waiting for candles…</span><span id="market-clock"></span></div>
+        <div class="plot" id="plot"><canvas id="market-canvas" tabindex="0" aria-label="Candles and indicators. Arrow keys pan, plus and minus zoom, End returns to the latest candle."></canvas><span id="market-empty" role="status">Loading BTC history…</span></div>
+        <div class="market-notes"><span id="range-status"></span><span id="feed-status" role="status"></span></div>
+        <details class="chart-help"><summary>Chart guide &amp; data sources</summary>
+          <p>Drag to pan, scroll to zoom, double-click to follow the latest candle. All market times use Tijuana. OR uses 15 one-minute bars from 20:00. Targets start 0.33% from midpoint and step outward by 2 ranges. Use Fit levels to include distant targets. Spot OR switches the range and targets to Binance spot.</p>
+          <p>Binance BTCUSDT candles use the perpetual market when available. Basis is the perpetual premium to spot in bps. Thalex overlays use USD without an FX conversion. B and S mark recent Thalex perpetual buys and sells. Only recorded observations appear.</p>
+          <p>Z-scores use the latest 30 consecutive bars, including the current bar. The ±2σ overlay shows the rolling price mean plus and minus two population standard deviations. Velocity uses close-to-close bps, acceleration uses the change in velocity. The developing candle is provisional. Portfolio samples come from durable account observations in ten-second buckets. Missing intervals appear as gaps. Hedge P&amp;L includes known fees and excludes funding and exit costs. The defensive band is a reference only. These are candle statistics, not tick-speed execution signals.</p>
+          <p>Session shading uses 09:00–15:00 Tokyo and 09:30–16:00 New York local time on every calendar day. These are visual references for BTC, including weekends.</p>
+        </details>
+      </section>
+      <aside id="risk-rail" aria-label="Portfolio charts and controls">
+        <section class="panel risk-card">
+          <div class="chart-head"><h2>Portfolio</h2><div class="segmented" id="history-window"><button data-window="1800">30m</button><button data-window="7200">2h</button><button data-window="86400">1d</button><button data-window="172800">2d</button></div></div>
+          <div class="risk-label"><select id="metric-kind" aria-label="Account chart"><option value="equity">Equity · USD</option><option value="hedge">Hedge P&amp;L · USD</option><option value="margin">Margin · %</option><option value="index">Thalex index · USD</option></select><strong id="history-value">—</strong></div>
+          <canvas id="equity-chart" aria-label="Account metric history"></canvas>
+          <div class="risk-label"><span>Net delta · BTC</span><strong id="delta-value">—</strong></div>
+          <canvas id="delta-chart" aria-label="Net delta history with defensive reference band"></canvas>
+          <div class="risk-label"><button data-layer="band" id="band-toggle">Defensive band ±0.001</button><span id="history-clock"></span></div>
+          <div class="exposure"><div><a href="#hedge-title">Shorts / add threshold ↘</a><strong id="short-total">—</strong></div><div class="capacity"><i id="capacity-used"></i></div><p id="short-parts">Waiting for reconciliation</p></div>
+        </section>
     <section id="command-desk" class="panel command-panel" data-desk-mode="commands" aria-labelledby="command-title">
       <div class="panel-heading">
         <h2 id="command-title">Command desk</h2>
@@ -98,6 +163,9 @@
         </details>
       </div>
     </section>
+
+      </aside>
+    </div>
 
     <section class="panel account-panel" aria-labelledby="account-title">
       <div class="panel-heading">
@@ -327,6 +395,12 @@
             </div>
             <div class="metric"><dt>P&amp;L target</dt><dd id="hedge-target" class="unavailable">Unavailable</dd></div>
           </dl>
+          <p id="short-ownership" class="panel-message" hidden></p>
+          <div id="manual-review" class="panel-message" hidden>
+            <span id="manual-lot"></span>
+            <button id="confirm-manual" type="button">Mark as my short</button>
+          </div>
+          <p id="manual-result" class="panel-message" role="status" hidden></p>
           <dl class="hedge-health">
             <div><dt>Fill history</dt><dd id="hedge-history" class="badge" data-tone="neutral">Unavailable</dd></div>
             <div><dt>Reconciliation</dt><dd id="hedge-reconciliation" class="badge" data-tone="neutral">Unavailable</dd></div>

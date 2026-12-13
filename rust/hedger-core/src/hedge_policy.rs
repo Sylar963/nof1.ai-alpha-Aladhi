@@ -8,6 +8,11 @@ pub const BASE_ATOMS_PER_UNIT: i64 = 1_000_000_000;
 pub const QUOTE_ATOMS_PER_UNIT: i64 = 1_000_000;
 /// Requested market order quantity, 0.01 underlying units.
 pub const CLIP_BASE: i64 = BASE_ATOMS_PER_UNIT / 100;
+/// Shared BTC short threshold for blocking new bot additions, in base atoms.
+pub const BOT_CAP: i64 = 10 * CLIP_BASE;
+const COMBINED_CAP: i64 = 30 * CLIP_BASE;
+/// Half-width of the defensive BTC delta band, in base atoms.
+pub const DEFENSIVE_BAND: i64 = BASE_ATOMS_PER_UNIT / 1000;
 /// Maximum time from local receipt of triggering evidence to order submission.
 pub const INTENT_DEADLINE_NS: u64 = 350_000_000;
 
@@ -31,6 +36,9 @@ pub struct HedgeRoute {
 pub struct HedgeConfig {
     /// Approved perpetual route.
     pub route: HedgeRoute,
+    /// Opt in to the shared BTC hedge policy. Legacy configurations remain bot-only.
+    #[serde(default)]
+    pub collaborative_btc: bool,
     /// Inclusive lower delta target in base atoms.
     pub target_min_delta_base: i64,
     /// Inclusive upper delta target in base atoms.
@@ -77,6 +85,15 @@ impl HedgeConfig {
         {
             return Err(InvalidConfig("hedge route requires all identifiers".into()));
         }
+        if self.collaborative_btc
+            && (self.route.underlying != "BTC"
+                || self.emergency_min_delta_base >= -DEFENSIVE_BAND
+                || self.emergency_max_delta_base <= DEFENSIVE_BAND)
+        {
+            return Err(InvalidConfig(
+                "shared BTC emergency bounds must surround the defensive band".into(),
+            ));
+        }
         if self.emergency_min_delta_base >= self.target_min_delta_base
             || self.target_min_delta_base > self.target_max_delta_base
             || self.target_max_delta_base >= self.emergency_max_delta_base
@@ -104,6 +121,15 @@ impl HedgeConfig {
     }
 }
 
+/// Confirmed ownership for the same account, route and revision as the portfolio.
+/// Omit this evidence when ownership of any open lot is uncertain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SharedInventory {
+    /// Remaining short quantity opened by the trader.
+    pub manual_short_base: i64,
+}
+
 /// Reconciled portfolio state, normalized for one route with complete delta and order exposure.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -126,6 +152,8 @@ pub struct PortfolioRisk {
     pub gross_short_base: i64,
     /// Positive magnitude of the bot-owned short inventory on the execution route.
     pub bot_short_base: i64,
+    /// Required for shared BTC decisions.
+    pub shared_inventory: Option<SharedInventory>,
     /// Open or unresolved orders already included in the reconciled portfolio.
     pub outstanding_orders: u32,
     /// Maximum additional short exposure if observed sell orders fill, in base atoms.
@@ -268,6 +296,8 @@ pub enum NoAction {
     IntentPending,
     /// Gross short inventory would exceed its limit.
     PerpInventoryLimit,
+    /// Combined exposure blocks additions or the clip would exceed the bot allocation.
+    Overwatch,
     /// Proposed order would exceed the open-order limit.
     OrderCountLimit,
     /// Available margin would fall below the configured floor.
@@ -566,6 +596,7 @@ impl HedgePolicy {
                     || (portfolio.version == last.version && portfolio != last)
             })
             || !portfolio.is_consistent()
+            || (self.config.collaborative_btc && !portfolio.valid_shared_inventory())
         {
             return Err(DataUnavailable::Portfolio);
         }
@@ -580,12 +611,18 @@ impl HedgePolicy {
             .contains(&delta)
         {
             self.emergency = true;
-        } else if (self.config.target_min_delta_base..=self.config.target_max_delta_base)
-            .contains(&delta)
-        {
+        } else if self.target_band().contains(&delta) {
             self.emergency = false;
         }
         Ok(portfolio)
+    }
+
+    fn target_band(&self) -> std::ops::RangeInclusive<i64> {
+        if self.config.collaborative_btc && self.emergency {
+            -DEFENSIVE_BAND..=DEFENSIVE_BAND
+        } else {
+            self.config.target_min_delta_base..=self.config.target_max_delta_base
+        }
     }
 
     fn observe_equity(&mut self, value: i64) {
@@ -634,7 +671,7 @@ impl HedgePolicy {
             );
         let candidate = if self.emergency {
             Candidate {
-                side: if portfolio.net_delta_base > self.config.target_max_delta_base {
+                side: if portfolio.net_delta_base > *self.target_band().end() {
                     HedgeSide::Sell
                 } else {
                     HedgeSide::Buy
@@ -734,6 +771,8 @@ impl HedgePolicy {
 
         let clip = i128::from(CLIP_BASE);
         let delta = i128::from(portfolio.net_delta_base);
+        let shared = self.config.collaborative_btc;
+        let band = self.target_band();
         let margin_cost = match side {
             HedgeSide::Sell => {
                 if !portfolio.has_manual_long_call {
@@ -743,22 +782,34 @@ impl HedgePolicy {
                     return Err(NoAction::ExistingLongPerpetual);
                 }
                 let sell = clip + i128::from(portfolio.outstanding_sell_base);
-                if delta - sell < i128::from(self.config.target_min_delta_base) {
+                // Only confirmed covers free capacity. Pending sells count before the new clip.
+                let committed_short = i128::from(portfolio.gross_short_base)
+                    + i128::from(portfolio.outstanding_sell_base);
+                if shared
+                    && (committed_short >= i128::from(BOT_CAP)
+                        || i128::from(portfolio.bot_short_base) + sell > i128::from(BOT_CAP))
+                {
+                    return Err(NoAction::Overwatch);
+                }
+                if delta - sell < i128::from(*band.start()) {
                     return Err(NoAction::ClipCrossesTarget);
                 }
-                if i128::from(portfolio.gross_short_base) + sell
-                    > i128::from(self.config.max_gross_short_base)
-                {
+                let cap = if shared {
+                    self.config.max_gross_short_base.min(COMBINED_CAP)
+                } else {
+                    self.config.max_gross_short_base
+                };
+                if committed_short + clip > i128::from(cap) {
                     return Err(NoAction::PerpInventoryLimit);
                 }
                 execution.sell_margin_quote
             }
             HedgeSide::Buy => {
                 let buy = clip + i128::from(portfolio.outstanding_buy_base);
-                if delta + buy > i128::from(self.config.target_max_delta_base) {
+                if delta + buy > i128::from(*band.end()) {
                     return Err(NoAction::ClipCrossesTarget);
                 }
-                if i128::from(portfolio.bot_short_base) < buy
+                if (!(shared && self.emergency) && i128::from(portfolio.bot_short_base) < buy)
                     || -i128::from(portfolio.venue_perp_base) < buy
                 {
                     return Err(NoAction::InsufficientBotShort);
@@ -776,6 +827,15 @@ impl HedgePolicy {
 }
 
 impl PortfolioRisk {
+    fn valid_shared_inventory(&self) -> bool {
+        let Some(inventory) = self.shared_inventory else {
+            return false;
+        };
+        inventory.manual_short_base >= 0
+            && i128::from(inventory.manual_short_base) + i128::from(self.bot_short_base)
+                == -i128::from(self.venue_perp_base)
+    }
+
     fn is_consistent(&self) -> bool {
         self.bot_short_base >= 0
             && self.gross_short_base >= self.bot_short_base
@@ -818,6 +878,7 @@ mod tests {
                 underlying: "BTC".into(),
                 quote_currency: "USD".into(),
             },
+            collaborative_btc: false,
             target_min_delta_base: 0,
             target_max_delta_base: 2 * CLIP_BASE,
             emergency_min_delta_base: -2 * CLIP_BASE,
@@ -846,6 +907,7 @@ mod tests {
             venue_perp_base: -2 * CLIP_BASE,
             gross_short_base: 2 * CLIP_BASE,
             bot_short_base: 2 * CLIP_BASE,
+            shared_inventory: None,
             outstanding_orders: 0,
             outstanding_sell_base: 0,
             outstanding_buy_base: 0,
@@ -1266,5 +1328,163 @@ mod tests {
             .unwrap()
             .remove("equity_giveback_quote");
         assert!(serde_json::from_value::<HedgeConfig>(value).is_err());
+    }
+
+    fn shared_config() -> HedgeConfig {
+        HedgeConfig {
+            collaborative_btc: true,
+            max_gross_short_base: 40 * CLIP_BASE,
+            ..config()
+        }
+    }
+
+    fn shared_position(bot: i64, manual: i64, delta: i64) -> PortfolioRisk {
+        PortfolioRisk {
+            net_delta_base: delta,
+            bot_short_base: bot * CLIP_BASE,
+            gross_short_base: (bot + manual) * CLIP_BASE,
+            venue_perp_base: -(bot + manual) * CLIP_BASE,
+            shared_inventory: Some(SharedInventory {
+                manual_short_base: manual * CLIP_BASE,
+            }),
+            ..portfolio()
+        }
+    }
+
+    fn decide(config: HedgeConfig, position: &PortfolioRisk) -> Decision {
+        HedgePolicy::new(config.clone(), 1)
+            .unwrap()
+            .evaluate(&PolicyInput {
+                route: &config.route,
+                now_ns: NOW,
+                trigger_received_ns: NOW,
+                portfolio: Some(position),
+                execution: Some(&execution()),
+                technical: Some(&technical(LevelSignal::BullishReversal, 1.0)),
+            })
+    }
+
+    #[test]
+    fn shared_emergency_can_cover_manual_shorts_only_with_confirmed_ownership() {
+        let mut position = shared_position(0, 20, -4 * CLIP_BASE);
+        let cover = intent(decide(shared_config(), &position));
+        assert_eq!(cover.reason, HedgeReason::DeltaEmergency);
+        assert!(cover.reduce_only);
+        assert_eq!(cover.quantity_base, CLIP_BASE);
+        assert_eq!(
+            decide(config(), &position),
+            Decision::NoAction(NoAction::InsufficientBotShort)
+        );
+        position.net_delta_base = 0;
+        assert_eq!(
+            decide(shared_config(), &position),
+            Decision::NoAction(NoAction::InsufficientBotShort)
+        );
+        position.net_delta_base = -4 * CLIP_BASE;
+        position.venue_perp_base += 1;
+        assert_eq!(
+            decide(shared_config(), &position),
+            Decision::DataUnavailable(DataUnavailable::Portfolio)
+        );
+        position.shared_inventory = None;
+        assert_eq!(
+            decide(shared_config(), &position),
+            Decision::DataUnavailable(DataUnavailable::Portfolio)
+        );
+    }
+
+    #[test]
+    fn shared_overwatch_ends_below_combined_threshold_without_going_flat() {
+        let config = shared_config();
+        let mut policy = HedgePolicy::new(config.clone(), 1).unwrap();
+        for (version, bot, manual) in [(1, 10, 20), (2, 0, 10), (3, 4, 6), (4, 4, 5)] {
+            let mut position = shared_position(bot, manual, 7 * CLIP_BASE);
+            position.version = version;
+            let result = policy.evaluate(&PolicyInput {
+                route: &config.route,
+                now_ns: NOW,
+                trigger_received_ns: NOW,
+                portfolio: Some(&position),
+                execution: Some(&execution()),
+                technical: None,
+            });
+            if version < 4 {
+                assert_eq!(result, Decision::NoAction(NoAction::Overwatch));
+            } else {
+                let order = intent(result);
+                assert_eq!(
+                    (order.side, order.quantity_base),
+                    (HedgeSide::Sell, CLIP_BASE)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shared_overwatch_reserves_pending_sells_and_rechecks_before_submission() {
+        let config = shared_config();
+        let mut policy = HedgePolicy::new(config.clone(), 1).unwrap();
+        let mut position = shared_position(4, 5, 7 * CLIP_BASE);
+        let input = PolicyInput {
+            route: &config.route,
+            now_ns: NOW,
+            trigger_received_ns: NOW,
+            portfolio: Some(&position),
+            execution: Some(&execution()),
+            technical: None,
+        };
+        let order = intent(policy.evaluate(&input));
+        let changed = PortfolioRisk {
+            version: 2,
+            outstanding_orders: 1,
+            outstanding_sell_base: CLIP_BASE,
+            ..position.clone()
+        };
+        assert_eq!(
+            policy.authorize_submission(
+                order.id,
+                &PolicyInput {
+                    portfolio: Some(&changed),
+                    ..input
+                }
+            ),
+            Err(IntentError::Rejected(Rejection::NoAction(
+                NoAction::Overwatch
+            )))
+        );
+        position = shared_position(9, 0, 7 * CLIP_BASE);
+        position.outstanding_orders = 1;
+        position.outstanding_sell_base = 1;
+        assert_eq!(
+            decide(shared_config(), &position),
+            Decision::NoAction(NoAction::Overwatch)
+        );
+    }
+
+    #[test]
+    fn shared_defense_cannot_cross_opposite_edge_even_inside_normal_band() {
+        let config = shared_config();
+        let mut policy = HedgePolicy::new(config.clone(), 1).unwrap();
+        for (version, delta, expected) in [
+            (1, -4 * CLIP_BASE, None),
+            (2, -CLIP_BASE / 2, Some(NoAction::ClipCrossesTarget)),
+            (3, -CLIP_BASE + DEFENSIVE_BAND, None),
+        ] {
+            let mut position = shared_position(0, 20, delta);
+            position.version = version;
+            let result = policy.evaluate(&PolicyInput {
+                route: &config.route,
+                now_ns: NOW,
+                trigger_received_ns: NOW,
+                portfolio: Some(&position),
+                execution: Some(&execution()),
+                technical: None,
+            });
+            if let Some(reason) = expected {
+                assert_eq!(result, Decision::NoAction(reason));
+            } else {
+                policy.release_unsubmitted(intent(result).id).unwrap();
+            }
+        }
     }
 }

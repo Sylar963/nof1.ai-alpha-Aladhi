@@ -1,7 +1,79 @@
 //! Adapts the one-shot testnet cover and its private receipt for the control UI.
 
+use hedger_core::portfolio::AccountKey;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
+
+// None quarantines duplicate order claims. Only exact native execution terms match.
+type Terms = BTreeMap<String, (i64, i64)>;
+type Orders = BTreeMap<String, BTreeMap<String, Option<Terms>>>;
+
+#[derive(Clone, Default)]
+pub(crate) struct DeskCovers(Arc<RwLock<Orders>>);
+
+impl DeskCovers {
+    #[cfg(test)]
+    pub(crate) fn record_fixture(
+        &self,
+        account: &str,
+        order: &str,
+        trade: &str,
+        quantity: i64,
+        price: i64,
+    ) {
+        self.0
+            .write()
+            .unwrap()
+            .entry(account.into())
+            .or_default()
+            .insert(
+                order.into(),
+                Some(Terms::from([(trade.into(), (quantity, price))])),
+            );
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn reload(&self, directory: &Path) {
+        // Read private files off the feed path. Swap only the finished lookup table.
+        let next = unix::read_covers(directory).unwrap_or_default();
+        if let Ok(mut index) = self.0.write() {
+            let old = std::mem::replace(&mut *index, next);
+            drop(index);
+            drop(old);
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn reload(&self, _directory: &Path) {}
+
+    pub(crate) fn matches(
+        &self,
+        account: &AccountKey,
+        id: &str,
+        quantity: i64,
+        price: i64,
+    ) -> bool {
+        if account.venue != "thalex-testnet" {
+            return false;
+        }
+        let mut parts = id.split(':');
+        let (Some(trade), Some(order), Some("" | "0"), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        self.0.read().is_ok_and(|index| {
+            index
+                .get(&account.account)
+                .and_then(|orders| orders.get(order))
+                .and_then(Option::as_ref)
+                .and_then(|fills| fills.get(trade))
+                == Some(&(quantity, price))
+        })
+    }
+}
 
 /// The execution result shown in the browser without private receipt contents.
 #[derive(Clone, Debug, Serialize)]
@@ -134,6 +206,10 @@ mod unix {
     }
 
     fn read_existing_receipt(path: &Path) -> io::Result<Option<ExecutionReply>> {
+        Ok(read_content(path)?.map(|content| receipt_reply(&content).unwrap_or_else(unknown)))
+    }
+
+    fn read_content(path: &Path) -> io::Result<Option<String>> {
         let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -154,7 +230,7 @@ mod unix {
         if content.len() as u64 > MAX_RECEIPT_BYTES {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(Some(receipt_reply(&content).unwrap_or_else(unknown)))
+        Ok(Some(content))
     }
 
     fn same_file(left: &Metadata, right: &Metadata) -> bool {
@@ -179,12 +255,19 @@ mod unix {
     }
 
     fn receipt_reply(content: &str) -> Option<ExecutionReply> {
-        let records = content
+        validated_reply(&records(content)?)
+    }
+
+    fn records(content: &str) -> Option<Vec<Value>> {
+        content
             .strip_suffix('\n')?
             .splitn(4, '\n')
             .map(parse_checked_json)
             .collect::<Result<Vec<_>, _>>()
-            .ok()?;
+            .ok()
+    }
+
+    fn validated_reply(records: &[Value]) -> Option<ExecutionReply> {
         let (intent, results) = records.split_first()?;
         let before = intent["before_position_base_nanos"].as_i64()?;
         let request = &intent["request"];
@@ -282,6 +365,78 @@ mod unix {
             )),
             _ => None,
         }
+    }
+
+    pub(super) fn read_covers(directory: &Path) -> Option<super::Orders> {
+        let meta = fs::symlink_metadata(directory).ok()?;
+        if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 {
+            return None;
+        }
+        let mut index = super::Orders::new();
+        let mut budget = 16 * 1024 * 1024usize;
+        for (i, entry) in fs::read_dir(directory).ok()?.enumerate() {
+            if i >= 4096 {
+                return None;
+            }
+            let entry = entry.ok()?;
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("cover-"))
+                .and_then(|s| s.strip_suffix(".ndjson"))
+            else {
+                continue;
+            };
+            if id.len() != 32 || !valid_request_id(id) {
+                continue;
+            }
+            let Ok(Some(content)) = read_content(&entry.path()) else {
+                continue;
+            };
+            budget = budget.checked_sub(content.len())?;
+            let Some(rows) = records(&content) else {
+                continue;
+            };
+            let [intent, ack, end] = rows.as_slice() else {
+                continue;
+            };
+            if validated_reply(&rows).is_none_or(|reply| reply.status != "reconciled") {
+                continue;
+            }
+            let Some(account) = intent["account"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let order = end["order_id"].as_str()?;
+            let claims = index.entry(account.to_owned()).or_default();
+            let terms = cover_terms(&ack["acknowledgement"], end);
+            claims
+                .entry(order.to_owned())
+                .and_modify(|claim| *claim = None)
+                .or_insert(terms);
+        }
+        Some(index)
+    }
+
+    fn cover_terms(ack: &Value, end: &Value) -> Option<super::Terms> {
+        let fills = end["fills"].as_object()?;
+        if !ack["fills"].is_null() && ack["fills"] != end["fills"] {
+            return None;
+        }
+        if !end["history_trades"].is_null() {
+            for (id, fill) in end["history_trades"]["fills"].as_object()? {
+                if fills.get(id) != Some(fill) {
+                    return None;
+                }
+            }
+        }
+        fills
+            .iter()
+            .map(|(id, fill)| {
+                let quantity = fill["amount_base_nanos"].as_i64()?;
+                let price = fill["price_quote_micros"].as_i64().filter(|v| *v > 0)?;
+                Some((id.clone(), (quantity, price)))
+            })
+            .collect()
     }
 
     fn format_btc(nanos: u64) -> String {
@@ -391,6 +546,101 @@ mod unix {
                 Ok(())
             })
             .unwrap();
+        }
+
+        fn settled_cover() -> [Value; 3] {
+            let mut rows = reconciled("reconciled", "filled", COVER_BASE_NANOS);
+            rows[2]["fills"]["private-fill"]["price_quote_micros"] = json!(95_000_000_000_i64);
+            rows[1]["acknowledgement"]["fills"] = rows[2]["fills"].clone();
+            rows
+        }
+
+        #[test]
+        fn only_exact_private_account_execution_matches_after_reload() {
+            let tmp = TempDirectory::new();
+            let path = tmp.0.join(format!("cover-{COMPACT_ID}.ndjson"));
+            let covers = crate::control_execution::DeskCovers::default();
+            let mut account = hedger_core::portfolio::AccountKey {
+                venue: "thalex-testnet".into(),
+                account: "private-account".into(),
+            };
+            let id = "private-fill:private-order:0";
+            let price = 95_000_000_000;
+            write_receipt(&path, &settled_cover());
+            covers.reload(&tmp.0);
+            assert!(covers.matches(&account, id, COVER_BASE_NANOS, price));
+            for other in [
+                "private-fill:private-order:1",
+                "private-fill:other:0",
+                "other:private-order:0",
+                "private-fill::0",
+            ] {
+                assert!(!covers.matches(&account, other, COVER_BASE_NANOS, price));
+            }
+            assert!(!covers.matches(&account, id, COVER_BASE_NANOS - 1, price));
+            assert!(!covers.matches(&account, id, COVER_BASE_NANOS, price + 1));
+            account.account = "other".into();
+            assert!(!covers.matches(&account, id, COVER_BASE_NANOS, price));
+            account.account = "private-account".into();
+            account.venue = "other".into();
+            assert!(!covers.matches(&account, id, COVER_BASE_NANOS, price));
+            account.venue = "thalex-testnet".into();
+            write_receipt(
+                &tmp.0.join("cover-00000000000000000000000000000000.ndjson"),
+                &settled_cover(),
+            );
+            covers.reload(&tmp.0);
+            assert!(!covers.matches(&account, id, COVER_BASE_NANOS, price));
+        }
+
+        #[test]
+        fn late_receipt_enriches_dashboard_stream_fill_without_duplicating_or_claiming_sells() {
+            use crate::dashboard_state::{
+                ActivityRow, ActivitySource, DashboardState, demo_snapshot,
+            };
+            let tmp = TempDirectory::new();
+            let mut state = DashboardState::new();
+            let snapshot = demo_snapshot();
+            let account = &snapshot.observation.account;
+            let mut rows = settled_cover();
+            rows[0]["account"] = json!(account.account);
+            let mut native = json!({"time":1900000000,"instrument_name":MARKET,"direction":"buy","order_id":"private-order","trade_id":"private-fill","amount":0.01,"price":95000});
+            let observe = |state: &mut DashboardState, row: &Value| {
+                state
+                    .on_activity(
+                        account,
+                        ActivityRow::from_thalex(row, ActivitySource::Stream).unwrap(),
+                    )
+                    .unwrap();
+            };
+            observe(&mut state, &native);
+            assert_eq!(state.view(0)["activity"][0]["origin"], "unknown");
+            write_receipt(&tmp.0.join(format!("cover-{COMPACT_ID}.ndjson")), &rows);
+            state.desk_covers.reload(&tmp.0);
+            state.on_snapshot(&snapshot, 1000, 1).unwrap();
+            let view = state.view(1000);
+            assert_eq!(view["activity"][0]["origin"], "manual (desk)");
+            assert!(view["activity"][0].get("cover_terms").is_none());
+            let mut other = DashboardState::new();
+            other.desk_covers = state.desk_covers.clone();
+            native["direction"] = json!("sell");
+            observe(&mut other, &native);
+            assert_eq!(other.view(0)["activity"][0]["origin"], "unknown");
+        }
+
+        #[test]
+        fn incomplete_conflicting_or_public_receipts_never_establish_ownership() {
+            let tmp = TempDirectory::new();
+            let path = tmp.0.join(format!("cover-{COMPACT_ID}.ndjson"));
+            let mut rows = settled_cover();
+            write_receipt(&path, &rows[..2]);
+            assert!(read_covers(&tmp.0).unwrap().is_empty());
+            fs::remove_file(&path).unwrap();
+            rows[1]["acknowledgement"]["fills"]["private-fill"]["price_quote_micros"] = json!(1);
+            write_receipt(&path, &rows);
+            assert!(read_covers(&tmp.0).unwrap()["private-account"]["private-order"].is_none());
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(read_covers(&tmp.0).unwrap().is_empty());
         }
 
         #[test]

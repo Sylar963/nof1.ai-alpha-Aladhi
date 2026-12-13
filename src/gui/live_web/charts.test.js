@@ -1,0 +1,49 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { mergeHistory, asOf, domain, sessions } = require('./charts.js');
+
+test('overlapping requests replace a bucket only with its latest account observation', () => {
+  const old = [
+    { time: 123, delta: 1 },
+    { time: 140, delta: 2 },
+  ];
+  const incoming = [
+    { time: 125, delta: 0 },
+    { time: 120, delta: -1 },
+    { time: 170, delta: 3 },
+  ];
+  assert.deepEqual(mergeHistory(old, incoming, 150), [incoming[0], old[1]]);
+  assert.deepEqual(mergeHistory(old, [], 180000), []);
+});
+
+test('crosshair never reads a future sample and leaves a discontinuity blank', () => {
+  const rows = [
+    { time: 100, equity: 0 },
+    { time: 300, equity: 4 },
+  ];
+  assert.equal(asOf(rows, 99), null);
+  assert.equal(asOf(rows, 109).equity, 0);
+  assert.equal(asOf(rows, 299), null);
+  assert.equal(asOf(rows, 300).equity, 4);
+});
+
+test('axis ignores missing evidence and displays a flat line without a zero denominator', () => {
+  assert.equal(domain([null, undefined, NaN]), null);
+  const [lo, hi] = domain([0, 0]);
+  assert.ok(lo < 0 && hi > 0);
+  assert.deepEqual(domain([1, 2, NaN], 0), [1, 2]);
+});
+
+test('New York session tracks daylight saving time while Tokyo stays fixed', () => {
+  for (const [month, hour] of [
+    ['01', 14],
+    ['07', 13],
+  ]) {
+    const t = Date.parse('2026-' + month + '-12T00:00:00Z') / 1000;
+    const windows = sessions(t, t + 86400);
+    assert.equal(windows.find((w) => w.label === 'NY').start - t, hour * 3600 + 1800);
+    assert.equal(windows.find((w) => w.label === 'Tokyo').start, t);
+  }
+});
