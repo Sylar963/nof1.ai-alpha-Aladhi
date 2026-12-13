@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 
 use crate::chart_history::History;
 use crate::control_execution::DeskCovers;
-use crate::episode_journal::Journal;
+use crate::episode_journal::{Journal, JournalError};
+use crate::portfolio_db::{Archive, marked_pnl};
 use crate::shadow_runtime::{ShadowConfig, ShadowRecord, ShadowState};
 use crate::thalex_account::{PERP_INSTRUMENT, ThalexSnapshot, trade_identity, unix_time_ns};
 use crate::thalex_profit::atoms;
@@ -173,6 +174,7 @@ pub(crate) fn start_with_config(
                 },
             );
             if let Err(error) = result {
+                eprintln!("Episode recording stopped: {error}");
                 worker_failed.store(true, Ordering::Release);
                 if error.contains("scope") {
                     publish(None, error_view(error));
@@ -205,15 +207,19 @@ fn run(
     failed: &AtomicBool,
     publish: &mut impl FnMut(Option<AccountKey>, Value),
 ) -> Result<(), &'static str> {
-    let (mut journal, records) =
-        Journal::open(path).map_err(|_| "Hedge journal could not be opened or validated")?;
+    let mut archive = Archive::open(path)?;
     let mut state = Replay::default();
-    for record in records {
+    let mut journal = Journal::open_rotating(path, |seq, hash, record| {
         let batch: Batch =
             serde_json::from_value(record).map_err(|_| "Invalid hedge journal event schema")?;
         state.apply(&batch)?;
-        state.record_chart(&batch, history);
-    }
+        state.project(&batch, history, &mut archive, (seq, hash))
+    })
+    .map_err(|err| match err {
+        JournalError::Replay(reason) => reason,
+        _ => "Hedge journal could not be opened or validated",
+    })?;
+    archive.finish_replay()?;
     // A restart cannot establish what happened while the observer was offline.
     if let Some(scope) = state.scope.clone() {
         let batch = Batch {
@@ -229,6 +235,7 @@ fn run(
             .append(&serde_json::to_value(&batch).map_err(|_| "Hedge event serialization failed")?)
             .map_err(|_| "Hedge restart gap could not be persisted")?;
         state.apply(&batch)?;
+        state.project(&batch, history, &mut archive, journal.tip())?;
     }
     publish(
         state.scope.as_ref().map(|scope| scope.account.clone()),
@@ -373,7 +380,7 @@ fn run(
                 .append(&value)
                 .map_err(|_| "Hedge journal write failed")?;
             state.apply(&batch)?;
-            state.record_chart(&batch, history);
+            state.project(&batch, history, &mut archive, journal.tip())?;
             check_input(failed, &mut state, &mut journal)?;
         }
         let mut view = state.view();
@@ -465,16 +472,32 @@ struct Replay {
 }
 
 impl Replay {
-    fn record_chart(&self, batch: &Batch, history: &History) {
-        if let Some(record) = batch.shadow.as_ref() {
-            let pnl = self
-                .tracker
-                .as_ref()
-                .map(ObservedEpisode::view)
-                .filter(|v| v.reconciled && v.valuation_fresh)
-                .and_then(|v| v.active?.marked_pnl_quote);
-            history.record(&batch.scope.account, record, pnl);
+    fn project(
+        &self,
+        batch: &Batch,
+        history: &History,
+        archive: &mut Archive,
+        tip: (u64, &str),
+    ) -> Result<(), &'static str> {
+        let gap = batch.events.iter().find_map(|e| match e {
+            EpisodeEvent::Gap { reason } => Some(reason.as_str()),
+            _ => None,
+        });
+        let view = self.tracker.as_ref().map(ObservedEpisode::view);
+        archive.persist(
+            tip,
+            &batch.scope.account,
+            batch.shadow.as_deref(),
+            view.as_ref(),
+            gap,
+        )?;
+        if let Some(reason) = gap {
+            history.interruption(reason);
         }
+        if let Some(record) = batch.shadow.as_ref() {
+            history.record(&batch.scope.account, record, marked_pnl(view.as_ref()));
+        }
+        Ok(())
     }
 
     fn review(&self) -> Option<ManualReview> {
@@ -898,6 +921,70 @@ mod tests {
                 .contains(&json!("fill history uncertified"))
         );
         assert_eq!(view["shadow_exit"]["funding"], 0.05);
+    }
+
+    #[test]
+    fn reopening_journal_restores_chart_values_and_restart_boundary() {
+        let tmp = Temp::new();
+        let snapshot = crate::thalex_reconcile::tests::native_snapshot();
+        let scope = scope(&snapshot.observation.account);
+        let batch = Batch {
+            schema_version: 1,
+            native_rebuild: true,
+            scope: scope.clone(),
+            events: crate::thalex_reconcile::reconcile(&snapshot)
+                .unwrap()
+                .events,
+            shadow: Some(Box::new(ShadowRecord::from_snapshot(
+                &snapshot,
+                ShadowConfig::default(),
+            ))),
+        };
+        let restart = Batch {
+            schema_version: 1,
+            native_rebuild: false,
+            scope: scope.clone(),
+            events: vec![EpisodeEvent::Gap {
+                reason: "observer_restart".into(),
+            }],
+            shadow: None,
+        };
+        let mut later: Batch =
+            serde_json::from_value(serde_json::to_value(&batch).unwrap()).unwrap();
+        let shadow = later.shadow.as_mut().unwrap();
+        let time = shadow.account_wall_ns;
+        shadow.account_wall_ns += 80_000_000_000;
+        shadow.evidence.funding.account_received_wall_ns = shadow.account_wall_ns;
+        for event in &mut later.events {
+            if let EpisodeEvent::Snapshot(s) = event
+                && s.source_wall_ns == time
+            {
+                s.source_wall_ns += 80_000_000_000;
+            }
+        }
+        let (mut journal, _) = Journal::open(&tmp.journal()).unwrap();
+        for b in [batch, restart, later] {
+            journal.append(&serde_json::to_value(b).unwrap()).unwrap();
+        }
+        drop(journal);
+        let mut archive = Archive::open(&tmp.journal()).unwrap();
+        let mut replay = Replay::default();
+        let history = History::default();
+        let _journal = Journal::open_rotating(&tmp.journal(), |seq, hash, row| {
+            let b: Batch = serde_json::from_value(row).unwrap();
+            replay.apply(&b)?;
+            replay.project(&b, &history, &mut archive, (seq, hash))
+        })
+        .unwrap();
+        archive.finish_replay().unwrap();
+        let chart = history.chart(&Default::default(), Some(&scope.account), 6, 0, 0, false);
+        let samples = chart["history"].as_array().unwrap();
+        assert_eq!(samples.len(), 2);
+        for key in ["equity", "hedge", "delta", "margin", "mark"] {
+            assert!(samples[0][key].is_number(), "{key}");
+            assert_eq!(samples[0][key], samples[1][key], "{key}");
+        }
+        assert_eq!(samples[1]["gap"]["reason"], "restart");
     }
 
     #[test]

@@ -26,20 +26,20 @@
   const stamp = (t) => timeFormat.format(t * 1000);
   const date = (t) => dateFormat.format(t * 1000);
   const C = {
-    up: '#36d6b1',
-    down: '#ff697f',
-    grid: '#202c3d',
-    axis: '#8da2bf',
-    text: '#dce6f3',
-    spot: '#ffc267',
-    perp: '#69a8ff',
-    index: '#c0a4ff',
-    mark: '#fa90d0',
-    entry: '#f5db90',
-    equity: '#53dcbd',
-    delta: '#ae98ff',
-    hedge: '#65c6ff',
-    margin: '#f8bc60',
+    up: '#32eb82',
+    down: '#ff565d',
+    grid: '#282828',
+    axis: '#bcbcbc',
+    text: '#ffffff',
+    spot: '#ffab27',
+    perp: '#60caff',
+    index: '#c392ff',
+    mark: '#ff85dc',
+    entry: '#ffec65',
+    equity: '#32eb82',
+    delta: '#54dbff',
+    hedge: '#75aaff',
+    margin: '#ffab27',
   };
 
   function mergeMarket(old, data) {
@@ -81,6 +81,8 @@
       if (rows[i].time <= t) low = i + 1;
       else high = i;
     }
+    const gap = rows[low]?.gap;
+    if (gap && t > gap.from) return null;
     const p = rows[low - 1];
     return p && t - p.time <= maxAge ? p : null;
   }
@@ -108,7 +110,7 @@
     const ctx = canvas.getContext('2d');
     ctx.setTransform(scale, 0, 0, scale, 0, 0);
     ctx.clearRect(0, 0, w, h);
-    ctx.font = '11px Consolas, monospace';
+    ctx.font = '12px ' + getComputedStyle(canvas).fontFamily;
     ctx.textBaseline = 'middle';
     function label(text, x, y, color = C.axis, align = 'left') {
       ctx.fillStyle = color;
@@ -134,7 +136,7 @@
         }
         const px = x(p.time),
           py = y(p[key]);
-        if (p.time - previous > gap) {
+        if (p.gap || p.time - previous > gap) {
           ctx.moveTo(px, py);
           ctx.lineTo(px + 1, py);
         } else ctx.lineTo(px, py);
@@ -149,9 +151,9 @@
   }
 
   function paintBand({ ctx, line }, y, left, right, band) {
-    ctx.fillStyle = '#3edeb326';
+    ctx.fillStyle = '#32eb8226';
     ctx.fillRect(left, y(band), right - left, Math.max(2, y(-band) - y(band)));
-    for (const bound of [-band, band]) line(left, y(bound), right, y(bound), '#42cfb6a0', [4, 3]);
+    for (const bound of [-band, band]) line(left, y(bound), right, y(bound), '#32eb82a0', [4, 3]);
   }
 
   const zones = [
@@ -189,7 +191,8 @@
   }
 
   if (typeof document === 'undefined') {
-    if (typeof module !== 'undefined') module.exports = { mergeMarket, mergeHistory, asOf, domain, sessions };
+    if (typeof module !== 'undefined')
+      module.exports = { historyNotice, mergeMarket, mergeHistory, asOf, domain, sessions };
     return;
   }
 
@@ -477,7 +480,7 @@
       const left = x(session.end),
         stop = Math.min(right, x(session.next));
       if (enabled('or')) {
-        ctx.fillStyle = '#3edbb815';
+        ctx.fillStyle = '#32eb8215';
         ctx.fillRect(
           x(session.start),
           y(session.levels.ORH),
@@ -518,7 +521,7 @@
       ctx.beginPath();
       ctx.arc(px, py, 8, 0, Math.PI * 2);
       ctx.fill();
-      label(buy ? 'B' : 'S', px, py, '#09101b', 'center');
+      label(buy ? 'B' : 'S', px, py, '#000000', 'center');
     }
     const placed = [];
     for (const [key, v, stop, color] of levelLabels.sort(
@@ -528,7 +531,7 @@
       placed.push([stop, y(v)]);
       const title = key + ' ' + num(v);
       const width = ctx.measureText(title).width + 10;
-      ctx.fillStyle = '#101722ee';
+      ctx.fillStyle = '#080808ee';
       ctx.fillRect(stop - width, y(v) - 7, width, 14);
       label(title, stop - 5, y(v), color, 'right');
     }
@@ -538,7 +541,7 @@
       line(0, y(last.close), right, y(last.close), color + '99', [2, 3]);
       ctx.fillStyle = color;
       ctx.fillRect(right, y(last.close) - 10, w - right, 20);
-      label(num(last.close), right + (w - right) / 2, y(last.close), '#0b1320', 'center');
+      label(num(last.close), right + (w - right) / 2, y(last.close), '#000000', 'center');
     }
     panes.forEach((name, i) =>
       paintPane(graph, name, mainH + i * paneH, paneH, right, visible, account, center, x, step, current, focus),
@@ -548,12 +551,12 @@
       const px = x(focus);
       line(px, 0, px, bottom, '#9eb3cc99', [3, 3]);
       const t = between(px, 46, right - 46);
-      ctx.fillStyle = '#344864';
+      ctx.fillStyle = '#124683';
       ctx.fillRect(t - 45, bottom, 90, 23);
       label(date(focus) + ' ' + stamp(focus), t, bottom + 12, C.text, 'center');
       if (hover.y > 0 && hover.y < mainH) {
         line(0, hover.y, right, hover.y, '#9eb3cc99', [3, 3]);
-        ctx.fillStyle = '#344864';
+        ctx.fillStyle = '#124683';
         ctx.fillRect(right, hover.y - 10, w - right, 20);
         label(num(low + ((mainH - 7 - hover.y) * (high - low)) / (mainH - 18)), right + 5, hover.y, C.text);
       }
@@ -606,12 +609,12 @@
       series(bars, 'spot', center, y, C.spot, step);
       series(bars, 'perp', center, y, C.perp, step);
     } else if (name === 'z') {
-      for (const v of [-2, 0, 2]) line(0, y(v), right, y(v), v === 0 ? '#40506a' : '#394158', [3, 4]);
+      for (const v of [-2, 0, 2]) line(0, y(v), right, y(v), v === 0 ? '#555555' : '#404040', [3, 4]);
       const width = Math.max(1, range.dx * 0.65);
       for (const p of rows)
         if (finite(p[key])) {
           const v = p[key];
-          ctx.fillStyle = Math.abs(v) >= 2 ? (v > 0 ? C.up : C.down) : v > 0 ? '#477f87' : '#86566e';
+          ctx.fillStyle = Math.abs(v) >= 2 ? (v > 0 ? C.up : C.down) : v > 0 ? '#189457' : '#b93944';
           ctx.fillRect(
             center(p.time) - width / 2,
             Math.min(y(0), y(v)),
@@ -625,6 +628,19 @@
     }
   }
 
+  function historyNotice(gaps, focus) {
+    const gap =
+      gaps.find((g) => focus > g.from && focus < g.to) ??
+      gaps.reduce((longest, g) => (!longest || g.to - g.from > longest.to - longest.from ? g : longest), null);
+    if (!gap) return '';
+    const reason =
+      { restart: 'Observer restart', connection: 'Connection interrupted', missing: 'No snapshots' }[gap.reason] ||
+      'Observation interrupted';
+    const seconds = gap.to - gap.from;
+    const duration = seconds >= 60 ? Math.floor(seconds / 60) + 'm ' + (seconds % 60) + 's' : seconds + 's';
+    return reason + ' · ' + duration + ' between samples · resumed ' + stamp(gap.to) + ' TJ';
+  }
+
   function paintHistory() {
     const now = market?.now;
     const metric = el('metric-kind').value;
@@ -632,6 +648,10 @@
     const end = hover?.source === 'main' && focus < now - span ? focus : now;
     const start = end - span;
     const points = history.filter((p) => p.time >= start && p.time <= end);
+    const gaps = points.filter((p) => p.gap && p.gap.to > start && p.gap.from < end).map((p) => p.gap);
+    const notice = historyNotice(gaps, focus);
+    text('history-gaps', notice);
+    el('history-gaps').hidden = !notice;
     const selected = (failed || offline) && !hover ? null : asOf(points, focus);
     const band = market?.delta_band;
     text('history-clock', failed || offline ? 'Chart stale' : finite(focus) ? stamp(focus) + ' TJ' : '—');
@@ -669,6 +689,11 @@
           C.axis,
           j === 0 ? 'left' : j === 0.5 ? 'center' : 'right',
         );
+      }
+      for (const gap of gaps) {
+        const left = x(Math.max(start, gap.from));
+        ctx.fillStyle = C.spot + '16';
+        ctx.fillRect(left, 5, Math.max(1, x(gap.to) - left), h - 21);
       }
       series(points, key, x, y, color, 75);
       if (hover && focus >= start && focus <= end) line(x(focus), 4, x(focus), h - 16, C.axis, [3, 3]);

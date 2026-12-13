@@ -9,6 +9,105 @@ serves the live browser dashboard and can connect its advisory worker to
 OpenRouter. The executable runs without Python, and existing replay assets and
 running Python collectors remain separate.
 
+## Continuous portfolio recording on Linux
+
+The testnet recorder owns Thalex connections, accounting, the optional AI
+advisor and the existing explicit manual order controls. The dashboard serves
+the embedded UI and forwards API requests over a private Unix socket.
+Only the dashboard listens on TCP, at `127.0.0.1:8787` by default.
+Both processes must use the same user, socket and browser address.
+Only the recorder reads the environment file. Automatic orders remain disabled.
+
+From the project root, stop any combined observer using this journal first.
+Run in separate terminals, starting the recorder first.
+
+```bash
+./run-bot.sh recorder
+./run-bot.sh dashboard
+```
+
+Stop and relaunch only the dashboard for UI updates. The recorder keeps
+running while the dashboard is down. Use the combined launcher below for
+short sessions if desired. To run isolated demos, add `--demo` to the
+recorder and pass the same separate `--socket` and `--listen` to both.
+The default socket is `data/hedger/recorder.sock` in a private 0700 directory.
+A second writer cannot take the journal or socket lock.
+
+### DigitalOcean or local systemd
+
+Use a dedicated unprivileged Linux user, local persistent disk and a private
+checkout at `~/nof1.ai-alpha-Aladhi`. Adjust both unit paths for another
+location. Provision the existing testnet environment file and private key
+with 0600 permissions. Build with the project's Rust toolchain on the target
+machine. The SQLite library is bundled. The optional SQLite CLI is useful
+for read-only queries.
+
+```bash
+(cd rust && cargo build --release --locked -p paradex-hedger)
+mkdir -p ~/.config/systemd/user
+install -m 0644 deploy/systemd/hedge-*.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now hedge-recorder.service hedge-dashboard.service
+systemctl --user status hedge-recorder.service hedge-dashboard.service
+journalctl --user -u hedge-recorder.service -n 30
+```
+
+For unattended startup after reboot and logout, enable lingering for the
+service user on the host with `sudo loginctl enable-linger "$USER"`.
+For a remote machine use an SSH tunnel from the workstation.
+
+```bash
+ssh -N -L 8787:127.0.0.1:8787 user@your-droplet
+```
+
+Open `http://127.0.0.1:8787/`. Keep this trading UI on loopback.
+After building a new UI, use `systemctl --user restart hedge-dashboard.service`.
+Backend updates require a separate recorder restart and can leave an
+observation gap. A fatal persistence error exits the recorder so systemd
+can restart it. Repeated failures reach the service start limit. Check the
+logs and free space before restarting.
+
+### Storage and recovery
+
+- The journal is the recovery source. The first file stays at
+  `data/hedger/episode-journal.ndjson`. Subsequent files end in
+  `.part-00000001`, `.part-00000002` and so on. Sequence and SHA-256 links
+  continue across files. Startup streams and validates the entire chain
+  before starting account reads. Startup time grows with retained history.
+- `data/hedger/episode-journal.ndjson.sqlite3` holds one portfolio row per
+  durable account snapshot, including snapshots before the migration when
+  the journal contains the necessary evidence. It also indexes interruptions.
+  A SQLite transaction updates the data and journal checkpoint together.
+  On startup, a missing database is built from the journal. A matching
+  checkpoint resumes indexing. A mismatched or ahead checkpoint blocks
+  accounting. No historical values are invented for periods without readings.
+- Charts retain their ten-second, 48-hour display window. The SQL data
+  continues beyond that window. Monetary columns use millionths of a USD,
+  `short_nbtc` uses billionths of BTC and `net_delta` uses BTC. Unavailable
+  readings are NULL. Marked hedge P&L covers a reconciled, fresh active
+  episode and excludes funding and prospective close costs. Session counters
+  and per-snapshot P&L are levels and must not be summed across time.
+
+```bash
+sqlite3 -readonly data/hedger/episode-journal.ndjson.sqlite3 \
+  "SELECT datetime(time_ns/1000000000,'unixepoch') AS utc,
+          equity_micros/1e6 AS equity, hedge_pnl_micros/1e6 AS hedge_pnl,
+          net_delta, required_margin_micros/1e6 AS required_margin
+   FROM portfolio ORDER BY seq DESC LIMIT 10;"
+du -sh data/hedger
+df -h data/hedger
+```
+
+Rotation keeps every segment. Monitor disk space. Use encrypted off-host
+backups and periodically test restoring them. For a consistent offline copy
+stop the recorder, copy the journal and all numbered files, SQLite including
+any WAL and SHM sidecars, advisor audit and testnet order receipts, preserving
+private modes. Exclude the socket and lock file. Restart the recorder after
+the copy. A live SQLite backup alone cannot restore the accounting journal.
+To move from local to server, stop the old writer before copying and start
+only the destination recorder. Never run both observers on the same account
+as independent writers.
+
 ## Launch the live dashboard
 
 From the repository root:
@@ -76,6 +175,11 @@ never go to Binance. The synthetic `--demo` workspace performs no live requests.
   with known fees and excludes funding and close costs. Average entry excludes
   costs. Fills show only the recent BTC perpetual activity window. Stale or
   missing account history cannot be reconstructed from Binance candles.
+  Amber shading marks journaled interruptions, observer restarts or more
+  than 75 seconds between snapshots. The portfolio note describes the longest
+  break in view or the break under the cursor. Times use America/Tijuana.
+  Keep the observer running for continuous recording. Closing the browser
+  alone does not stop it.
 - The ±0.001 BTC band is a defensive reference. The short inventory gauge
   uses the shared 0.10 BTC add threshold. Neither control changes order settings.
 
@@ -301,9 +405,10 @@ or drawdown across the gap; prior observations remain in the journal. Matching
 inventory alone does not restore history. Incomplete final lines are repaired to the validated
 prefix; corrupt complete records remain untouched and block reporting. Keep the
 journal for recovery and investigation; never erase it to bypass a blocked state.
-The journal is bounded to 256 MiB, 200,000 records and 256 KiB per row. Exact
-repeated historical fills are omitted before append. Reaching a bound stops
-accounting explicitly; automatic rotation/archival is not implemented. Demo mode
+The episode journal rotates before exceeding 256 MiB or 200,000 records
+per segment. Each row is limited to 256 KiB. Exact repeated historical fills
+are omitted before append. Keep the original file and every numbered segment
+together. The separate advisor audit log retains its own limits. Demo mode
 uses synthetic data without opening a private journal.
 
 Frontend assets live under `src/gui/live_web/` and are embedded at compile time.

@@ -22,6 +22,7 @@ mod dashboard_readiness;
 mod dashboard_server;
 mod dashboard_state;
 mod decimal;
+mod desk_bridge;
 mod episode_journal;
 mod episode_runtime;
 mod frame_cli;
@@ -31,6 +32,7 @@ mod normalize;
 mod operator_limits;
 mod paradex_public;
 mod paradex_shadow;
+mod portfolio_db;
 mod public_transport;
 mod shadow_capture;
 mod shadow_runtime;
@@ -115,8 +117,11 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let command = if args.first().is_some_and(|arg| arg == "testnet-cover-once") {
         testnet_cover::run(args.into_iter().skip(1))
-    } else if args.first().is_some_and(|arg| arg == "serve") {
-        dashboard_server::run(args.into_iter().skip(1))
+    } else if args
+        .first()
+        .is_some_and(|arg| arg == "serve" || arg == "recorder" || arg == "dashboard")
+    {
+        dashboard_server::run(args.into_iter())
     } else if args.first().is_some_and(|arg| {
         arg == "account-credentials"
             || arg == "account-snapshot"

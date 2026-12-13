@@ -6,6 +6,8 @@
 > the new Rust hedger. Use [Rust runtime and launch instructions](rust/README.md)
 > and the [canonical migration design](docs/superpowers/specs/2026-11-30-paradex-rust-backend-design.md).
 > Launch the Thalex testnet dashboard with `./run-bot.sh`.
+> For [continuous recording and SQLite history](rust/README.md#continuous-portfolio-recording-on-linux),
+> run `./run-bot.sh recorder` and `./run-bot.sh dashboard` separately.
 > Its command bar accepts `show portfolio`, `show pnl`, and `cover 0.01 BTC`.
 > Cover buys back an existing testnet short with a fixed reduce-only market order;
 > automatic trading stays off. Demo cannot trade. See the Rust instructions.

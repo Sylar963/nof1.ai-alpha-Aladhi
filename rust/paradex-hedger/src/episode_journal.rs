@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -27,6 +27,8 @@ const LIMITS: Limits = Limits {
 
 #[derive(Debug, Error)]
 pub(crate) enum JournalError {
+    #[error("{0}")]
+    Replay(&'static str),
     #[error("episode journal requires a private regular file with one link")]
     InsecureFile,
     #[error("episode journal requires Unix file permissions")]
@@ -65,6 +67,22 @@ pub(crate) struct Journal {
     sequence: u64,
     last_hash: String,
     poisoned: bool,
+    rotation: Option<Rotation>,
+    segment_start: u64,
+}
+
+#[derive(Debug)]
+struct Rotation {
+    base: PathBuf,
+    index: u64,
+    // Retain the first segment lock even after advancing to a new file.
+    _lock: File,
+}
+
+fn segment_path(base: &Path, index: u64) -> PathBuf {
+    let mut name = base.as_os_str().to_owned();
+    name.push(format!(".part-{index:08}"));
+    name.into()
 }
 
 #[derive(Deserialize, Serialize)]
@@ -85,12 +103,32 @@ impl Journal {
     }
 
     fn open_with_limits(path: &Path, limits: Limits) -> Result<(Self, Vec<Value>), JournalError> {
-        let file = open_private_file(path)?;
-        let file_size = file.metadata().map_err(|err| io_error("stat", err))?.len();
-        if file_size > limits.file_bytes {
-            return Err(JournalError::FileLimit);
-        }
+        let mut records = Vec::new();
+        let journal = Self::load(path, limits, false, |_, _, payload| {
+            records.push(payload);
+            Ok(())
+        })?;
+        Ok((journal, records))
+    }
 
+    pub(crate) fn open_rotating(
+        path: &Path,
+        visit: impl FnMut(u64, &str, Value) -> Result<(), &'static str>,
+    ) -> Result<Self, JournalError> {
+        Self::load(path, LIMITS, true, visit)
+    }
+
+    pub(crate) fn tip(&self) -> (u64, &str) {
+        (self.sequence, &self.last_hash)
+    }
+
+    fn load(
+        path: &Path,
+        limits: Limits,
+        rotate: bool,
+        mut visit: impl FnMut(u64, &str, Value) -> Result<(), &'static str>,
+    ) -> Result<Self, JournalError> {
+        let file = open_private_file(path)?;
         let mut journal = Self {
             file,
             limits,
@@ -98,15 +136,93 @@ impl Journal {
             sequence: 0,
             last_hash: GENESIS_HASH.into(),
             poisoned: false,
+            rotation: None,
+            segment_start: 0,
         };
-        let mut records = Vec::new();
-        let mut reader = BufReader::new(&journal.file);
+        let mut end = 0;
+        if rotate {
+            let mut prefix = path
+                .file_name()
+                .ok_or(JournalError::InvalidPath)?
+                .to_os_string();
+            prefix.push(".part-");
+            let directory = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let mut count = 0;
+            for entry in std::fs::read_dir(directory).map_err(|e| io_error("list", e))? {
+                let entry = entry.map_err(|e| io_error("list", e))?;
+                let name = entry.file_name();
+                let Some(suffix) = name
+                    .as_encoded_bytes()
+                    .strip_prefix(prefix.as_encoded_bytes())
+                else {
+                    continue;
+                };
+                let index = std::str::from_utf8(suffix)
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .ok_or(JournalError::InvalidPath)?;
+                if segment_path(path, index).file_name() != Some(&name) || index == 0 {
+                    return Err(JournalError::InvalidPath);
+                }
+                end = end.max(index);
+                count += 1;
+            }
+            if count != end {
+                return Err(JournalError::FileChanged);
+            }
+            journal.rotation = Some(Rotation {
+                base: path.to_owned(),
+                index: 0,
+                _lock: journal.file.try_clone().map_err(|e| io_error("lock", e))?,
+            });
+        }
+        for index in 0..=end {
+            if index > 0 {
+                journal.advance(false)?;
+            }
+            journal.read_segment(index == end, &mut visit)?;
+        }
+        Ok(journal)
+    }
+
+    fn advance(&mut self, create: bool) -> Result<(), JournalError> {
+        let rotation = self.rotation.as_mut().ok_or(JournalError::FileLimit)?;
+        let next = rotation.index + 1;
+        let path = segment_path(&rotation.base, next);
+        if path.try_exists().map_err(|e| io_error("stat", e))? == create {
+            return Err(JournalError::FileChanged);
+        }
+        let file = open_private_file(&path)?;
+        if create && file.metadata().map_err(|e| io_error("stat", e))?.len() != 0 {
+            return Err(JournalError::FileChanged);
+        }
+        self.file = file;
+        self.bytes = 0;
+        self.segment_start = self.sequence;
+        rotation.index = next;
+        Ok(())
+    }
+
+    fn read_segment(
+        &mut self,
+        tail: bool,
+        visit: &mut impl FnMut(u64, &str, Value) -> Result<(), &'static str>,
+    ) -> Result<(), JournalError> {
+        let limits = self.limits;
+        let file_size = self.file.metadata().map_err(|e| io_error("stat", e))?.len();
+        if file_size > limits.file_bytes {
+            return Err(JournalError::FileLimit);
+        }
+        let mut reader = BufReader::new(&self.file);
         let mut row = Vec::new();
         let mut read_bytes = 0;
 
         loop {
             row.clear();
-            let row_cap = (limits.row_bytes as u64).min(limits.file_bytes - journal.bytes);
+            let row_cap = (limits.row_bytes as u64).min(limits.file_bytes - self.bytes);
             let size = (&mut reader)
                 .take(row_cap + 1)
                 .read_until(b'\n', &mut row)
@@ -114,7 +230,7 @@ impl Journal {
             if size == 0 {
                 break;
             }
-            read_bytes = journal.bytes + size as u64;
+            read_bytes = self.bytes + size as u64;
             if read_bytes > limits.file_bytes {
                 return Err(JournalError::FileLimit);
             }
@@ -124,41 +240,43 @@ impl Journal {
             if row.last() != Some(&b'\n') {
                 break;
             }
-            if journal.sequence == limits.records {
+            if self.sequence - self.segment_start == limits.records {
                 return Err(JournalError::RecordLimit);
             }
 
-            let sequence = journal.sequence + 1;
+            let sequence = self.sequence + 1;
             let invalid = |_| JournalError::Corrupt(sequence);
             let entry: Envelope<'_> = serde_json::from_slice(&row).map_err(invalid)?;
             let payload: Value = serde_json::from_str(entry.payload.get()).map_err(invalid)?;
             let canonical = serde_json::to_vec(&payload).map_err(invalid)?;
-            let hash = record_hash(sequence, &journal.last_hash, &canonical);
+            let hash = record_hash(sequence, &self.last_hash, &canonical);
             if entry.schema != SCHEMA
                 || entry.sequence != sequence
-                || entry.previous_hash != journal.last_hash
+                || entry.previous_hash != self.last_hash
                 || entry.hash != hash
                 || canonical != entry.payload.get().as_bytes()
             {
                 return Err(JournalError::Corrupt(sequence));
             }
-            records.push(payload);
-            journal.bytes = read_bytes;
-            journal.sequence = sequence;
-            journal.last_hash = hash;
+            visit(sequence, &hash, payload).map_err(JournalError::Replay)?;
+            self.bytes = read_bytes;
+            self.sequence = sequence;
+            self.last_hash = hash;
         }
 
         if read_bytes != file_size {
             return Err(JournalError::FileChanged);
         }
-        if read_bytes != journal.bytes {
-            journal
-                .file
-                .set_len(journal.bytes)
-                .and_then(|()| journal.file.sync_data())
+        if !tail && (self.bytes == 0 || read_bytes != self.bytes) {
+            return Err(JournalError::FileChanged);
+        }
+        if read_bytes != self.bytes {
+            self.file
+                .set_len(self.bytes)
+                .and_then(|()| self.file.sync_data())
                 .map_err(|err| io_error("repair", err))?;
         }
-        Ok((journal, records))
+        Ok(())
     }
 
     /// Appends a record and synchronizes its bytes before reporting success.
@@ -168,7 +286,8 @@ impl Journal {
         }
         // A caller cannot skip a failed event and continue publishing the episode.
         self.poisoned = true;
-        if self.sequence == self.limits.records {
+        let full = self.sequence - self.segment_start == self.limits.records;
+        if full && self.rotation.is_none() {
             return Err(JournalError::RecordLimit);
         }
 
@@ -190,7 +309,14 @@ impl Journal {
         let mut row = BoundedBytes::new(self.limits.row_bytes - 1);
         serde_json::to_writer(&mut row, &entry).map_err(encoding_error)?;
         row.bytes.push(b'\n');
-        let total_bytes = self.bytes + row.bytes.len() as u64;
+        let size = row.bytes.len() as u64;
+        if self.rotation.is_some()
+            && size <= self.limits.file_bytes
+            && (full || self.bytes + size > self.limits.file_bytes)
+        {
+            self.advance(true)?;
+        }
+        let total_bytes = self.bytes + size;
         if total_bytes > self.limits.file_bytes {
             return Err(JournalError::FileLimit);
         }
@@ -260,7 +386,7 @@ fn io_error(operation: &'static str, error: io::Error) -> JournalError {
 }
 
 #[cfg(unix)]
-fn open_private_file(path: &Path) -> Result<File, JournalError> {
+pub(crate) fn open_private_file(path: &Path) -> Result<File, JournalError> {
     use std::fs::{self, Metadata, OpenOptions, TryLockError};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
@@ -326,7 +452,7 @@ fn open_private_file(path: &Path) -> Result<File, JournalError> {
 }
 
 #[cfg(not(unix))]
-fn open_private_file(_path: &Path) -> Result<File, JournalError> {
+pub(crate) fn open_private_file(_path: &Path) -> Result<File, JournalError> {
     Err(JournalError::UnsupportedPlatform)
 }
 
@@ -396,6 +522,74 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn rotation_keeps_the_lock_chain_and_order_across_record_and_byte_limits() {
+        for limits in [
+            Limits {
+                records: 2,
+                ..LIMITS
+            },
+            Limits {
+                file_bytes: 430,
+                ..LIMITS
+            },
+        ] {
+            let tmp = TempDirectory::new();
+            let path = tmp.journal_path();
+            let mut writer = Journal::load(&path, limits, true, |_, _, _| Ok(())).unwrap();
+            for n in 1..=5 {
+                writer.append(&json!(n)).unwrap();
+            }
+            assert!(segment_path(&path, 2).exists());
+            assert!(matches!(
+                Journal::open_rotating(&path, |_, _, _| Ok(())),
+                Err(JournalError::Locked)
+            ));
+            let tip = writer.last_hash.clone();
+            drop(writer);
+            let mut rows = vec![];
+            let mut writer = Journal::load(&path, limits, true, |seq, _, v| {
+                rows.push((seq, v));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(rows, (1..=5).map(|n| (n, json!(n))).collect::<Vec<_>>());
+            assert_eq!(writer.tip(), (5, tip.as_str()));
+            writer.append(&json!(6)).unwrap();
+            drop(writer);
+            fs::remove_file(segment_path(&path, 1)).unwrap();
+            assert!(Journal::open_rotating(&path, |_, _, _| Ok(())).is_err());
+        }
+    }
+
+    #[test]
+    fn torn_sealed_segments_are_never_repaired() {
+        let tmp = TempDirectory::new();
+        let path = tmp.journal_path();
+        let mut writer = Journal::load(
+            &path,
+            Limits {
+                records: 1,
+                ..LIMITS
+            },
+            true,
+            |_, _, _| Ok(()),
+        )
+        .unwrap();
+        writer.append(&json!(1)).unwrap();
+        writer.append(&json!(2)).unwrap();
+        drop(writer);
+        let len = fs::metadata(&path).unwrap().len() - 1;
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len)
+            .unwrap();
+        assert!(Journal::open_rotating(&path, |_, _, _| Ok(())).is_err());
+        assert_eq!(fs::metadata(path).unwrap().len(), len);
     }
 
     #[test]

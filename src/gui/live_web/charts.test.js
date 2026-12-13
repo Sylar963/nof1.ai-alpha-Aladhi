@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { mergeMarket, mergeHistory, asOf, domain, sessions } = require('./charts.js');
+const { historyNotice, mergeMarket, mergeHistory, asOf, domain, sessions } = require('./charts.js');
 
 test('overlapping requests replace a bucket only with its latest account observation', () => {
   const old = [
@@ -71,4 +71,17 @@ test('stream updates replace bars and preserve session levels only for matching 
   for (const change of [{ instance_id: 'b' }, { timeframe: 1 }, { source: 'spot' }, { bars: [] }]) {
     assert.equal(mergeMarket(old, { ...update, ...change }), null);
   }
+});
+
+test('short restarts interrupt historical values and expose the reason under the cursor', () => {
+  const gap = { from: 105, to: 111, reason: 'restart' };
+  const rows = [
+    { time: 105, delta: 1 },
+    { time: 119, delta: 2, gap },
+  ];
+  assert.equal(asOf(rows, 105).delta, 1);
+  assert.equal(asOf(rows, 108), null);
+  assert.equal(asOf(rows, 119).delta, 2);
+  assert.match(historyNotice([{ from: 1, to: 100, reason: 'connection' }, gap], 108), /Observer restart · 6s/);
+  assert.equal(historyNotice([], 120), '');
 });

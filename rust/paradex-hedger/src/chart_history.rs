@@ -21,11 +21,21 @@ pub(crate) struct History(Arc<Mutex<Series>>);
 struct Series {
     account: Option<AccountKey>,
     points: VecDeque<Point>,
+    pending: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Gap {
+    from: i64,
+    to: i64,
+    reason: &'static str,
 }
 
 #[derive(Clone, Copy, Serialize)]
 struct Point {
     time: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gap: Option<Gap>,
     equity: Option<f64>,
     delta: Option<f64>,
     index: Option<f64>,
@@ -40,9 +50,20 @@ fn usd(micros: Option<i64>) -> Option<f64> {
 }
 
 impl History {
+    pub(crate) fn interruption(&self, reason: &str) {
+        if let Ok(mut series) = self.0.lock() {
+            series.pending.get_or_insert(match reason {
+                "observer_restart" => "restart",
+                "connection_interrupted" => "connection",
+                _ => "interruption",
+            });
+        }
+    }
+
     pub(crate) fn record(&self, account: &AccountKey, record: &ShadowRecord, hedge: Option<i64>) {
         let equity = usd(record.margin_equity_quote);
         let point = Point {
+            gap: None,
             time: (record.account_wall_ns / 1_000_000_000) as i64,
             equity,
             delta: record.net_delta,
@@ -123,14 +144,32 @@ impl Series {
         if self.account.get_or_insert_with(|| account.clone()) != account {
             return;
         }
-        if let Some(last) = self.points.back_mut() {
-            if point.time < last.time {
+        let mut point = point;
+        if let Some(from) = self.points.back().map(|p| p.time) {
+            if point.time < from {
                 return;
             }
-            if point.time / 10 == last.time / 10 {
-                *last = point;
-                return;
+            if let Some(reason) = self
+                .pending
+                .take()
+                .or_else(|| (point.time - from > 75).then_some("missing"))
+            {
+                point.gap = Some(Gap {
+                    from,
+                    to: point.time,
+                    reason,
+                });
             }
+        } else {
+            self.pending = None;
+        }
+        if let Some(last) = self.points.back_mut()
+            && point.time / 10 == last.time / 10
+        {
+            // Updating a bucket must not erase the original resumption time.
+            point.gap = point.gap.or(last.gap);
+            *last = point;
+            return;
         }
         // Retain at most two days of ten-second observations, including explicit gaps.
         while self
@@ -187,6 +226,7 @@ fn demo_history(bars: &[Minute], from: i64) -> Vec<Point> {
         .map(|(i, b)| {
             let t = i as f64;
             Point {
+                gap: None,
                 time: b.time,
                 equity: Some(125430. + (b.close - bars.last().unwrap().close) * 0.4 - t * 0.13),
                 delta: Some(
@@ -219,6 +259,7 @@ mod tests {
         let other = account("two");
         let point = |time| Point {
             time,
+            gap: None,
             equity: Some(time as f64),
             delta: None,
             index: None,
@@ -239,6 +280,16 @@ mod tests {
         let points = history.samples(Some(&a), 0);
         assert_eq!((points.len(), points[0].time, points[1].time), (2, 19, 22));
         assert_eq!(history.samples(Some(&a), 20).len(), 1);
+        history.interruption("connection_interrupted");
+        for t in [31, 38] {
+            history.0.lock().unwrap().push(&a, point(t));
+        }
+        let resumed = history.samples(Some(&a), 30)[0];
+        let gap = resumed.gap.unwrap();
+        assert_eq!(
+            (gap.reason, gap.from, gap.to, resumed.time),
+            ("connection", 22, 31, 38)
+        );
         history.0.lock().unwrap().push(&a, point(200_000));
         assert_eq!(history.samples(Some(&a), 0).len(), 1);
     }

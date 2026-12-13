@@ -1,0 +1,14 @@
+[Unit]
+Description=Hedge Desk loopback dashboard
+After=hedge-recorder.service
+
+[Service]
+WorkingDirectory=%h/nof1.ai-alpha-Aladhi
+ExecStart=%h/nof1.ai-alpha-Aladhi/rust/target/release/paradex-hedger dashboard --no-open
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

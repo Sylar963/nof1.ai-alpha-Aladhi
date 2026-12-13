@@ -28,13 +28,14 @@ use crate::thalex_account::{
 };
 use crate::thalex_activity::{self, ActivityEvent, EmitError};
 
-const HELP: &str = "Usage: paradex-hedger serve [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--demo] [--no-open] [--duration N] [--episode-journal FILE] [--shadow-taker-fee-bps N]\nThalex testnet dashboard with explicit manual commands. With a valid --env-file, cover 0.01 BTC submits one reduce-only market buy. Automatic trading stays off. Demo cannot trade. Bind address must be loopback.";
+const HELP: &str = "Usage: paradex-hedger serve|recorder|dashboard [--socket PATH] [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--demo] [--no-open] [--duration N] [--episode-journal FILE] [--shadow-taker-fee-bps N]\nThalex testnet dashboard with explicit manual commands. With a valid --env-file, cover 0.01 BTC submits one reduce-only market buy. Automatic trading stays off. Demo cannot trade. Bind address must be loopback.";
 const INDEX: &str = include_str!("../../../src/gui/live_web/index.html");
 const SCRIPT: &str = include_str!("../../../src/gui/live_web/app.js");
 const STYLE: &str = include_str!("../../../src/gui/live_web/style.css");
 
 #[derive(Debug)]
 struct Options {
+    socket: PathBuf,
     listen: SocketAddr,
     env_file: Option<PathBuf>,
     episode_journal: PathBuf,
@@ -47,6 +48,7 @@ struct Options {
 
 fn parse(mut args: impl Iterator<Item = OsString>) -> crate::Result<Option<Options>> {
     let mut options = Options {
+        socket: "data/hedger/recorder.sock".into(),
         listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8787),
         env_file: None,
         shadow_config: crate::shadow_runtime::ShadowConfig::default(),
@@ -66,6 +68,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> crate::Result<Option<Optio
             return Err(format!("duplicate serve option {flag}").into());
         }
         match flag {
+            "--socket" => options.socket = args.next().ok_or("--socket requires a path")?.into(),
             "--demo" => options.demo = true,
             "--no-open" => options.open = false,
             "--listen" => {
@@ -116,7 +119,8 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> crate::Result<Option<Optio
     Ok(Some(options))
 }
 
-pub(crate) fn run(args: impl Iterator<Item = OsString>) -> crate::Result<()> {
+pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> crate::Result<()> {
+    let mode = args.next().ok_or("Missing command")?;
     let Some(options) = parse(args)? else {
         println!("{HELP}");
         return Ok(());
@@ -124,7 +128,13 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> crate::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(serve(options))
+    if mode == "dashboard" {
+        if options.env_file.is_some() || options.demo {
+            return Err("Use --env-file or --demo only on the recorder".into());
+        }
+        return runtime.block_on(gateway(options));
+    }
+    runtime.block_on(serve(options, mode == "recorder"))
 }
 
 #[derive(Clone)]
@@ -156,8 +166,44 @@ impl Service {
     }
 }
 
-async fn serve(options: Options) -> crate::Result<()> {
+async fn gateway(options: Options) -> crate::Result<()> {
     let listener = tokio::net::TcpListener::bind(options.listen).await?;
+    let authority = browser_authority(options.listen);
+    let app = assets()
+        .merge(crate::desk_bridge::routes(&options.socket)?)
+        .layer(middleware::from_fn_with_state(authority.clone(), protect));
+    let url = format!("http://{authority}/");
+    println!("Dashboard {url}");
+    if options.open {
+        open_browser(&url);
+    }
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(options.duration))
+        .await?;
+    Ok(())
+}
+
+async fn shutdown_signal(duration: Option<Duration>) {
+    let mut terminate =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    tokio::select! {
+        _=tokio::signal::ctrl_c()=>{},
+        _=async { if let Some(ref mut sig)=terminate {sig.recv().await;} else {std::future::pending::<()>().await;} }=>{},
+        _=tokio::time::sleep(duration.unwrap_or(Duration::from_secs(86400))), if duration.is_some()=>{}
+    }
+}
+
+async fn serve(options: Options, recorder: bool) -> crate::Result<()> {
+    let socket = if recorder {
+        Some(crate::desk_bridge::bind(&options.socket)?)
+    } else {
+        None
+    };
+    let tcp = if recorder {
+        None
+    } else {
+        Some(tokio::net::TcpListener::bind(options.listen).await?)
+    };
     let origin = Instant::now();
     let mut instance_bytes = [0_u8; 16];
     SystemRandom::new()
@@ -168,6 +214,9 @@ async fn serve(options: Options) -> crate::Result<()> {
     } else {
         Some(ThalexCredentials::load(options.env_file.as_deref()).map(Arc::new))
     };
+    if recorder && credentials.as_ref().is_some_and(Result::is_err) {
+        return Err("Recorder credentials unavailable".into());
+    }
     let control_credentials = options
         .env_file
         .as_ref()
@@ -222,23 +271,36 @@ async fn serve(options: Options) -> crate::Result<()> {
         ownership: None,
         store: Arc::new(Mutex::new(initial_state)),
         origin,
-        authority: browser_authority(listener.local_addr()?),
+        authority: browser_authority(options.listen),
         instance_id: URL_SAFE_NO_PAD.encode(instance_bytes),
         demo: options.demo,
         controls,
         advisor,
     };
+    let (failure, failed) = tokio::sync::oneshot::channel();
+    let mut failure = Some(failure);
     let (episode_sink, episode_worker) = if options.demo {
         (None, None)
     } else {
         let store = service.store.clone();
         let origin = service.origin;
+        // Do not enqueue account reads while a long journal is still replaying.
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let mut ready = Some(ready);
         let (sink, worker) = episode_runtime::start_with_config(
             options.episode_journal,
             options.shadow_config,
             service.controls.covers(),
             service.history.clone(),
             move |account, mut view| {
+                if view["journal_status"] == "error"
+                    && let Some(sender) = failure.take()
+                {
+                    let _ = sender.send(());
+                }
+                if let Some(sender) = ready.take() {
+                    let _ = sender.send(view["journal_status"] == "durable");
+                }
                 if let Some(shadow) = view.get_mut("shadow_exit") {
                     shadow["publication_ms"] =
                         json!(u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -248,6 +310,9 @@ async fn serve(options: Options) -> crate::Result<()> {
                 }
             },
         )?;
+        if !started.await.unwrap_or(false) && recorder {
+            return Err("Recorder journal or SQLite initialization failed".into());
+        }
         (Some(sink), Some(worker))
     };
     service.ownership = episode_sink.clone();
@@ -309,44 +374,58 @@ async fn serve(options: Options) -> crate::Result<()> {
         }
     }
     let url = format!("http://{}/", service.authority);
-    println!(
-        "{} dashboard: {url}",
-        if options.demo {
-            "synthetic demo"
-        } else {
-            "Thalex testnet"
-        }
-    );
-    if service.controls.enabled() {
+    if recorder {
         println!(
-            "Manual testnet cover available in the command bar. Automatic trading off. Ctrl-C stops the dashboard."
+            "Recorder ready on private socket {}",
+            options.socket.display()
         );
     } else {
-        println!("Read-only mode; orders disabled. Ctrl-C stops the dashboard.");
-    }
-    if service.advisor.configured() {
         println!(
-            "AI hedge advisor configured: bounded background analysis and chat; advisory only, no order authority."
-        );
-    }
-    if options.open {
-        open_browser(&url);
-    }
-    let duration = options.duration;
-    let shutdown = async move {
-        if let Some(duration) = duration {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {},
-                _ = tokio::time::sleep(duration) => {},
+            "{} dashboard: {url}",
+            if options.demo {
+                "synthetic demo"
+            } else {
+                "Thalex testnet"
             }
+        );
+        if service.controls.enabled() {
+            println!(
+                "Manual testnet cover available in the command bar. Automatic trading off. Ctrl-C stops the dashboard."
+            );
         } else {
-            let _ = tokio::signal::ctrl_c().await;
+            println!("Read-only mode; orders disabled. Ctrl-C stops the dashboard.");
         }
+        if service.advisor.configured() {
+            println!(
+                "AI hedge advisor configured: bounded background analysis and chat; advisory only, no order authority."
+            );
+        }
+        if options.open {
+            open_browser(&url);
+        }
+    }
+    let (exit, reason) = tokio::sync::oneshot::channel();
+    let shutdown = async move {
+        let fatal = tokio::select! {
+            _=shutdown_signal(options.duration)=>false,
+            _=failed, if recorder && !options.demo =>true,
+        };
+        let _ = exit.send(fatal);
         let _ = stop.send(true);
     };
-    let result = axum::serve(listener, router(service))
-        .with_graceful_shutdown(shutdown)
-        .await;
+    let result = match (socket, tcp) {
+        (Some((listener, _lock)), None) => {
+            axum::serve(listener, api(service))
+                .with_graceful_shutdown(shutdown)
+                .await
+        }
+        (None, Some(listener)) => {
+            axum::serve(listener, router(service))
+                .with_graceful_shutdown(shutdown)
+                .await
+        }
+        _ => unreachable!(),
+    };
     // Cancel read tasks before draining their durable accounting queue.
     for worker in workers {
         worker.abort();
@@ -360,10 +439,20 @@ async fn serve(options: Options) -> crate::Result<()> {
             .map_err(|_| "Hedge journal worker failed")?;
     }
     result?;
+    if reason.await.unwrap_or(false) {
+        return Err("Recorder lost durable accounting".into());
+    }
     Ok(())
 }
 
 fn router(service: Service) -> Router {
+    let authority = service.authority.clone();
+    assets()
+        .layer(middleware::from_fn_with_state(authority, protect))
+        .merge(api(service))
+}
+
+fn assets() -> Router {
     Router::new()
         .route("/", get(|| async { Html(INDEX) }))
         .route(
@@ -388,6 +477,10 @@ fn router(service: Service) -> Router {
                 )
             }),
         )
+}
+
+fn api(service: Service) -> Router {
+    Router::new()
         .route("/api/live/charts/{tf}/{since}", get(charts))
         .route("/api/live/state", get(state))
         .route(
@@ -400,23 +493,23 @@ fn router(service: Service) -> Router {
             service.advisor.clone(),
             service.controls.clone(),
         ))
-        .layer(middleware::from_fn_with_state(service, protect))
+        .layer(middleware::from_fn_with_state(service.authority, protect))
 }
 
-async fn protect(State(service): State<Service>, request: Request, next: Next) -> Response {
+async fn protect(State(authority): State<String>, request: Request, next: Next) -> Response {
     // Exact bound authority prevents DNS rebinding. Browser origins must match it.
     let host = request
         .headers()
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
-    let expected_origin = format!("http://{}", service.authority);
+    let expected_origin = format!("http://{authority}");
     let valid_origin = request
         .headers()
         .get(header::ORIGIN)
         .map_or(request.method() != axum::http::Method::POST, |value| {
             value.to_str().ok() == Some(expected_origin.as_str())
         });
-    if host != Some(service.authority.as_str()) || !valid_origin {
+    if host != Some(authority.as_str()) || !valid_origin {
         return StatusCode::FORBIDDEN.into_response();
     }
     let mut response = next.run(request).await;

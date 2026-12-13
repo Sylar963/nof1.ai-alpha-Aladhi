@@ -1,0 +1,16 @@
+[Unit]
+Description=Hedge Desk Thalex testnet recorder
+StartLimitIntervalSec=5min
+StartLimitBurst=5
+
+[Service]
+WorkingDirectory=%h/nof1.ai-alpha-Aladhi
+ExecStart=%h/nof1.ai-alpha-Aladhi/rust/target/release/paradex-hedger recorder --env-file .env --shadow-taker-fee-bps 5
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=90s
+
+[Install]
+WantedBy=default.target
