@@ -25,6 +25,7 @@ mod decimal;
 mod desk_bridge;
 mod episode_journal;
 mod episode_runtime;
+mod fill_history;
 mod frame_cli;
 mod hedge_profit_cli;
 mod live_capture;

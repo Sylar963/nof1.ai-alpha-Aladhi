@@ -489,7 +489,7 @@ impl Replay {
             &batch.scope.account,
             batch.shadow.as_deref(),
             view.as_ref(),
-            gap,
+            &batch.events,
         )?;
         if let Some(reason) = gap {
             history.interruption(reason);

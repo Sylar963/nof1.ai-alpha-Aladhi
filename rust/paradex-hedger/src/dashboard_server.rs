@@ -139,6 +139,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> crate::Result<()>
 
 #[derive(Clone)]
 struct Service {
+    database: PathBuf,
     feed: Arc<Mutex<crate::chart_feed::Feed>>,
     history: crate::chart_history::History,
     ownership: Option<EpisodeSink>,
@@ -266,6 +267,7 @@ async fn serve(options: Options, recorder: bool) -> crate::Result<()> {
         initial_state.desk_covers = controls.covers();
     }
     let mut service = Service {
+        database: crate::portfolio_db::database_path(&options.episode_journal),
         feed: Default::default(),
         history: Default::default(),
         ownership: None,
@@ -615,6 +617,13 @@ async fn charts(
                 bars.drain(..bars.len().saturating_sub(2));
             }
         }
+        if !tail
+            && let Some(account) = account.as_ref()
+            && !service.demo
+        {
+            data["executions"] = crate::fill_history::recent(&service.database, account, now)
+                .unwrap_or_else(|_| json!({"unavailable":true}));
+        }
         data["instance_id"] = json!(service.instance_id);
         data["authenticated"] = json!(account.is_some() || service.demo);
         Json(data).into_response()
@@ -926,6 +935,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let authority = listener.local_addr().unwrap().to_string();
         let service = Service {
+            database: PathBuf::new(),
             feed: Default::default(),
             history: Default::default(),
             ownership: None,

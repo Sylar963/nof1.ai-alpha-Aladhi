@@ -173,7 +173,14 @@ never go to Binance. The synthetic `--demo` workspace performs no live requests.
   snapshots. The server keeps the last observation per ten-second bucket for
   up to 48 hours. Marked hedge P&L is available for reconciled active shorts
   with known fees and excludes funding and close costs. Average entry excludes
-  costs. Fills show only the recent BTC perpetual activity window. Stale or
+  costs. Fills combine current BTC perpetual activity with the newest 2,048
+  execution IDs from the last 48 hours of the authenticated Thalex journal,
+  limited to visible candles. SQLite backfills the executions index from older
+  journals on first startup. Full chart refreshes read it every five seconds.
+  A marker starts with B (buy) or S (sell), followed by M (manual), A (bot)
+  or ? (unconfirmed). A desk cover is manual. Conflicting executions are
+  hidden. Hover or tap for execution time, quantity, price and known fee.
+  Stale or
   missing account history cannot be reconstructed from Binance candles.
   Amber shading marks journaled interruptions, observer restarts or more
   than 75 seconds between snapshots. The portfolio note describes the longest

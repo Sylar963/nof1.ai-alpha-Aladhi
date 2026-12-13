@@ -9,14 +9,19 @@ const ERROR: &str =
 pub(crate) struct Archive {
     db: Connection,
     _lock: File,
+    backfill: bool,
     checkpoint: Option<(u64, String)>,
+}
+
+pub(crate) fn database_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".sqlite3");
+    name.into()
 }
 
 impl Archive {
     pub(crate) fn open(path: &Path) -> Result<Self, &'static str> {
-        let mut name = path.as_os_str().to_owned();
-        name.push(".sqlite3");
-        let path = Path::new(&name);
+        let path = &database_path(path);
         let lock = open_private_file(path).map_err(|_| ERROR)?;
         let db = Connection::open_with_flags(
             path,
@@ -45,6 +50,7 @@ impl Archive {
             ) STRICT;",
         )
         .map_err(|_| ERROR)?;
+        let backfill = crate::fill_history::initialize(&db).map_err(|_| ERROR)?;
         let checkpoint = db
             .query_row("SELECT seq,hash FROM journal_tip WHERE id=1", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
@@ -55,6 +61,7 @@ impl Archive {
             db,
             _lock: lock,
             checkpoint,
+            backfill,
         })
     }
 
@@ -71,9 +78,14 @@ impl Archive {
         account: &AccountKey,
         record: Option<&ShadowRecord>,
         view: Option<&EpisodeView>,
-        gap: Option<&str>,
+        events: &[hedger_core::hedge_episode::EpisodeEvent],
     ) -> Result<(), &'static str> {
         if let Some((expected, digest)) = &self.checkpoint {
+            // Older databases already have a portfolio checkpoint. Rebuild executions
+            // in the same replay transaction before trusting that checkpoint.
+            if self.backfill {
+                crate::fill_history::index(&self.db, events).map_err(|_| ERROR)?;
+            }
             if seq < *expected {
                 return Ok(());
             }
@@ -127,7 +139,11 @@ impl Archive {
                 ])
                 .map_err(|_| ERROR)?;
         }
-        if let Some(reason) = gap {
+        crate::fill_history::index(&self.db, events).map_err(|_| ERROR)?;
+        if let Some(reason) = events.iter().find_map(|e| match e {
+            hedger_core::hedge_episode::EpisodeEvent::Gap { reason } => Some(reason),
+            _ => None,
+        }) {
             self.db
                 .execute(
                     "INSERT INTO interruptions VALUES (?,?)",
@@ -175,20 +191,20 @@ mod tests {
         let mut archive = Archive::open(&path).unwrap();
         archive.finish_replay().unwrap();
         archive
-            .persist((1, "first"), account, Some(&record), None, None)
+            .persist((1, "first"), account, Some(&record), None, &[])
             .unwrap();
         drop(archive);
         let mut wrong = Archive::open(&path).unwrap();
         assert!(wrong.finish_replay().is_err());
         assert!(
             wrong
-                .persist((1, "replaced"), account, None, None, None)
+                .persist((1, "replaced"), account, None, None, &[])
                 .is_err()
         );
         drop(wrong);
         let mut restored = Archive::open(&path).unwrap();
         restored
-            .persist((1, "first"), account, Some(&record), None, None)
+            .persist((1, "first"), account, Some(&record), None, &[])
             .unwrap();
         restored
             .persist(
@@ -196,11 +212,13 @@ mod tests {
                 account,
                 None,
                 None,
-                Some("connection_interrupted"),
+                &[hedger_core::hedge_episode::EpisodeEvent::Gap {
+                    reason: "connection_interrupted".into(),
+                }],
             )
             .unwrap();
         restored
-            .persist((3, "third"), account, Some(&record), None, None)
+            .persist((3, "third"), account, Some(&record), None, &[])
             .unwrap();
         restored.finish_replay().unwrap();
         let counts:(i64,i64,i64,i64)=restored.db.query_row("SELECT count(*),count(hedge_pnl_micros),(SELECT count(*) FROM interruptions),(SELECT seq FROM journal_tip) FROM portfolio",[],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).unwrap();

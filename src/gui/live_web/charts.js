@@ -57,7 +57,74 @@
       .filter((bar) => bar.time < first)
       .concat(data.bars)
       .slice(-2400);
-    return { ...data, bars, ranges: old.ranges, spot_ranges: old.spot_ranges };
+    return {
+      ...data,
+      bars,
+      ranges: old.ranges,
+      spot_ranges: old.spot_ranges,
+      executions: data.authenticated ? old.executions : undefined,
+    };
+  }
+
+  // A receipt and a stream update can describe the same partial fill.
+  function visibleFills(market, state, start, end) {
+    if (!market?.authenticated) return [];
+    const rows = new Map();
+    if (state?.instance_id === market.instance_id) {
+      for (const fill of state.activity || []) {
+        if (fill.instrument === 'BTC-PERPETUAL') rows.set(fill.id, fill);
+      }
+    }
+    for (const fill of market.executions?.rows || []) {
+      const live = rows.get(fill.id);
+      if (fill.conflict || (live && ['time_ms', 'side', 'quantity', 'price'].some((k) => live[k] !== fill[k]))) {
+        rows.delete(fill.id);
+        continue;
+      }
+      const desk = live?.origin === 'manual (desk)';
+      if (desk && fill.origin === 'bot') {
+        rows.delete(fill.id);
+        continue;
+      }
+      rows.set(fill.id, { ...fill, origin: desk ? live.origin : fill.origin, fee: fill.fee ?? live?.fee });
+    }
+    return [...rows.values()]
+      .filter(
+        (t) =>
+          t.time_ms >= start * 1000 &&
+          t.time_ms < end * 1000 &&
+          finite(t.price) &&
+          finite(t.quantity) &&
+          ['buy', 'sell'].includes(t.side),
+      )
+      .sort((a, b) => a.time_ms - b.time_ms);
+  }
+
+  function fillLabel(fill) {
+    const side = fill.side === 'buy' ? 'B' : 'S';
+    return (
+      side +
+      (fill.origin === 'bot' ? 'A' : fill.origin === 'manual' || fill.origin === 'manual (desk)' ? 'M' : '?')
+    );
+  }
+
+  function fillText(fill) {
+    const when =
+      stamp(fill.time_ms / 1000) + ':' + String(new Date(fill.time_ms).getUTCSeconds()).padStart(2, '0');
+    const fee = finite(fill.fee) ? '$' + Number(fill.fee.toFixed(6)) : '—';
+    return (
+      when +
+      ' TJ · ' +
+      fill.side.toUpperCase() +
+      ' · ' +
+      (fill.origin || 'unknown') +
+      '\n' +
+      fill.quantity +
+      ' BTC @ ' +
+      num(fill.price) +
+      ' · Fee ' +
+      fee
+    );
   }
 
   function mergeHistory(old, incoming, now) {
@@ -192,7 +259,17 @@
 
   if (typeof document === 'undefined') {
     if (typeof module !== 'undefined')
-      module.exports = { historyNotice, mergeMarket, mergeHistory, asOf, domain, sessions };
+      module.exports = {
+        visibleFills,
+        fillLabel,
+        fillText,
+        historyNotice,
+        mergeMarket,
+        mergeHistory,
+        asOf,
+        domain,
+        sessions,
+      };
     return;
   }
 
@@ -311,6 +388,9 @@
 
   function paintMarket() {
     const enabled = (key) => layers.has(key);
+    const info = el('fill-details');
+    info.hidden = true;
+    text('fill-count', '');
     const bars = market?.timeframe === tf ? market.bars : [];
     const panes = ['z', 'basis', 'comparison', 'portfolio'].filter(enabled);
     const paneH = 94;
@@ -378,14 +458,15 @@
       return;
     }
     const account = history.filter((p) => p.time >= start && p.time < end + step);
-    const trades = (state?.activity || []).filter(
-      (t) =>
-        enabled('fills') &&
-        t.instrument === 'BTC-PERPETUAL' &&
-        t.time_ms / 1000 >= start &&
-        t.time_ms / 1000 < end + step &&
-        finite(t.price),
-    );
+    const trades = enabled('fills') ? visibleFills(market, state, start, end + step) : [];
+    if (enabled('fills')) {
+      const note = market.executions?.unavailable
+        ? ' · archive unavailable'
+        : market.executions?.truncated
+          ? ' · latest 2,048'
+          : '';
+      text('fill-count', trades.length + ' fills' + note);
+    }
     const priceValues = [...visible.flatMap((b) => [b.low, b.high]), ...trades.map((t) => t.price)];
     for (const k of ['spot', 'perp']) if (enabled(k)) for (const b of visible) priceValues.push(b[k]);
     for (const k of ['mark', 'entry', 'index']) if (enabled(k)) for (const p of account) priceValues.push(p[k]);
@@ -427,28 +508,6 @@
         : 'No candle',
     );
     text('market-clock', date(focus) + ' · ' + stamp(Math.floor(focus / step) * step) + ' TJ');
-    if (hover && current) {
-      const hits = trades.filter(
-        (t) => t.time_ms / 1000 >= current.time && t.time_ms / 1000 < current.time + step,
-      );
-      if (hits.length) {
-        const fill = hits.at(-1);
-        text(
-          'market-clock',
-          date(focus) +
-            ' ' +
-            stamp(focus) +
-            ' TJ · ' +
-            hits.length +
-            ' fill(s) · ' +
-            fill.side +
-            ' ' +
-            fill.quantity +
-            ' @ ' +
-            num(fill.price),
-        );
-      }
-    }
     ctx.save();
     ctx.beginPath();
     ctx.rect(0, 0, right, mainH);
@@ -513,16 +572,6 @@
     if (enabled('sigma')) for (const key of ['upper', 'lower']) series(visible, key, center, y, '#a596efa0', step);
     for (const key of ['spot', 'perp']) if (enabled(key)) series(visible, key, center, y, C[key], step);
     for (const key of ['index', 'mark', 'entry']) if (enabled(key)) series(account, key, x, y, C[key], 75);
-    for (const t of trades) {
-      const buy = t.side === 'buy',
-        px = x(t.time_ms / 1000),
-        py = y(t.price);
-      ctx.fillStyle = buy ? C.up : C.down;
-      ctx.beginPath();
-      ctx.arc(px, py, 8, 0, Math.PI * 2);
-      ctx.fill();
-      label(buy ? 'B' : 'S', px, py, '#000000', 'center');
-    }
     const placed = [];
     for (const [key, v, stop, color] of levelLabels.sort(
       (a, b) => Number(b[0].startsWith('OR')) - Number(a[0].startsWith('OR')),
@@ -534,6 +583,35 @@
       ctx.fillStyle = '#080808ee';
       ctx.fillRect(stop - width, y(v) - 7, width, 14);
       label(title, stop - 5, y(v), color, 'right');
+    }
+    const hits = [];
+    for (const t of trades) {
+      const px = x(t.time_ms / 1000),
+        py = y(t.price);
+      const color = t.side === 'buy' ? C.up : C.down;
+      ctx.fillStyle = color;
+      ctx.fillRect(px - 1, py - 1, 3, 3);
+      const cy = py + (t.side === 'buy' ? 12 : -12);
+      const cx = between(px, 12, right - 12);
+      line(px, py, cx, cy, color);
+      ctx.fillStyle = color;
+      ctx.fillRect(cx - 10, cy - 7, 20, 14);
+      label(fillLabel(t), cx, cy, '#000', 'center');
+      if (
+        hover?.source === 'main' &&
+        Math.abs((hover.px ?? x(hover.time)) - cx) <= 12 &&
+        (Math.abs(hover.y - cy) <= 10 || Math.abs(hover.y - py) <= 5)
+      )
+        hits.push(t);
+    }
+    if (hits.length) {
+      const shown = hits.slice(-4).reverse();
+      text(
+        'fill-details',
+        shown.map(fillText).join('\n') + (hits.length > 4 ? '\n+' + (hits.length - 4) + ' nearby · zoom in' : ''),
+      );
+      info.style.top = hover.y > mainH / 2 ? '8px' : Math.round(mainH / 2) + 'px';
+      info.hidden = false;
     }
     ctx.restore();
     if (end === last.time) {
@@ -790,15 +868,24 @@
       hover = null;
     } else {
       const time = range.start + ((px - 7) / range.dx) * range.step;
-      hover = px <= range.right && time <= market.now ? { time, y: e.clientY - r.top, source: 'main' } : null;
+      hover =
+        px <= range.right && time <= market.now + (12 * range.step) / range.dx
+          ? { time: Math.min(time, market.now), px, y: e.clientY - r.top, source: 'main' }
+          : null;
     }
     draw();
   };
-  canvas.onpointerup = canvas.onpointercancel = () => {
+  canvas.onpointerup = (e) => {
+    const tap = e.pointerType === 'touch' && drag && Math.abs(e.clientX - drag.x) < 5;
+    drag = null;
+    if (tap) canvas.onpointermove(e);
+  };
+  canvas.onpointercancel = () => {
     drag = null;
   };
   for (const id of ['market-canvas', 'delta-chart', 'equity-chart']) {
-    el(id).onpointerleave = () => {
+    el(id).onpointerleave = (e) => {
+      if (id === 'market-canvas' && e.pointerType === 'touch') return;
       hover = null;
       draw();
     };

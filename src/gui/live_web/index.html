@@ -74,7 +74,7 @@
           <button data-layer="mark" title="Thalex BTC perpetual mark in USD">Mark</button>
           <button data-layer="entry" title="Observed average perp entry, before costs">Avg entry</button>
           <button data-layer="sigma" title="Price mean plus and minus two standard deviations over 30 candles">±2σ</button>
-          <button data-layer="fills" title="Recent BTC-PERPETUAL fills at execution price">Fills</button>
+          <button data-layer="fills" title="Thalex BTC-PERPETUAL fills at execution price">Fills</button>
         </div>
         <div class="chart-foot">
           <button data-layer="z">Z-score</button>
@@ -85,11 +85,11 @@
           <div class="zoom"><button id="zoom-out" aria-label="Zoom out">−</button><button id="zoom-in" aria-label="Zoom in">+</button><button id="follow">Latest</button></div>
         </div>
         <div class="chart-readout"><span id="market-ohlc">Waiting for candles…</span><span id="market-clock"></span></div>
-        <div class="plot" id="plot"><canvas id="market-canvas" tabindex="0" aria-label="Candles and indicators. Arrow keys pan, plus and minus zoom, End returns to the latest candle."></canvas><span id="market-empty" role="status">Loading BTC history…</span></div>
-        <div class="market-notes"><span id="range-status"></span><span id="feed-status" role="status"></span></div>
+        <div class="plot" id="plot"><canvas id="market-canvas" tabindex="0" aria-label="Candles and indicators. Arrow keys pan, plus and minus zoom, End returns to the latest candle."></canvas><span id="fill-details" hidden></span><span id="market-empty" role="status">Loading BTC history…</span></div>
+        <div class="market-notes"><span id="range-status"></span><span id="fill-count"></span><span id="feed-status" role="status"></span></div>
         <details class="chart-help"><summary>Chart guide &amp; data sources</summary>
           <p>Drag to pan, scroll to zoom, double-click to follow the latest candle. All market times use Tijuana. OR uses 15 one-minute bars from 20:00. Targets start 0.33% from midpoint and step outward by 2 ranges. Use Fit levels to include distant targets. Spot OR switches the range and targets to Binance spot.</p>
-          <p>Binance BTCUSDT candles use the perpetual market when available. Basis is the perpetual premium to spot in bps. Thalex overlays use USD without an FX conversion. B and S mark recent Thalex perpetual buys and sells. Only recorded observations appear.</p>
+          <p>Binance BTCUSDT candles use the perpetual market when available. Basis is the perpetual premium to spot in bps. Thalex overlays use USD without an FX conversion. Thalex perp markers start with B for buy or S for sell. M means manual, A means automated, and ? means unconfirmed. Hover or tap for time, quantity, execution price and fee. The dot marks the actual execution. The archive covers up to 2,048 fills in 48 hours within the available candles. Only recorded observations appear.</p>
           <p>Z-scores use the latest 30 consecutive bars, including the current bar. The ±2σ overlay shows the rolling price mean plus and minus two population standard deviations. Velocity uses close-to-close bps, acceleration uses the change in velocity. The developing candle is provisional. Portfolio samples come from durable account observations in ten-second buckets. Missing intervals appear as gaps. Hedge P&amp;L includes known fees and excludes funding and exit costs. The defensive band is a reference only. These are candle statistics, not tick-speed execution signals.</p>
           <p>Session shading uses 09:00–15:00 Tokyo and 09:30–16:00 New York local time on every calendar day. These are visual references for BTC, including weekends.</p>
         </details>

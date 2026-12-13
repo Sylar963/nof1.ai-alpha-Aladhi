@@ -542,6 +542,8 @@ button[data-layer][aria-pressed=true]::before { background:var(--swatch,var(--bl
 #market-ohlc { white-space:pre-wrap; }
 .plot { position:relative; min-width:0; }
 .plot canvas { width:100%; display:block; cursor:crosshair; touch-action:pan-y; }
+#fill-count { color:var(--amber); }
+#fill-details { position:absolute; left:8px; max-width:calc(100% - 16px); padding:7px 10px; pointer-events:none; white-space:pre-wrap; overflow-wrap:anywhere; background:#060606f5; border:1px solid var(--amber); color:var(--text); font:12px/1.45 var(--mono); }
 #market-empty { position:absolute; top:40%; left:0; right:0; text-align:center; color:var(--muted); pointer-events:none; }
 .chart-foot { border-bottom:1px solid var(--rule); }
 .chart-help,.exposure { border-top:1px solid var(--rule); }

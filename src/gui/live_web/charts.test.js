@@ -85,3 +85,45 @@ test('short restarts interrupt historical values and expose the reason under the
   assert.match(historyNotice([{ from: 1, to: 100, reason: 'connection' }, gap], 108), /Observer restart · 6s/);
   assert.equal(historyNotice([], 120), '');
 });
+
+test('markers merge receipt evidence by execution id without losing partial fills or guessing ownership', () => {
+  const { visibleFills, fillText, fillLabel } = require('./charts.js');
+  const trade = {
+    id: '1',
+    time_ms: 101000,
+    side: 'buy',
+    quantity: 0.01,
+    price: 75000,
+    instrument: 'BTC-PERPETUAL',
+    origin: 'unknown',
+  };
+  const market = {
+    instance_id: 1,
+    authenticated: true,
+    executions: {
+      rows: [
+        { ...trade, fee: -0.02 },
+        { ...trade, id: '2', origin: 'bot' },
+        { ...trade, id: '3' },
+        { id: '4', conflict: true },
+      ],
+    },
+  };
+  const state = {
+    instance_id: 1,
+    activity: [
+      { ...trade, origin: 'manual (desk)' },
+      { ...trade, id: '4' },
+      { ...trade, id: '5', instrument: 'BTC-CALL' },
+    ],
+  };
+  const rows = visibleFills(market, state, 101, 102);
+  assert.deepEqual(rows.map(fillLabel), ['BM', 'BA', 'B?']);
+  assert.match(fillText(rows[0]), /manual \(desk\).*\n0.01 BTC @ 75,000.00 · Fee \$-0.02/);
+  assert.deepEqual(visibleFills(market, state, 100, 101), []);
+  assert.deepEqual(visibleFills({ ...market, authenticated: false }, state, 100, 102), []);
+  const old = { ...market, bars: [{ time: 1 }] };
+  const next = mergeMarket(old, { tail: true, instance_id: 1, authenticated: true, bars: [{ time: 1 }] });
+  assert.deepEqual(next.executions, old.executions);
+  assert.equal(mergeMarket(old, { ...next, authenticated: false }).executions, undefined);
+});
