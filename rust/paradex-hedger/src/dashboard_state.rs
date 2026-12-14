@@ -83,8 +83,9 @@ impl ActivityRow {
                 value => Some(number(value)?),
             },
             origin: "unknown",
-            cover_terms: if instrument == PERP_INSTRUMENT && side == "buy" {
+            cover_terms: if instrument == PERP_INSTRUMENT {
                 crate::thalex_profit::atoms(&row["amount"], 9)
+                    .map(|n| if side == "sell" { -n } else { n })
                     .zip(crate::thalex_profit::atoms(&row["price"], 6))
             } else {
                 None

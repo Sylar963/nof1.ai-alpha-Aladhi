@@ -205,7 +205,7 @@ pub(crate) fn build(
     let delta = finite_number(&greeks["delta"]);
     let margin_pct = finite_number(&summary["margin_utilization_pct"]);
     let pnl = finite_number(&summary["unrealized_pnl"]);
-    let data = json!({
+    let mut data = json!({
         "as_of_wall_ms": now_wall_ms,
         "account_age_ms": account_age_ms,
         "currency": "USD",
@@ -223,6 +223,17 @@ pub(crate) fn build(
         "positions": positions,
         "hedge": hedge(&view["hedge"]),
     });
+    // Optional headlines must never displace required portfolio evidence.
+    if view["public_news"]["provider"] == "Oggregator" {
+        data["inputs"]["news"] = view["public_news"].clone();
+        if serde_json::to_vec(&data)
+            .map_err(|_| "context_serialization_failed")?
+            .len()
+            > MAX_CONTEXT_BYTES
+        {
+            data["inputs"]["news"] = json!("omitted_size_limit");
+        }
+    }
     if serde_json::to_vec(&data)
         .map_err(|_| "context_serialization_failed")?
         .len()
@@ -231,6 +242,35 @@ pub(crate) fn build(
         return Err("context_too_large");
     }
 
+    // Reactions are timestamped observations. Their updates do not change headline identity.
+    if data["inputs"]["news"].is_object()
+        && let Some(windows) = view["headline_windows"].as_object()
+    {
+        let mut selected = serde_json::Map::new();
+        for headline in data["inputs"]["news"]["unverified_headlines"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(key) = headline["cursor"].as_str()
+                && let Some(window) = windows.get(key)
+            {
+                selected.insert(key.to_owned(), window.clone());
+            }
+        }
+        if !selected.is_empty() {
+            data["headline_windows"] = Value::Object(selected);
+            if serde_json::to_vec(&data)
+                .map_err(|_| "context_serialization_failed")?
+                .len()
+                > MAX_CONTEXT_BYTES
+            {
+                data.as_object_mut()
+                    .ok_or("context_serialization_failed")?
+                    .remove("headline_windows");
+            }
+        }
+    }
     let mut evidence_keys = Vec::new();
     for path in ["summary", "greeks", "hedge"] {
         collect_evidence(path, &data[path], &mut evidence_keys);
@@ -547,9 +587,22 @@ fn material_move(previous: Option<f64>, current: Option<f64>, threshold: f64) ->
     }
 }
 
+impl Context {
+    pub(crate) fn add_etf_flows(&mut self, flows: Value) {
+        self.data["inputs"]["sosovalue"] = flows;
+        if serde_json::to_vec(&self.data).is_ok_and(|v| v.len() <= MAX_CONTEXT_BYTES) {
+            self.evidence_keys.push("inputs.sosovalue".into());
+        } else if let Some(inputs) = self.data["inputs"].as_object_mut() {
+            inputs.remove("sosovalue");
+        }
+    }
+}
+
 /// Verify that an in-flight response still refers to current dashboard evidence.
 pub(crate) fn compatible(original: &Context, current: &Context) -> bool {
     changed(original, current).is_none()
+        && original.data["inputs"]["sosovalue"] == current.data["inputs"]["sosovalue"]
+        && original.data["inputs"]["news"] == current.data["inputs"]["news"]
         && original
             .evidence_keys
             .iter()
@@ -620,6 +673,28 @@ mod tests {
     }
 
     #[test]
+    fn sosovalue_is_citable_only_while_present_and_fits_the_budget() {
+        let mut original = context(&live_view());
+        let mut current = context(&live_view());
+        original.add_etf_flows(json!({"BTC":[{"date":"2026-12-11","net_inflow_usd":42}]}));
+        assert!(
+            original
+                .evidence_keys
+                .iter()
+                .any(|k| k == "inputs.sosovalue")
+        );
+        assert!(!compatible(&original, &current));
+        current.add_etf_flows(json!("x".repeat(MAX_CONTEXT_BYTES)));
+        assert!(current.data["inputs"].get("sosovalue").is_none());
+        assert!(
+            !current
+                .evidence_keys
+                .iter()
+                .any(|k| k == "inputs.sosovalue")
+        );
+    }
+
+    #[test]
     fn context_projects_the_dashboard_without_identifiers_or_raw_rows() {
         let mut view = live_view();
         view["account_label"] = json!("secret-account");
@@ -683,6 +758,40 @@ mod tests {
         );
         assert_eq!(context.data["inputs"]["opening_range"], "not_joined");
         assert_eq!(context.data["inputs"]["news"], "not_connected");
+    }
+
+    #[test]
+    fn headline_comparisons_are_scoped_and_do_not_invalidate_inflight_advice() {
+        let mut view = live_view();
+        view["public_news"] =
+            json!({"provider":"Oggregator","unverified_headlines":[{"cursor":"c2"}]});
+        let before = context(&view);
+        view["headline_windows"] = json!({"c1":{"old":true},"c2":{"arrival":{"speed_z":1.5}}});
+        let after = context(&view);
+        assert_eq!(
+            after.data["headline_windows"],
+            json!({"c2":{"arrival":{"speed_z":1.5}}})
+        );
+        assert!(compatible(&before, &after));
+        view["headline_windows"]["c2"] = json!("x".repeat(MAX_CONTEXT_BYTES));
+        let limited = context(&view);
+        assert!(limited.data.get("headline_windows").is_none());
+        assert_eq!(limited.data["inputs"]["news"], view["public_news"]);
+    }
+
+    #[test]
+    fn headlines_are_optional_and_never_trigger_hedge_calls() {
+        let mut view = live_view();
+        let baseline = context(&view);
+        view["public_news"] =
+            json!({"provider":"Oggregator","unverified_headlines":[{"text":"wire report"}]});
+        let fresh = context(&view);
+        assert_eq!(fresh.data["inputs"]["news"], view["public_news"]);
+        assert_eq!(changed(&baseline, &fresh), None);
+        assert!(!compatible(&fresh, &baseline));
+        view["public_news"]["unverified_headlines"][0]["text"] =
+            json!("x".repeat(MAX_CONTEXT_BYTES));
+        assert_eq!(context(&view).data["inputs"]["news"], "omitted_size_limit");
     }
 
     #[test]

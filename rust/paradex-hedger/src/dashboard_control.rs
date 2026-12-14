@@ -1,4 +1,4 @@
-//! Operator commands; only a fixed, explicitly requested testnet cover can execute.
+//! Operator commands; only explicit manual testnet orders can execute.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,12 +15,12 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::control_commands::{ControlCommand, SUPPORTED_PHRASES};
+use crate::control_commands::{ControlCommand, ManualOrder, SUPPORTED_PHRASES};
 use crate::control_execution::{self, ExecutionReply};
 use crate::thalex_account::ThalexCredentials;
 
 const MAX_COMMANDS: usize = 128;
-type Runner = dyn Fn(&Path, &str) -> ExecutionReply + Send + Sync;
+type Runner = dyn Fn(&Path, &str, ManualOrder) -> ExecutionReply + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) struct Controls(Arc<Inner>);
@@ -94,11 +94,11 @@ impl Controls {
             receipts_dir,
             token: URL_SAFE_NO_PAD.encode(bytes),
             jobs: Mutex::new(Jobs::default()),
-            runner: Arc::new(move |directory, id| match &credentials {
-                Some(credentials) => control_execution::execute(credentials, directory, id),
+            runner: Arc::new(move |directory, id, order| match &credentials {
+                Some(credentials) => control_execution::execute(credentials, directory, id, order),
                 None => ExecutionReply {
                     status: "not_sent".into(),
-                    message: "Testnet cover unavailable.".into(),
+                    message: "Testnet orders unavailable.".into(),
                 },
             }),
         })))
@@ -115,20 +115,22 @@ impl Controls {
     pub(crate) fn view(&self) -> Value {
         let reason = if !self.enabled() {
             Some(
-                "Cover unavailable: start with a valid Thalex testnet environment file; demo cannot trade.",
+                "Orders unavailable: start with a valid Thalex testnet environment file; demo cannot trade.",
             )
         } else {
             match self.0.jobs.lock() {
                 Ok(jobs) if jobs.uncertain => Some(
                     "Earlier order outcome unknown. Check Thalex testnet before restarting controls.",
                 ),
-                Ok(jobs) if jobs.active => Some("A cover is already running. Wait for its result."),
+                Ok(jobs) if jobs.active => {
+                    Some("An order is already running. Wait for its result.")
+                }
                 Ok(jobs)
                     if jobs.entries.len() >= MAX_COMMANDS
                         && jobs.entries.values().all(|job| job.command.is_order()) =>
                 {
                     Some(
-                        "Order command history is full. Restart the dashboard before requesting another cover.",
+                        "Order command history is full. Restart the dashboard before requesting another order.",
                     )
                 }
                 Ok(_) => None,
@@ -214,26 +216,27 @@ impl Controls {
             }
         }
         let mut reply = Reply::new(&id, Some(command), "done", command.label());
-        let mut execute = false;
-        if command.is_order() {
+        let mut execute = None;
+        if let ControlCommand::Order(order) = command {
             if !self.enabled() {
                 reply.status = "not_sent".into();
-                reply.message = "No order sent. Cover is unavailable in demo or without a valid testnet environment file.".into();
+                reply.message = "No order sent. Trading is unavailable in demo or without a valid testnet environment file.".into();
             } else if jobs.uncertain {
                 reply.status = "not_sent".into();
                 reply.message = "No order sent. An earlier outcome is unknown; check Thalex testnet before restarting controls.".into();
             } else if jobs.active {
                 reply.status = "not_sent".into();
-                reply.message = "No order sent. Another cover is still running.".into();
+                reply.message = "No order sent. Another order is still running.".into();
             } else {
                 jobs.active = true;
                 reply.status = "queued".into();
-                reply.message = "Cover queued: buy back up to 0.01 BTC of the existing Thalex testnet short, reduce-only market order. No automatic retry.".into();
-                execute = true;
+                reply.message = match order {ManualOrder::Cover=>"Cover queued: buy back up to 0.01 BTC of the existing Thalex testnet short, reduce-only market order. No automatic retry.".into(),
+                ManualOrder::Take(_) => format!("Take queued. Sell {} BTC at market on Thalex testnet to open or add to the short. No automatic retry.",order.btc())};
+                execute = Some(order);
             }
         } else if command == ControlCommand::Help {
             reply.message = format!(
-                "Commands: {}. Cover only buys back an existing BTC short on Thalex testnet; automatic trading stays off.",
+                "Commands: {}. Take sells the specified BTC amount to open or add to a testnet short. Cover buys back 0.01 BTC reduce-only. Automatic trading stays off.",
                 SUPPORTED_PHRASES.join(", ")
             );
         }
@@ -247,10 +250,10 @@ impl Controls {
             );
         }
         drop(jobs);
-        if execute {
+        if let Some(order) = execute {
             let controls = self.clone();
             tokio::spawn(async move {
-                controls.execute(key).await;
+                controls.execute(key, order).await;
             });
             (StatusCode::ACCEPTED, Json(reply)).into_response()
         } else {
@@ -258,11 +261,11 @@ impl Controls {
         }
     }
 
-    async fn execute(self, id: String) {
+    async fn execute(self, id: String, order: ManualOrder) {
         let controls = self.clone();
         let request_id = id.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let result = (controls.0.runner)(&controls.0.receipts_dir, &request_id);
+            let result = (controls.0.runner)(&controls.0.receipts_dir, &request_id, order);
             if result.status == "reconciled" {
                 controls.0.covers.reload(&controls.0.receipts_dir);
             }
@@ -374,12 +377,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn take_preserves_custom_size_and_reserves_the_request_id_for_both_sides() {
+        let mut controls = Controls::new(None, PathBuf::from("unused")).unwrap();
+        assert_eq!(
+            value(controls.submit(request("take 0.015", OTHER))).await["status"],
+            "not_sent"
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let inner = Arc::get_mut(&mut controls.0).unwrap();
+        inner.enabled = true;
+        inner.runner = Arc::new(move |_, _, order| {
+            assert_eq!(order, ManualOrder::Take(15_000_000));
+            count.fetch_add(1, Ordering::SeqCst);
+            ExecutionReply {
+                status: "reconciled".into(),
+                message: "Mock sell".into(),
+            }
+        });
+        assert_eq!(
+            controls.submit(request("take 0.015", ID)).status(),
+            StatusCode::ACCEPTED
+        );
+        for conflicting in ["take 0.01", "cover 0.01 BTC"] {
+            assert_eq!(
+                controls.submit(request(conflicting, ID)).status(),
+                StatusCode::CONFLICT
+            );
+        }
+        for _ in 0..100 {
+            if value(controls.lookup(ID)).await["status"] == "reconciled" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert_eq!(
+            value(controls.submit(request("TAKE .015 BTC", ID))).await["status"],
+            "reconciled"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn duplicate_and_concurrent_covers_never_run_twice() {
         let count = Arc::new(AtomicUsize::new(0));
         let calls = count.clone();
         let mut controls = Controls::new(None, PathBuf::from("unused")).unwrap();
         Arc::get_mut(&mut controls.0).unwrap().enabled = true;
-        Arc::get_mut(&mut controls.0).unwrap().runner = Arc::new(move |_, _| {
+        Arc::get_mut(&mut controls.0).unwrap().runner = Arc::new(move |_, _, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             ExecutionReply {
                 status: "reconciled".into(),
@@ -421,7 +466,7 @@ mod tests {
     async fn unknown_outcome_blocks_further_orders_and_lookup_never_executes() {
         let mut controls = Controls::new(None, PathBuf::from("unused")).unwrap();
         Arc::get_mut(&mut controls.0).unwrap().enabled = true;
-        Arc::get_mut(&mut controls.0).unwrap().runner = Arc::new(|_, _| ExecutionReply {
+        Arc::get_mut(&mut controls.0).unwrap().runner = Arc::new(|_, _, _| ExecutionReply {
             status: "unknown".into(),
             message: "Unknown".into(),
         });

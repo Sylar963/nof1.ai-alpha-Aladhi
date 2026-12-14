@@ -10,13 +10,77 @@ pub(crate) const SUPPORTED_PHRASES: &[&str] = &[
     "show trades",
     "show hedge",
     "show pnl",
+    "take 0.01",
     "cover 0.01 btc",
     "cover .01 btc",
     "buy back 0.01 btc",
     "buy back .01 btc",
 ];
 
-/// A dashboard request with fixed scope and no user-supplied order parameters.
+/// Manual BTC perpetual orders only. Quantities are integer billionths of BTC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ManualOrder {
+    Cover,
+    Take(i64),
+}
+
+impl ManualOrder {
+    pub(crate) fn amount(self) -> i64 {
+        match self {
+            Self::Cover => 10_000_000,
+            Self::Take(n) => n,
+        }
+    }
+    pub(crate) fn allowed_at(self, before: i64) -> bool {
+        match self {
+            Self::Cover => before <= -self.amount(),
+            Self::Take(n) => {
+                (1..=100_000_000).contains(&n)
+                    && before <= 0
+                    && before
+                        .checked_sub(n)
+                        .is_some_and(|after| after >= -300_000_000)
+            }
+        }
+    }
+    pub(crate) fn direction(self) -> &'static str {
+        match self {
+            Self::Cover => "buy",
+            Self::Take(_) => "sell",
+        }
+    }
+    pub(crate) fn reduce_only(self) -> bool {
+        self == Self::Cover
+    }
+    pub(crate) fn signed(self, quantity: i64) -> i64 {
+        if self.reduce_only() {
+            quantity
+        } else {
+            -quantity
+        }
+    }
+    pub(crate) fn btc(self) -> f64 {
+        self.amount() as f64 / 1e9
+    }
+}
+
+fn take_size(text: &str) -> Option<i64> {
+    let number = text.strip_suffix(" btc").unwrap_or(text);
+    let (whole, frac) = number.split_once('.').unwrap_or((number, ""));
+    if number.ends_with('.')
+        || frac.len() > 9
+        || !whole
+            .bytes()
+            .chain(frac.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let nanos = format!("{whole}{frac:0<9}").parse::<i64>().ok()?;
+    ManualOrder::Take(nanos).allowed_at(0).then_some(nanos)
+}
+
+/// A dashboard request with fixed venue and instrument.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ControlCommand {
     Help,
@@ -25,7 +89,7 @@ pub(crate) enum ControlCommand {
     Greeks,
     Trades,
     Hedge,
-    Cover,
+    Order(ManualOrder),
 }
 
 impl ControlCommand {
@@ -54,8 +118,11 @@ impl ControlCommand {
             "show trades" => Ok(Self::Trades),
             "show hedge" | "show pnl" => Ok(Self::Hedge),
             "cover 0.01 btc" | "cover .01 btc" | "buy back 0.01 btc" | "buy back .01 btc" => {
-                Ok(Self::Cover)
+                Ok(Self::Order(ManualOrder::Cover))
             }
+            _ if phrase.starts_with("take ") => take_size(&phrase[5..])
+                .map(|n| Self::Order(ManualOrder::Take(n)))
+                .ok_or("Use take followed by a positive quantity up to 0.10 BTC, for example take 0.01."),
             "" => Err("Enter a command such as status or show portfolio."),
             _ => Err("Unknown command. Try show portfolio, cover 0.01 BTC, or help."),
         }
@@ -70,7 +137,8 @@ impl ControlCommand {
             Self::Greeks => "Portfolio Greeks",
             Self::Trades => "Recent activity",
             Self::Hedge => "Current hedge and P&L",
-            Self::Cover => "Cover 0.01 BTC on Thalex testnet",
+            Self::Order(ManualOrder::Cover) => "Cover 0.01 BTC on Thalex testnet",
+            Self::Order(ManualOrder::Take(_)) => "Short BTC on Thalex testnet",
         }
     }
 
@@ -82,19 +150,19 @@ impl ControlCommand {
             Self::Greeks => Some("greeks-title"),
             Self::Trades => Some("activity-title"),
             Self::Hedge => Some("hedge-title"),
-            Self::Help | Self::Cover => None,
+            Self::Help | Self::Order(_) => None,
         }
     }
 
     /// Indicates that submitting this command requests the fixed testnet order.
     pub(crate) fn is_order(self) -> bool {
-        matches!(self, Self::Cover)
+        matches!(self, Self::Order(_))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ControlCommand, SUPPORTED_PHRASES};
+    use super::{ControlCommand, ManualOrder, SUPPORTED_PHRASES};
 
     #[test]
     fn parses_phrases_listed_in_help() {
@@ -109,7 +177,7 @@ mod tests {
     fn normalizes_uppercase_and_horizontal_spacing() {
         assert_eq!(
             ControlCommand::parse("\tBUY   BACK \t  .01 BTc  "),
-            Ok(ControlCommand::Cover)
+            Ok(ControlCommand::Order(ManualOrder::Cover))
         );
         assert_eq!(
             ControlCommand::parse("  SHOW\tPOSITIONS"),
@@ -118,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn only_accepts_the_fixed_cover_order() {
+    fn help_only_lists_explicit_order_examples() {
         let order_phrases: Vec<_> = SUPPORTED_PHRASES
             .iter()
             .copied()
@@ -127,12 +195,47 @@ mod tests {
         assert_eq!(
             order_phrases,
             [
+                "take 0.01",
                 "cover 0.01 btc",
                 "cover .01 btc",
                 "buy back 0.01 btc",
                 "buy back .01 btc"
             ]
         );
+    }
+
+    #[test]
+    fn take_is_a_whole_command_with_exact_decimal_size() {
+        for text in ["take 0.0075", " TAKE .0075 BTC", "take 0.007500000 btc"] {
+            assert_eq!(
+                ControlCommand::parse(text),
+                Ok(ControlCommand::Order(ManualOrder::Take(7_500_000)))
+            );
+        }
+        for text in [
+            "take",
+            "take 0",
+            "take 1e-3",
+            "take -1",
+            "take 1.",
+            "take 0.1 ETH",
+            "take .0000000001",
+            "take 0.1 then sell",
+            "take 1 2",
+            "take 1..2",
+            "take NaN",
+            "take +1",
+        ] {
+            assert!(ControlCommand::parse(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn take_limits_use_the_entire_observed_short() {
+        assert!(ManualOrder::Take(100_000_000).allowed_at(-200_000_000));
+        assert!(!ManualOrder::Take(100_000_000).allowed_at(-200_000_001));
+        assert!(!ManualOrder::Take(1).allowed_at(1));
+        assert!(ControlCommand::parse("take 0.100000001").is_err());
     }
 
     #[test]

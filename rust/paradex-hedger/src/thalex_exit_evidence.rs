@@ -79,7 +79,7 @@ pub(crate) struct ExitBook {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExitBookLevel {
     pub(crate) price_quote_micros: i64,
-    /// Outright amount. Implied cross-instrument liquidity is excluded.
+    /// Exit asks are outright only. Manual sell bids use total displayed size.
     pub(crate) quantity_base_nanos: i64,
 }
 
@@ -230,6 +230,21 @@ pub(crate) fn normalize_book(
     as_of_wall_ns: Option<u64>,
     instrument: Option<&ExitInstrument>,
 ) -> Result<ExitBook, ExitEvidenceReason> {
+    normalize_order_book(raw, as_of_wall_ns, instrument).map(|(book, _)| book)
+}
+
+#[derive(Clone, Copy)]
+enum BookSide {
+    Bid,
+    Ask,
+}
+
+/// Return the same validated snapshot with its bid ladder for manual sells.
+pub(crate) fn normalize_order_book(
+    raw: Option<&ThalexRpcObservation>,
+    as_of_wall_ns: Option<u64>,
+    instrument: Option<&ExitInstrument>,
+) -> Result<(ExitBook, Vec<ExitBookLevel>), ExitEvidenceReason> {
     let book = raw.ok_or(ExitEvidenceReason::BookUnavailable)?;
     let malformed = ExitEvidenceReason::BookMalformed;
     if book
@@ -245,8 +260,9 @@ pub(crate) fn normalize_book(
     let age_ns = as_of_wall_ns
         .and_then(|wall| wall.checked_sub(source_wall_ns))
         .ok_or(ExitEvidenceReason::BookTimestampInvalid)?;
-    let (bids, _) = book_levels(&book.value["bids"], false, instrument)?;
-    let (mut asks, displayed_ask_nanos) = book_levels(&book.value["asks"], true, instrument)?;
+    let (bids, _) = book_levels(&book.value["bids"], BookSide::Bid, instrument)?;
+    let (mut asks, displayed_ask_nanos) =
+        book_levels(&book.value["asks"], BookSide::Ask, instrument)?;
     let best_bid_quote_micros = bids
         .first()
         .ok_or(ExitEvidenceReason::BookEmpty)?
@@ -259,21 +275,24 @@ pub(crate) fn normalize_book(
         return Err(malformed);
     }
     asks.retain(|level| level.quantity_base_nanos > 0);
-    Ok(ExitBook {
-        asks,
-        displayed_ask_nanos,
-        best_bid_quote_micros,
-        best_ask_quote_micros,
-        source_wall_ns,
-        received_wall_ns: book.received_wall_ns,
-        received_ns: book.received_ns,
-        age_ns,
-    })
+    Ok((
+        ExitBook {
+            asks,
+            displayed_ask_nanos,
+            best_bid_quote_micros,
+            best_ask_quote_micros,
+            source_wall_ns,
+            received_wall_ns: book.received_wall_ns,
+            received_ns: book.received_ns,
+            age_ns,
+        },
+        bids,
+    ))
 }
 
 fn book_levels(
     side: &Value,
-    ascending_price: bool,
+    direction: BookSide,
     instrument: Option<&ExitInstrument>,
 ) -> Result<(Vec<ExitBookLevel>, Option<i64>), ExitEvidenceReason> {
     let mut displayed = Some(0_i64);
@@ -291,24 +310,29 @@ fn book_levels(
         let price_quote_micros = positive_atoms(price, QUOTE_PLACES).ok_or(malformed)?;
         let total = positive_atoms(total, BASE_PLACES).ok_or(malformed)?;
         displayed = displayed.and_then(|sum| sum.checked_add(total));
-        let quantity_base_nanos = atoms(outright, BASE_PLACES)
+        let outright = atoms(outright, BASE_PLACES)
             .filter(|outright| (0..=total).contains(outright))
             .ok_or(malformed)?;
         if previous_price.is_some_and(|previous| {
-            if ascending_price {
+            if matches!(direction, BookSide::Ask) {
                 previous >= price_quote_micros
             } else {
                 previous <= price_quote_micros
             }
         }) || instrument.is_some_and(|instrument| {
             price_quote_micros % instrument.tick_quote_micros != 0
-                || quantity_base_nanos % instrument.lot_base_nanos != 0
+                || outright % instrument.lot_base_nanos != 0
+                || (matches!(direction, BookSide::Bid) && total % instrument.lot_base_nanos != 0)
         }) {
             return Err(malformed);
         }
+        // The total already includes outright size.
         levels.push(ExitBookLevel {
             price_quote_micros,
-            quantity_base_nanos,
+            quantity_base_nanos: match direction {
+                BookSide::Bid => total,
+                BookSide::Ask => outright,
+            },
         });
         previous_price = Some(price_quote_micros);
     }
@@ -781,6 +805,27 @@ mod tests {
         }
         assert_eq!(quote_micros(&json!("1e-19"), true), None);
         assert_eq!(quote_micros(&json!("9223372036854.7758071"), true), None);
+    }
+
+    #[test]
+    fn first_five_bids_include_outright_and_implied_once_and_exclude_level_six() {
+        let rows = json!([
+            [47454, 0.0155, 0.0155],
+            [47453, 0.0155, 0.0155],
+            [47452, 0.0155, 0.0155],
+            [47451, 0.0155, 0.0155],
+            [47450, 5.0155, 0.0155],
+            [47449, 2, 0.01]
+        ]);
+        let (bids, _) = book_levels(&rows, BookSide::Bid, None).unwrap();
+        assert_eq!(
+            bids.iter()
+                .take(5)
+                .map(|l| l.quantity_base_nanos)
+                .sum::<i64>(),
+            5_077_500_000
+        );
+        assert_eq!(bids[5].quantity_base_nanos, 2_000_000_000);
     }
 
     #[test]

@@ -8,7 +8,7 @@ const REQUEST_LOOKUP_ATTEMPTS = 3;
 const COMMAND_HISTORY_LIMIT = 8;
 const ADVISOR_HISTORY_LIMIT = 50;
 const ADVISOR_MESSAGE_MAX_BYTES = 2000;
-const ADVISOR_DISCLOSURE = 'When enabled, OpenRouter receives sanitized positions, Greeks, P&L, margin and chat text. The dashboard excludes credentials and account IDs from its portfolio data.';
+const ADVISOR_DISCLOSURE = 'When enabled, OpenRouter receives sanitized positions, Greeks, P&L, margin, recent public headlines and chat text. The dashboard excludes credentials and account IDs from its portfolio data.';
 const MAX_REVISION = 18446744073709551615n;
 const numberFormat = new Intl.NumberFormat('en-US', { maximumFractionDigits: 6 });
 const moneyFormat = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
@@ -363,7 +363,7 @@ function startCommandDesk(doc) {
     byId('advisor-unread').hidden = advisorUnread.size === 0;
     setText(byId('advisor-unread'), String(advisorUnread.size));
     for (const chip of examples.querySelectorAll('button')) {
-      chip.disabled = busy || (chip.id === 'cover-example' && control?.cover_available !== true);
+      chip.disabled = busy || (['cover-example', 'take-example'].includes(chip.id) && control?.cover_available !== true);
     }
   }
 
@@ -551,7 +551,7 @@ function startCommandDesk(doc) {
       manual ? 'Manual testnet control · Auto off' : 'Thalex testnet · Read only';
     setText(byId('dashboard-mode'), mode);
     const coverAvailable = control?.cover_available === true;
-    setBadge(byId('cover-availability'), coverAvailable ? ['Cover available', 'green'] : ['Cover unavailable', 'neutral']);
+    setBadge(byId('cover-availability'), coverAvailable ? ['Orders available', 'green'] : ['Orders unavailable', 'neutral']);
     const reason = !canCreateId ? 'This browser cannot generate command request IDs.' :
       transportError ? 'Waiting for a fresh dashboard connection.' : textValue(control?.reason);
     setOptionalText(byId('cover-reason'), reason);
@@ -1045,7 +1045,9 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
       };
       for (const [, id] of html.matchAll(/id="([^"]+)"/g)) elements.set(id, doc.createElement());
       const chips = [...html.matchAll(/<button[^>]*data-command="([^"]+)"[^>]*>/g)].map(([tag, command]) => {
-        const chip = tag.includes('id="cover-example"') ? elements.get('cover-example') : doc.createElement();
+        const id = tag.match(/id="([^"]+)"/)?.[1];
+        const chip = elements.get(id) || doc.createElement();
+        chip.id = id;
         chip.dataset.command = command;
         return chip;
       });
@@ -1053,6 +1055,21 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
       elements.get('command-scope').textContent = 'Commands only';
       return doc;
     }
+
+    test('take example fills an editable command and does not submit on click', async (context) => {
+      const doc = commandDeskDocument();
+      const get = (id) => doc.getElementById(id);
+      const update = startCommandDesk(doc);
+      const fetchMock = context.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected request'); });
+      update(snapshotFixture);
+      assert.equal(get('take-example').disabled, true);
+      update({ ...snapshotFixture, mode: 'manual_testnet', control: {token:'test-token', cover_available:true} });
+      assert.equal(get('take-example').disabled, false);
+      await get('command-examples').fire('click', { target: get('take-example') });
+      assert.equal(get('command-input').value, 'take 0.01');
+      assert.equal(get('command-input').readOnly, false);
+      assert.equal(fetchMock.mock.callCount(), 0);
+    });
 
     test('AI toggle isolates drafts and cannot submit order commands from chat', async (context) => {
       const doc = commandDeskDocument();

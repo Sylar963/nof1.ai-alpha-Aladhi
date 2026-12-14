@@ -8,9 +8,9 @@
 > Launch the Thalex testnet dashboard with `./run-bot.sh`.
 > For [continuous recording and SQLite history](rust/README.md#continuous-portfolio-recording-on-linux),
 > run `./run-bot.sh recorder` and `./run-bot.sh dashboard` separately.
-> Its command bar accepts `show portfolio`, `show pnl`, and `cover 0.01 BTC`.
-> Cover buys back an existing testnet short with a fixed reduce-only market order;
-> automatic trading stays off. Demo cannot trade. See the Rust instructions.
+> Its command bar accepts `show portfolio`, `show pnl`, `take 0.015`, and `cover 0.01 BTC`.
+> Take sells a custom BTC size at market to open or add to a testnet short.
+> Cover buys back 0.01 BTC reduce-only. Automatic trading stays off. Demo cannot trade. See the Rust instructions.
 > Current priority: a trader-led hedge assistant. Autonomous strategy entries are
 > deferred. The AI Chat panel now provides bounded OpenRouter hedge advice in shadow mode.
 > The features and installation instructions below describe the legacy application.

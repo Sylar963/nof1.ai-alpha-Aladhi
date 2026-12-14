@@ -18,12 +18,13 @@ const HISTORY: usize = 50;
 const JOBS: usize = 128;
 const QUEUE: usize = 4;
 const HOUR_MS: u64 = 3_600_000;
-pub(crate) const DISCLOSURE: &str = "OpenRouter receives selected positions, Greeks, P&L, margin, available hedge evidence and your chat. Credentials, account/order IDs and raw fills are excluded. Advisory only; AI cannot submit orders.";
+pub(crate) const DISCLOSURE: &str = "OpenRouter receives selected positions, Greeks, P&L, margin, available hedge evidence, recent public headlines, optional SoSoValue ETF flows and your chat. Credentials, account/order IDs and raw fills are excluded. Advisory only; AI cannot submit orders.";
 
 #[derive(Clone)]
 pub(crate) struct Advisor(Arc<Inner>);
 
 struct Inner {
+    etf: Option<crate::sosovalue::Feed>,
     settings: Settings,
     state: Mutex<State>,
     sender: Option<mpsc::Sender<Work>>,
@@ -164,6 +165,7 @@ impl Advisor {
     }
     pub(crate) fn disabled(reason: &str) -> Self {
         Self(Arc::new(Inner {
+            etf: None,
             settings: Settings::default(),
             state: Mutex::new(State {
                 reason: Some(reason.into()),
@@ -175,7 +177,7 @@ impl Advisor {
     }
 
     pub(crate) async fn start(
-        config: Config,
+        mut config: Config,
         path: PathBuf,
         stopped: watch::Receiver<bool>,
     ) -> (Self, Option<tokio::task::JoinHandle<()>>) {
@@ -186,6 +188,7 @@ impl Advisor {
             ttl_ms: config.advice_ttl_secs.saturating_mul(1000),
             auto_enabled: config.auto_enabled,
         };
+        let soso_key = config.soso_key.take();
         let client = match Client::new(config) {
             Ok(client) => Arc::new(client),
             Err(reason) => return (Self::disabled(reason), None),
@@ -208,6 +211,7 @@ impl Advisor {
         };
         let (sender, receiver) = mpsc::channel(QUEUE);
         let advisor = Self(Arc::new(Inner {
+            etf: soso_key.and_then(crate::sosovalue::Feed::start),
             settings,
             state: Mutex::new(state),
             sender: Some(sender),
@@ -233,7 +237,12 @@ impl Advisor {
     /// Feed a cheap snapshot from the service clock; network/disk work is elsewhere.
     pub(crate) fn observe(&self, source: Option<(Value, String, u64)>, now: u64) {
         let built = source.map(|(view, scope, generation)| {
-            advisor_context::build(&view, &scope, generation, now).map(|context| (scope, context))
+            advisor_context::build(&view, &scope, generation, now).map(|mut context| {
+                if let Some(flows) = self.0.etf.as_ref().and_then(|feed| feed.snapshot(now)) {
+                    context.add_etf_flows(flows);
+                }
+                (scope, context)
+            })
         });
         let automatic = {
             let Ok(mut state) = self.0.state.lock() else {
@@ -931,6 +940,7 @@ mod tests {
             ..State::default()
         };
         let advisor = Advisor(Arc::new(Inner {
+            etf: None,
             settings: Settings {
                 model: Some("test/model".into()),
                 max_calls,

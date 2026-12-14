@@ -270,3 +270,87 @@ test('2D OR keeps spot and perpetual records separate across incremental chart u
   assert.deepEqual(targetWatch(updated, true, false).lines.map(l => l.near), [false, true]);
   assert.equal(targetWatch(updated, false, false).signal, '');
 });
+
+const { macroEvents, advisorEvents, adverseEvents, liveAdverse } = require('./charts.js');
+
+test('manual calendar validates UTC seconds, removes duplicates and sorts events', () => {
+  const entry = {time: 200, title:' CPI '};
+  assert.deepEqual(macroEvents([entry,null,entry,{time:100,title:'Jobs'}, {time:'200',title:'Jobs'},
+    {time:300,title:' '}, {time:1e18,title:'Oops'}]), [{time:100,title:'Jobs'},{time:200,title:'CPI'}]);
+  assert.deepEqual(macroEvents({}), []);
+});
+
+test('only assistant annotations from the current authenticated desk appear at publication', () => {
+  const message = {role:'assistant',id:'a',created_wall_ms:105500,as_of_wall_ms:99000,
+    expires_wall_ms:110000, stale:false,body:'Review hedge'};
+  const state = {instance_id:'x', advisor:{schema_version:1,messages:[
+    message,message,{...message,role:'user',id:'b'},{...message,id:'c',created_wall_ms:200000}]}};
+  const market = {authenticated:true,instance_id:'x'};
+  const events = advisorEvents(state,market,106,false);
+  assert.equal(events.length,1);
+  assert.equal(events[0].time,105.5);
+  assert.equal(events[0].stale,false);
+  assert.ok(advisorEvents(state,market,110,false)[0].stale);
+  assert.ok(advisorEvents(state,market,106,true)[0].stale);
+  for (const change of [{instance_id:'y'},{demo:true},{authenticated:false}])
+    assert.deepEqual(advisorEvents(state,{...market,...change},106,false),[]);
+});
+
+test('first observed adverse mark per fill excludes earlier or missing timestamps, gaps, future and late marks', () => {
+  const sell = {time_ms:100500,price:50000,side:'sell',quantity:0.01};
+  const fills = [sell,{...sell,side:'buy'}];
+  const marks = [ [100,50100],[101,null],[103,50049],[104,50050],[105,50100],[160,49950],[161,49000] ]
+    .map(([time,mark])=>({time,mark,mark_time_ms:time*1000}));
+  marks.splice(2,0,{time:102,mark:50200,mark_time_ms:102000,gap:{from:99}},
+    {time:102,mark:50200,mark_time_ms:100500},{time:102,mark:50200});
+  const events = adverseEvents(fills,marks,160);
+  assert.deepEqual(events.map(e=>[e.time,e.fill.side,e.bps]),[[104,'sell',10],[160,'buy',10]]);
+  assert.equal(adverseEvents(fills,marks,103).length,0);
+  assert.equal(adverseEvents([sell],[{time:161,mark:50200,mark_time_ms:161000}],180).length,0);
+});
+
+test('adverse warning stops on stale data or after the observation window', () => {
+  const state = {instance_id:'x',connection:{account:'live',activity:'live'}};
+  const market = {instance_id:'x',authenticated:true,now:122};
+  const event = {time:120,fill:{time_ms:100000}};
+  assert.ok(liveAdverse(event,state,market,123,false));
+  assert.equal(liveAdverse(event,state,market,123,true),false);
+  assert.equal(liveAdverse(event,state,market,161,false),false);
+  assert.equal(liveAdverse(event,state,{...market,now:100},123,false),false);
+  state.connection.activity='stale';
+  assert.equal(liveAdverse(event,state,market,123,false),false);
+});
+
+test('news markers use local availability and exclude future arrivals', () => {
+  const { newsEvents } = require('./charts.js');
+  const item = { text: '<bad>headline', published_ms: 4000, observed_ms: 8600, revision: 2 };
+  const feed = { items: [item, { ...item, observed_ms: 9999 }] };
+  assert.deepEqual(newsEvents(feed, 8), []);
+  const events = newsEvents(feed, 9);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].time, 8.6);
+  assert.equal(events[0].published, 4);
+  assert.equal(events[0].revision, 2);
+});
+
+test('each news revision displays only its own observed move and directional exposure', () => {
+  const { newsEvents, reactionText, reactionRows } = require('./charts.js');
+  const event = {text:'wire', published_ms:9000, observed_ms:10000};
+  const arrival = {speed_z:1.2, btc_usdt:60000, or_level:'U2', level_usdt:60020, distance_bp:-3.33,
+    perp_btc:-0.1, net_delta_btc:null};
+  const developing = {...arrival, change_bp:7, velocity_bp_s:1.5, as_of_ms:14500, against_initial_perp:true};
+  const [first, second] = newsEvents({items:[{...event,cursor:'1'}, {...event,cursor:'2'}],
+    windows:{2:{arrival,developing}}},15);
+  assert.deepEqual(reactionRows(first), []);
+  const rows = reactionRows(second);
+  assert.equal(rows.length, 2);
+  const line = reactionText(...rows.at(-1));
+  assert.match(line,/At \+4s.*\+1.50 bp\/s.*6m Z \+1.20.*U2.*Net Δ — BTC.*Against initial perp$/);
+});
+
+test('a recorder without the news field does not claim an empty 48-hour history', () => {
+  const { newsEmpty } = require('./charts.js');
+  assert.match(newsEmpty('unavailable'), /recorder version/);
+  assert.match(newsEmpty('live'), /next delivery/);
+  assert.match(newsEmpty('recovering'), /cursor/);
+});

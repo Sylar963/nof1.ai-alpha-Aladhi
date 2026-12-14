@@ -39,6 +39,8 @@ pub(crate) fn parse_fee_bps(value: &str) -> Result<i64, &'static str> {
 pub(crate) struct ShadowRecord {
     pub(crate) evidence: ExitEvidence,
     pub(crate) mark_price_quote: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mark_time_ms: Option<u64>,
     pub(crate) mark_age_ns: Option<u64>,
     pub(crate) net_delta: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +123,13 @@ impl ShadowRecord {
                     .filter(|mark| mark.fresh)
                     .and_then(|_| quote_micros(&ticker.value["mark_price"], true))
             }),
+            mark_time_ms: snapshot
+                .perp_ticker
+                .as_ref()
+                .and_then(|ticker| ticker.mark.as_ref())
+                .filter(|mark| mark.fresh)
+                .and_then(|mark| mark.source_ns)
+                .map(|time| time / 1_000_000),
             mark_age_ns: snapshot
                 .perp_ticker
                 .as_ref()
@@ -676,6 +685,7 @@ mod tests {
                 fee_quantum_quote_micros: 100,
             },
             mark_price_quote: Some(mark * QUOTE_ATOMS_PER_UNIT),
+            mark_time_ms: None,
             mark_age_ns: Some(100_000_000),
             net_delta: Some(0.2),
             net_gamma: None,
@@ -689,6 +699,89 @@ mod tests {
             average_entry_price_quote: Some(100_000 * QUOTE_ATOMS_PER_UNIT),
             account_wall_ns: wall,
         }
+    }
+
+    fn news_sample(t: u64, price: f64) -> ShadowRecord {
+        let mut row = record(t, -100_000_000, 100_000);
+        let trade_ms = row.account_wall_ns / 1_000_000;
+        row.technical = Some(TechnicalContext {
+            trade_ms,
+            received_ms: trade_ms + 10,
+            session: 1,
+            high: price,
+            low: price,
+            price,
+            higher_target: None,
+            level: "ORH".into(),
+            level_price: 100000.,
+            move_bps: 2.,
+            speed_z: 2.4,
+            closes: [price; 3],
+        });
+        row
+    }
+
+    #[test]
+    fn headline_windows_use_causal_samples_for_the_authenticated_account() {
+        let h = crate::chart_history::History::default();
+        let a = scope().account;
+        let at = ORIGIN / 1_000_000 + 1000;
+        let items = json!([{"cursor":"revision2","observed_ms":at,"published_ms":at-300,"received_ms":at-5,"backfill":false}]);
+        for t in [0, 1, 5, 10, 15, 16, 25, 35, 45, 55, 60] {
+            let mut row = news_sample(t, 100000. + 10. * t as f64);
+            if t == 15 {
+                row.net_delta = Some(-0.1);
+            }
+            h.record(&a, &row, None, &ShadowState::default());
+        }
+        let view =
+            |elapsed| h.headline_windows(Some(&a), &items, at + elapsed)["revision2"].clone();
+        assert!(view(0)["developing"].is_null());
+        assert_eq!(view(0)["arrival"]["btc_usdt"], 100000.);
+        assert_eq!(view(0)["arrival"]["perp_btc"], -0.1);
+        assert_eq!(view(0)["arrival"]["or_level"], "ORH");
+        assert_eq!(view(5000)["developing"]["speed_z"], 2.4);
+        assert!(view(14999)["after_15s"].is_null());
+        let settled = view(60000);
+        let after = &settled["after_15s"];
+        assert_eq!(after["btc_usdt"], 100150.);
+        assert!((after["velocity_bp_s"].as_f64().unwrap() - 1.).abs() < 1e-9);
+        assert_eq!(after["against_initial_perp"], true);
+        assert_eq!(after["against_initial_delta"], false);
+        assert_eq!(after["net_delta_btc"], -0.1);
+        assert_eq!(settled["after_60s"]["btc_usdt"], 100600.);
+        assert!(settled["developing"].is_null());
+        let mut other = a.clone();
+        other.account = "unrelated".into();
+        assert!(
+            h.headline_windows(Some(&other), &items, at + 60000)
+                .is_null()
+        );
+        assert!(h.headline_windows(None, &items, at + 60000).is_null());
+    }
+
+    #[test]
+    fn headline_windows_exclude_expired_delta_gaps_and_backfills() {
+        let mut windows = crate::news_window::Windows::default();
+        let mut row = news_sample(0, 100000.);
+        row.net_delta_valid_for_ns = Some(10);
+        windows.record(&row);
+        windows.record(&news_sample(5, 99950.));
+        windows.interrupt();
+        windows.record(&news_sample(15, 99800.));
+        let at = ORIGIN / 1_000_000 + 1000;
+        let mut event = json!({"cursor":"a","observed_ms":at,"published_ms":at,"received_ms":at,"backfill":false});
+        let read = |item: &Value| windows.join(std::slice::from_ref(item), at + 15000);
+        let view = read(&event);
+        assert!(view["a"]["arrival"].is_object());
+        assert!(view["a"]["arrival"]["net_delta_btc"].is_null());
+        assert!(view["a"]["after_15s"].is_null());
+        assert!(view["a"]["developing"].is_null());
+        event["backfill"] = json!(true);
+        assert!(read(&event)["a"].is_null());
+        event["backfill"] = json!(false);
+        event["published_ms"] = json!(at - 300001);
+        assert!(read(&event)["a"].is_null());
     }
 
     #[test]

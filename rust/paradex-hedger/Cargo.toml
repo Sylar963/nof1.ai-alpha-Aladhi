@@ -10,6 +10,7 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 base64 = "0.22"
 futures-util = { version = "0.3", features = ["sink"] }
 hedger-core.workspace = true
+chrono.workspace = true
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-webpki-roots"] }
 ring = "0.17"
 rusqlite = { version = "0.37", features = ["bundled"] }

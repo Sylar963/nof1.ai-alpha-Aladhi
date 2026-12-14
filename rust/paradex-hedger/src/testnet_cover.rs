@@ -1,12 +1,13 @@
-//! One operator-initiated Thalex testnet market cover with a durable receipt.
+//! One operator-initiated Thalex testnet market order with a durable receipt.
 
 use crate::binance_public::parse_checked_json;
+use crate::control_commands::ManualOrder;
 use crate::thalex_account::{
     ThalexCredentials, ThalexPrivateError, ThalexRpcObservation, decode_rpc_result,
     write_private_output,
 };
 use crate::thalex_exit_evidence::{
-    ExitBook, ExitEvidenceReason, normalize_book, normalize_instrument,
+    ExitBookLevel, ExitEvidenceReason, normalize_instrument, normalize_order_book,
 };
 use crate::thalex_profit::atoms;
 use crate::thalex_public::{MARKET, URL};
@@ -31,8 +32,6 @@ use tokio_tungstenite::{
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
-const AMOUNT_BTC: f64 = 0.01;
-const AMOUNT_BASE_NANOS: i64 = 10_000_000;
 const BASE_PLACES: i32 = 9;
 const QUOTE_PLACES: i32 = 6;
 const MAX_IMPACT_BPS: u32 = 22;
@@ -40,6 +39,7 @@ const MAX_AGE: Duration = Duration::from_secs(3);
 const MAX_AGE_NS: u64 = 3_000_000_000;
 const RPC_TIMEOUT: Duration = Duration::from_secs(8);
 const FRAME_LIMIT: usize = 2 * 1024 * 1024;
+const SUBSCRIBE: &str = "public/subscribe";
 const INSERT: &str = "private/insert";
 const BREAKDOWN: &str = "private/account_breakdown";
 const OPEN_ORDERS: &str = "private/open_orders";
@@ -51,11 +51,15 @@ const IOC: &str = "immediate_or_cancel";
 pub(crate) enum Preflight {
     #[error("This cover requires an existing BTC perpetual short of at least 0.01 BTC.")]
     Short,
+    #[error("Take can open or increase a short only. A BTC perpetual long is open.")]
+    Long,
+    #[error("The requested size exceeds the manual testnet order or total short limit.")]
+    Limit,
     #[error("An active or conditional order can change the BTC perpetual position.")]
     Pending,
     #[error("The BTC perpetual instrument parameters are missing or invalid.")]
     Instrument,
-    #[error("The venue minimum or lot increment does not allow a 0.01 BTC cover.")]
+    #[error("The venue minimum or lot increment does not allow this BTC quantity.")]
     Size,
     #[error("The BTC perpetual position does not match the venue lot increment.")]
     Position,
@@ -69,6 +73,15 @@ pub(crate) enum Preflight {
     Book,
     #[error("Only {available} BTC of outright ask depth was available for the 0.01 BTC cover.")]
     Depth { available: f64 },
+    #[error(
+        "Take requested {requested} BTC. Within {MAX_IMPACT_BPS} bp of the best bid, displayed depth was {available} BTC including implied size across {levels} levels. The first five contributed {first_five} BTC."
+    )]
+    BidDepth {
+        requested: f64,
+        available: f64,
+        levels: usize,
+        first_five: f64,
+    },
     #[error("The estimated sweep exceeds the {MAX_IMPACT_BPS} bps impact limit.")]
     Impact,
     #[error("The desk could not generate an order identifier.")]
@@ -79,13 +92,14 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> crate::Result<()> {
     let (env_file, output) = parse_args(args)?;
     require_new_receipt(&output)?;
     let credentials = ThalexCredentials::load(Some(&env_file))?;
-    run_with_credentials(&credentials, &output)
+    run_with_credentials(&credentials, &output, ManualOrder::Cover)
 }
 
 /// Reuses the dashboard's loaded identity so editing dotenv cannot switch accounts.
 pub(crate) fn run_with_credentials(
     credentials: &ThalexCredentials,
     output: &Path,
+    order: ManualOrder,
 ) -> crate::Result<()> {
     require_new_receipt(output)?;
     tokio::runtime::Builder::new_current_thread()
@@ -93,7 +107,7 @@ pub(crate) fn run_with_credentials(
         .build()?
         .block_on(async {
             let (mut session, account) = Session::connect(credentials).await?;
-            cover(&mut session, &account, output).await
+            submit_order(&mut session, &account, output, order).await
         })
 }
 
@@ -118,7 +132,7 @@ fn require_new_receipt(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            "testnet cover requires a new receipt file",
+            "testnet order requires a new receipt file",
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -204,6 +218,9 @@ impl<S: WebSocketIo> Session<S> {
             self.send_failed = true;
             return Err(error);
         }
+        // The initial snapshot and subscription reply may arrive in either order.
+        let mut depth = crate::thalex_depth::Depth::default();
+        let mut subscribed = false;
         for _ in 0..64 {
             match timeout_at(deadline, self.socket.next())
                 .await
@@ -217,16 +234,37 @@ impl<S: WebSocketIo> Session<S> {
                         .map_err(|_| ThalexPrivateError::Clock)?;
                     let frame = parse_checked_json(&raw)
                         .map_err(|_| ThalexPrivateError::Protocol(method))?;
-                    let value = decode_rpc_result(frame, id, method)?;
-                    return Ok(Observation {
-                        rpc: ThalexRpcObservation {
-                            value,
-                            received_ns,
-                            received_wall_ns,
-                            mark: None,
-                        },
-                        requested,
-                    });
+                    if frame["channel_name"] == crate::thalex_depth::CHANNEL
+                        && frame.get("id").is_none()
+                    {
+                        if method != SUBSCRIBE {
+                            // Later depth notifications are independent of private RPC replies.
+                            continue;
+                        }
+                        depth
+                            .apply(frame, received_ns, received_wall_ns)
+                            .map_err(|_| ThalexPrivateError::Protocol(method))?;
+                    } else if method == SUBSCRIBE {
+                        let channels = decode_rpc_result(frame, id, method)?;
+                        if subscribed || channels != json!([crate::thalex_depth::CHANNEL]) {
+                            return Err(ThalexPrivateError::Protocol(method));
+                        }
+                        subscribed = true;
+                    } else {
+                        let value = decode_rpc_result(frame, id, method)?;
+                        return Ok(Observation {
+                            rpc: ThalexRpcObservation {
+                                value,
+                                received_ns,
+                                received_wall_ns,
+                                mark: None,
+                            },
+                            requested,
+                        });
+                    }
+                    if subscribed && let Some(rpc) = depth.observation() {
+                        return Ok(Observation { rpc, requested });
+                    }
                 }
                 Message::Ping(_) => timeout_at(deadline, self.socket.flush())
                     .await
@@ -335,33 +373,58 @@ fn check_pending(value: &Value, account: &AccountKey, method: &'static str) -> c
     Ok(())
 }
 
-fn worst_swept_ask(book: &ExitBook) -> crate::Result<i64> {
-    let mut remaining = AMOUNT_BASE_NANOS;
-    for ask in &book.asks {
-        remaining -= remaining.min(ask.quantity_base_nanos);
-        if remaining == 0 {
-            let reference = i128::from(book.best_ask_quote_micros);
-            let worst = i128::from(ask.price_quote_micros);
-            if (worst - reference) * 10_000 > reference * i128::from(MAX_IMPACT_BPS) {
+fn worst_swept_price(
+    levels: &[ExitBookLevel],
+    best: i64,
+    order: ManualOrder,
+) -> crate::Result<i64> {
+    let mut remaining = order.amount();
+    let reference = i128::from(best);
+    let mut eligible = 0;
+    let mut first_five = 0;
+    for level in levels {
+        let price = i128::from(level.price_quote_micros);
+        let impact = if order.reduce_only() {
+            price - reference
+        } else {
+            reference - price
+        };
+        if impact * 10_000 > reference * i128::from(MAX_IMPACT_BPS) {
+            if order.reduce_only() {
                 return Err(Preflight::Impact.into());
             }
-            return Ok(ask.price_quote_micros);
+            break;
+        }
+        eligible += 1;
+        remaining -= remaining.min(level.quantity_base_nanos);
+        if remaining == 0 {
+            return Ok(level.price_quote_micros);
+        }
+        if eligible <= 5 {
+            first_five = order.amount() - remaining;
         }
     }
-    Err(Preflight::Depth {
-        available: (AMOUNT_BASE_NANOS - remaining) as f64 / 1_000_000_000.0,
+    let available = (order.amount() - remaining) as f64 / 1e9;
+    Err(match order {
+        ManualOrder::Cover => Preflight::Depth { available },
+        ManualOrder::Take(_) => Preflight::BidDepth {
+            requested: order.btc(),
+            available,
+            levels: eligible,
+            first_five: first_five as f64 / 1e9,
+        },
     }
     .into())
 }
 
-fn order_params(client_order_id: u64, label: &str) -> Value {
+fn order_params(client_order_id: u64, label: &str, order: ManualOrder) -> Value {
     json!({
         "instrument_name": MARKET,
-        "direction": "buy",
-        "amount": AMOUNT_BTC,
+        "direction": order.direction(),
+        "amount": order.btc(),
         "order_type": "market",
         "time_in_force": IOC,
-        "reduce_only": true,
+        "reduce_only": order.reduce_only(),
         "collar": "clamp",
         "client_order_id": client_order_id,
         "label": label,
@@ -400,23 +463,30 @@ fn append_receipt(file: &mut File, record: &Value) -> Result<(), ThalexPrivateEr
     Ok(())
 }
 
-async fn cover(
+async fn submit_order(
     session: &mut Session<impl WebSocketIo>,
     account: &AccountKey,
     path: &Path,
+    order: ManualOrder,
 ) -> crate::Result<()> {
     let before = session.read(BREAKDOWN, json!({})).await?;
     let before_position = position(&before.rpc.value, account)?;
-    if before_position > -AMOUNT_BASE_NANOS {
-        return Err(Preflight::Short.into());
+    match order {
+        ManualOrder::Cover if before_position > -order.amount() => {
+            return Err(Preflight::Short.into());
+        }
+        ManualOrder::Take(_) if before_position > 0 => return Err(Preflight::Long.into()),
+        ManualOrder::Take(_) if !order.allowed_at(before_position) => {
+            return Err(Preflight::Limit.into());
+        }
+        _ => {}
     }
     let instrument = session
         .read("public/instrument", json!({"instrument_name": MARKET}))
         .await?;
     let instrument =
         normalize_instrument(Some(&instrument.rpc)).map_err(|_| Preflight::Instrument)?;
-    if AMOUNT_BASE_NANOS < instrument.min_base_nanos
-        || AMOUNT_BASE_NANOS % instrument.lot_base_nanos != 0
+    if order.amount() < instrument.min_base_nanos || order.amount() % instrument.lot_base_nanos != 0
     {
         return Err(Preflight::Size.into());
     }
@@ -428,21 +498,26 @@ async fn cover(
         return Err(Preflight::Position.into());
     }
     let book = session
-        .read("public/book", json!({"instrument_name": MARKET}))
+        .read(
+            SUBSCRIBE,
+            json!({"channels":[crate::thalex_depth::CHANNEL]}),
+        )
         .await?;
-    let book =
-        normalize_book(Some(&book.rpc), Some(wall_ns()?), Some(&instrument)).map_err(|reason| {
-            match reason {
-                ExitEvidenceReason::BookEmpty => Preflight::Empty,
-                ExitEvidenceReason::BookTimestampInvalid => Preflight::BookTime,
-                _ => Preflight::Book,
-            }
-        })?;
-    let worst_ask = worst_swept_ask(&book)?;
+    let (book, bids) = normalize_order_book(Some(&book.rpc), Some(wall_ns()?), Some(&instrument))
+        .map_err(|reason| match reason {
+        ExitEvidenceReason::BookEmpty => Preflight::Empty,
+        ExitEvidenceReason::BookTimestampInvalid => Preflight::BookTime,
+        _ => Preflight::Book,
+    })?;
+    let (ladder, best, action) = match order {
+        ManualOrder::Cover => (&book.asks, book.best_ask_quote_micros, "cover"),
+        ManualOrder::Take(_) => (&bids, book.best_bid_quote_micros, "take"),
+    };
+    let worst = worst_swept_price(ladder, best, order)?;
 
     let client_order_id = new_client_order_id()?;
-    let label = format!("hedger-testnet-cover-{client_order_id:014x}");
-    let request = order_params(client_order_id, &label);
+    let label = format!("hedger-testnet-{action}-{client_order_id:014x}");
+    let request = order_params(client_order_id, &label, order);
     let intent_time = wall_ns()?;
     let mut receipt = publish_intent(
         path,
@@ -456,11 +531,12 @@ async fn cover(
             "rpc_id": session.next_id,
             "recorded_wall_ns": intent_time,
             "before_position_base_nanos": before_position,
-            "quantity_base_nanos": AMOUNT_BASE_NANOS,
+            "quantity_base_nanos": order.amount(),
             "book_source_wall_ns": book.source_wall_ns,
-            "book_best_ask_quote_micros": book.best_ask_quote_micros,
-            "book_worst_swept_ask_quote_micros": worst_ask,
+            (if order.reduce_only() {"book_best_ask_quote_micros"}else{"book_best_bid_quote_micros"}):best,
+            (if order.reduce_only() {"book_worst_swept_ask_quote_micros"}else{"book_worst_swept_bid_quote_micros"}):worst,
             "preflight_impact_cap_bps": MAX_IMPACT_BPS,
+            "depth_source": if order.reduce_only() {"outright_asks"} else {"displayed_bids"},
             "execution_price_protection": "venue_market_collar",
             "profit_and_portfolio_margin_assessed": false,
             "missing_outcome": "submission_unknown",
@@ -482,7 +558,7 @@ async fn cover(
             &mut receipt,
             &json!({"status": "not_sent", "reason": "stale_preflight"}),
         )?;
-        return Err("testnet cover evidence expired before submission".into());
+        return Err("testnet order evidence expired before submission".into());
     }
 
     let response = session.call(INSERT, request, Some(send_deadline)).await;
@@ -493,6 +569,7 @@ async fn cover(
             client_order_id,
             &label,
             instrument.lot_base_nanos,
+            order,
         ) {
             Some(acknowledgement) => acknowledgement,
             None => {
@@ -503,6 +580,7 @@ async fn cover(
                     "invalid order acknowledgement",
                     intent_time,
                     &label,
+                    order,
                 )
                 .await;
             }
@@ -532,6 +610,7 @@ async fn cover(
                 &error.to_string(),
                 intent_time,
                 &label,
+                order,
             )
             .await;
         }
@@ -545,6 +624,7 @@ async fn cover(
         account,
         &mut receipt,
         Settlement {
+            instruction: order,
             before: before_position,
             ack: &acknowledgement,
             label: &label,
@@ -571,20 +651,29 @@ struct Acknowledgement {
     fills: Option<BTreeMap<String, Fill>>,
 }
 
+// Thalex omits reduce_only on ordinary orders. Missing is never valid for a cover.
+fn matches_reduce_only(row: &Value, order: ManualOrder) -> bool {
+    match row.get("reduce_only") {
+        None => !order.reduce_only(),
+        Some(flag) => flag.as_bool() == Some(order.reduce_only()),
+    }
+}
+
 fn parse_ack(
     value: &Value,
     account: &AccountKey,
     client_order_id: u64,
     label: &str,
     lot: i64,
+    order: ManualOrder,
 ) -> Option<Acknowledgement> {
     verify_scope(value, account).ok()?;
     if value.get("legs").is_some()
         || value["instrument_name"] != MARKET
         || value["order_type"] != "market"
-        || value["direction"] != "buy"
+        || value["direction"] != order.direction()
         || value["time_in_force"] != IOC
-        || value["reduce_only"] != true
+        || !matches_reduce_only(value, order)
         || value["label"] != label
         || value["client_order_id"].as_u64() != Some(client_order_id)
     {
@@ -593,7 +682,8 @@ fn parse_ack(
     let amount = atoms(&value["amount"], BASE_PLACES)?;
     let filled = atoms(&value["filled_amount"], BASE_PLACES)?;
     let remaining = atoms(&value["remaining_amount"], BASE_PLACES)?;
-    if !(1..=AMOUNT_BASE_NANOS).contains(&amount)
+    if !(1..=order.amount()).contains(&amount)
+        || (!order.reduce_only() && amount != order.amount())
         || !(0..=amount).contains(&filled)
         || !(0..=amount - filled).contains(&remaining)
         || [amount, filled, remaining]
@@ -614,8 +704,8 @@ fn parse_ack(
 
 fn parse_fill(row: &Value, lot: i64) -> Option<(&str, Fill)> {
     let id = identifier(&row["trade_id"])?;
-    let amount = atoms(&row["amount"], BASE_PLACES)
-        .filter(|amount| (1..=AMOUNT_BASE_NANOS).contains(amount) && amount % lot == 0)?;
+    let amount =
+        atoms(&row["amount"], BASE_PLACES).filter(|amount| *amount > 0 && amount % lot == 0)?;
     let price = atoms(&row["price"], QUOTE_PLACES).filter(|price| *price > 0)?;
     if row
         .get("leg_index")
@@ -660,13 +750,14 @@ async fn record_unknown(
     reason: &str,
     intent_time: u64,
     label: &str,
+    order: ManualOrder,
 ) -> crate::Result<()> {
     append_receipt(
         file,
         &json!({"status": "submission_unknown", "reason": reason}),
     )?;
     let after = read_position(session, account).await;
-    let candidate = read_history_order(session, account, intent_time, label, None).await;
+    let candidate = read_history_order(session, account, intent_time, label, None, order).await;
     let candidate_order = candidate.as_ref().ok().and_then(Option::as_ref);
     append_receipt(
         file,
@@ -680,7 +771,7 @@ async fn record_unknown(
             "order_history_error": candidate.as_ref().err().map(ToString::to_string),
         }),
     )?;
-    Err("testnet cover submission is unknown; inspect the private receipt before any further action".into())
+    Err("testnet order submission is unknown; inspect the private receipt before any further action".into())
 }
 
 async fn read_history_order(
@@ -689,6 +780,7 @@ async fn read_history_order(
     intent_time: u64,
     label: &str,
     order_id: Option<&str>,
+    order: ManualOrder,
 ) -> Result<Option<Value>, ThalexPrivateError> {
     const METHOD: &str = "private/order_history";
     let result = session
@@ -720,9 +812,9 @@ async fn read_history_order(
             || !label_matches
             || order_id.is_some_and(|expected| id != expected)
             || row["instrument_name"] != MARKET
-            || row["direction"] != "buy"
+            || row["direction"] != order.direction()
             || row["order_type"] != "market"
-            || row["reduce_only"] != true
+            || !matches_reduce_only(row, order)
         {
             return Err(ThalexPrivateError::Protocol(METHOD));
         }
@@ -742,6 +834,7 @@ async fn read_history_trades(
     account: &AccountKey,
     ack: &Acknowledgement,
     lot: i64,
+    order: ManualOrder,
 ) -> Result<HistoryTrades, ThalexPrivateError> {
     const METHOD: &str = "private/trade_history";
     let result = session
@@ -763,7 +856,7 @@ async fn read_history_trades(
         verify_scope(row, account)?;
         if row["order_id"] != ack.order_id
             || row["instrument_name"] != MARKET
-            || row["direction"] != "buy"
+            || row["direction"] != order.direction()
         {
             return Err(malformed());
         }
@@ -782,6 +875,7 @@ async fn read_history_trades(
 }
 
 struct Settlement<'a> {
+    instruction: ManualOrder,
     before: i64,
     ack: &'a Acknowledgement,
     label: &'a str,
@@ -796,6 +890,7 @@ async fn reconcile(
     expected: Settlement<'_>,
 ) -> crate::Result<()> {
     let Settlement {
+        instruction,
         before,
         ack,
         label,
@@ -803,8 +898,16 @@ async fn reconcile(
         lot,
     } = expected;
     let after = read_position(session, account).await;
-    let order = read_history_order(session, account, intent_time, label, Some(&ack.order_id)).await;
-    let trades = read_history_trades(session, account, ack, lot).await;
+    let order = read_history_order(
+        session,
+        account,
+        intent_time,
+        label,
+        Some(&ack.order_id),
+        instruction,
+    )
+    .await;
+    let trades = read_history_trades(session, account, ack, lot, instruction).await;
     let history_order_matches = order.as_ref().is_ok_and(|row| {
         row.as_ref().is_some_and(|row| {
             row["status"] == ack.order_status
@@ -832,7 +935,8 @@ async fn reconcile(
             _ => false,
         };
     let observed_delta_matches = after.as_ref().is_ok_and(|position| {
-        *position <= 0 && position.checked_sub(before) == Some(ack.filled_base_nanos)
+        *position <= 0
+            && position.checked_sub(before) == Some(instruction.signed(ack.filled_base_nanos))
     });
 
     // History can lag. A conflicting parsed response blocks reconciliation, while
@@ -873,7 +977,7 @@ async fn reconcile(
     match status {
         "reconciled" => {
             println!(
-                "Thalex testnet cover reconciled. See the private receipt for the fill and position."
+                "Thalex testnet order reconciled. See the private receipt for the fill and position."
             );
             Ok(())
         }
@@ -923,6 +1027,13 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Scenario {
         Flat,
+        TakeFlat,
+        TakeAdd,
+        TakeLong,
+        TakeThin,
+        TakeImpact,
+        TakeWrongSide,
+        TakeMismatch,
         PendingRoll,
         ExcessImpact,
         ThinBook,
@@ -952,6 +1063,23 @@ mod tests {
         scenario: Scenario,
         receipt: &TempReceipt,
     ) -> (crate::Result<()>, Vec<String>) {
+        let sell = matches!(
+            scenario,
+            Scenario::TakeFlat
+                | Scenario::TakeAdd
+                | Scenario::TakeLong
+                | Scenario::TakeThin
+                | Scenario::TakeImpact
+                | Scenario::TakeWrongSide
+                | Scenario::TakeMismatch
+        );
+        let instruction = if sell {
+            ManualOrder::Take(15_000_000)
+        } else {
+            ManualOrder::Cover
+        };
+        let direction = if sell { "sell" } else { "buy" };
+        let amount = if sell { 0.015 } else { 0.01 };
         let (stream, server) = duplex(64 * 1024);
         let path = receipt.0.clone();
         let venue = tokio::spawn(async move {
@@ -967,6 +1095,11 @@ mod tests {
                     BREAKDOWN => account_breakdown(match (scenario, order.is_null()) {
                         (Scenario::Flat, _) | (Scenario::WrongAckId, false) => 0.0,
                         (Scenario::PositionMismatch, false) => 0.0,
+                        (Scenario::TakeFlat, true) => 0.0,
+                        (Scenario::TakeFlat, false) => -0.006,
+                        (Scenario::TakeLong, _) => 0.02,
+                        (Scenario::TakeMismatch, false) => -0.004,
+                        (_, false) if sell => -0.016,
                         (_, true) => -0.01,
                         (_, false) => -0.004,
                     }),
@@ -984,8 +1117,11 @@ mod tests {
                         json!([{"instrument_name": "BTC-28JAN27-PERPETUAL"}])
                     }
                     OPEN_ORDERS => json!([]),
-                    "public/book" => {
-                        assert_eq!(request["params"], json!({"instrument_name": MARKET}));
+                    SUBSCRIBE => {
+                        assert_eq!(
+                            request["params"],
+                            json!({"channels":[crate::thalex_depth::CHANNEL]})
+                        );
                         let source = wall_ns().unwrap()
                             - if scenario == Scenario::StaleBook {
                                 MAX_AGE_NS + 1
@@ -998,11 +1134,37 @@ mod tests {
                         } else {
                             100.22
                         };
-                        json!({
+                        let snapshot = json!({
                             "time": time_json(source),
-                            "bids": [[99.99, 0.02, 0.02]],
-                            "asks": if scenario==Scenario::ThinBook {json!([[100.0,0.02,0.005]])} else {json!([[100.0, 0.02, 0.004], [worst, 0.02, 0.006]])},
-                        })
+                            "bid_changes": match scenario {
+                               Scenario::TakeFlat=>json!([[99.99,0.002,0],[99.98,0.002,0],[99.97,0.002,0],[99.96,0.002,0],[99.95,0.002,0],[99.94,0.005,0]]),
+                               Scenario::TakeThin=>json!([[99.99,0.014,0.01]]),
+                               Scenario::TakeImpact=>json!([[99.99,0.01,0.01],[99.0,0.02,0.02]]),
+                               _=>json!([[99.99,0.02,0.02]]),
+                            },
+                            "ask_changes": if scenario==Scenario::ThinBook {json!([[100.0,0.02,0.005]])} else {json!([[100.0, 0.02, 0.004], [worst, 0.02, 0.006]])},
+                        });
+                        let channels = json!([crate::thalex_depth::CHANNEL]);
+                        if scenario == Scenario::TakeAdd {
+                            client
+                                .send(Message::text(
+                                    json!({"id":request["id"],"result":channels}).to_string(),
+                                ))
+                                .await
+                                .unwrap();
+                        }
+                        client
+                            .send(Message::text(
+                                json!({"channel_name":crate::thalex_depth::CHANNEL,
+                            "snapshot":true,"notification":snapshot})
+                                .to_string(),
+                            ))
+                            .await
+                            .unwrap();
+                        if scenario == Scenario::TakeAdd {
+                            continue;
+                        }
+                        channels
                     }
                     INSERT => {
                         assert!(order.is_null(), "the command submitted more than once");
@@ -1014,11 +1176,11 @@ mod tests {
                             params,
                             &json!({
                                 "instrument_name": "BTC-PERPETUAL",
-                                "direction": "buy",
-                                "amount": 0.01,
+                                "direction": direction,
+                                "amount": amount,
                                 "order_type": "market",
                                 "time_in_force": "immediate_or_cancel",
-                                "reduce_only": true,
+                                "reduce_only": !sell,
                                 "collar": "clamp",
                                 "client_order_id": id,
                                 "label": label,
@@ -1037,25 +1199,30 @@ mod tests {
                         fills = json!([{
                             "trade_id": "fill-1",
                             "amount": 0.006,
-                            "price": 100.22,
+                            "price": if sell {99.99}else{100.22},
                             "leg_index": 0,
                             "maker_taker": "taker",
                         }]);
                         order = json!({
                             "order_id": "order-1",
                             "instrument_name": MARKET,
-                            "direction": "buy",
+                            "direction": if scenario==Scenario::TakeWrongSide {"buy"}else{direction},
                             "order_type": "market",
                             "time_in_force": IOC,
-                            "reduce_only": true,
+                            "reduce_only": !sell,
                             "client_order_id": id,
                             "label": label,
-                            "amount": 0.01,
+                            "amount": amount,
                             "filled_amount": 0.006,
                             "remaining_amount": 0,
                             "status": "cancelled_partially_filled",
                             "fills": fills,
                         });
+                        if scenario == Scenario::TakeFlat {
+                            client.send(Message::text(json!({"channel_name":crate::thalex_depth::CHANNEL,
+                                "notification":{"time":time_json(wall_ns().unwrap()),"bid_changes":[],"ask_changes":[]}}).to_string())).await.unwrap();
+                            order.as_object_mut().unwrap().remove("reduce_only");
+                        }
                         order.clone()
                     }
                     "private/order_history" => {
@@ -1067,7 +1234,7 @@ mod tests {
                         let mut trade = fills[0].clone();
                         trade["order_id"] = order["order_id"].clone();
                         trade["instrument_name"] = json!(MARKET);
-                        trade["direction"] = json!("buy");
+                        trade["direction"] = json!(direction);
                         trade["fee"] = json!(0.0012);
                         json!({"trades": [trade], "bookmark": null})
                     }
@@ -1103,7 +1270,7 @@ mod tests {
             venue: "thalex-testnet".to_owned(),
             account: "A123".to_owned(),
         };
-        let outcome = cover(&mut session, &account, &receipt.0).await;
+        let outcome = submit_order(&mut session, &account, &receipt.0, instruction).await;
         let _ = session.socket.close(None).await;
         (outcome, venue.await.unwrap())
     }
@@ -1124,8 +1291,11 @@ mod tests {
         let mut received = [0; 512];
         {
             let deadline = Instant::now() + Duration::from_millis(100);
-            let mut insert =
-                std::pin::pin!(session.call(INSERT, order_params(1, "cover"), Some(deadline)));
+            let mut insert = std::pin::pin!(session.call(
+                INSERT,
+                order_params(1, "cover", ManualOrder::Cover),
+                Some(deadline)
+            ));
             assert!(futures_util::poll!(&mut insert).is_pending());
             tokio::time::sleep_until(deadline).await;
 
@@ -1144,6 +1314,91 @@ mod tests {
         ));
         let late_write = futures_util::poll!(std::pin::pin!(server.read(&mut received)));
         assert!(matches!(late_write, Poll::Pending), "{late_write:?}");
+    }
+
+    #[test]
+    fn take_counts_displayed_bids_through_exactly_22_bps() {
+        let level = |price_quote_micros, quantity_base_nanos| ExitBookLevel {
+            price_quote_micros,
+            quantity_base_nanos,
+        };
+        let mut bids = vec![
+            level(100_000_000, 54_900_000),
+            level(99_780_000, 45_100_000),
+        ];
+        let take = ManualOrder::Take(100_000_000);
+        assert_eq!(
+            worst_swept_price(&bids, 100_000_000, take).unwrap(),
+            99_780_000
+        );
+        bids[1].price_quote_micros -= 1;
+        let error = worst_swept_price(&bids, 100_000_000, take).unwrap_err();
+        assert!(error.to_string().contains("displayed depth was 0.0549 BTC"));
+    }
+
+    #[test]
+    fn missing_reduce_only_is_false_only_for_ordinary_orders() {
+        let sell = ManualOrder::Take(10_000_000);
+        assert!(matches_reduce_only(&json!({}), sell));
+        assert!(!matches_reduce_only(&json!({}), ManualOrder::Cover));
+        assert!(!matches_reduce_only(&json!({"reduce_only":true}), sell));
+        assert!(!matches_reduce_only(&json!({"reduce_only":null}), sell));
+        assert!(!matches_reduce_only(
+            &json!({"reduce_only":false}),
+            ManualOrder::Cover
+        ));
+    }
+
+    #[tokio::test]
+    async fn custom_sell_opens_or_adds_and_reconciles_only_actual_partial_fill() {
+        for (scenario, after) in [
+            (Scenario::TakeFlat, -6_000_000),
+            (Scenario::TakeAdd, -16_000_000),
+        ] {
+            let receipt = TempReceipt::new();
+            let (outcome, methods) = run_mock(scenario, &receipt).await;
+            outcome.unwrap();
+            assert_eq!(methods.iter().filter(|s| s.as_str() == INSERT).count(), 1);
+            let rows = receipt.read();
+            assert_eq!(rows[0]["quantity_base_nanos"], 15_000_000);
+            assert_eq!(
+                rows[0]["book_worst_swept_bid_quote_micros"],
+                if scenario == Scenario::TakeFlat {
+                    99_940_000
+                } else {
+                    99_990_000
+                }
+            );
+            assert_eq!(rows[2]["after_position_base_nanos"], after);
+            assert_eq!(rows[2]["status"], "reconciled");
+        }
+    }
+
+    #[tokio::test]
+    async fn take_rejects_longs_thin_bids_and_excessive_bid_impact_before_insert() {
+        for scenario in [Scenario::TakeLong, Scenario::TakeThin, Scenario::TakeImpact] {
+            let receipt = TempReceipt::new();
+            let (outcome, methods) = run_mock(scenario, &receipt).await;
+            assert!(outcome.is_err());
+            if scenario == Scenario::TakeThin {
+                let message = outcome.unwrap_err().to_string();
+                assert!(message.contains("requested 0.015 BTC"));
+                assert!(message.contains("displayed depth was 0.014 BTC"));
+            }
+            assert!(!receipt.0.exists());
+            assert!(methods.iter().all(|method| method != INSERT));
+        }
+    }
+
+    #[tokio::test]
+    async fn take_does_not_retry_wrong_side_or_wrong_position_delta() {
+        for scenario in [Scenario::TakeWrongSide, Scenario::TakeMismatch] {
+            let receipt = TempReceipt::new();
+            let (outcome, methods) = run_mock(scenario, &receipt).await;
+            assert!(outcome.is_err());
+            assert_eq!(methods.iter().filter(|s| s.as_str() == INSERT).count(), 1);
+            assert_ne!(receipt.read().last().unwrap()["status"], "reconciled");
+        }
     }
 
     #[tokio::test]

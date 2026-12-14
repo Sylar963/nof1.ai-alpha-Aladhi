@@ -28,7 +28,7 @@ use crate::thalex_account::{
 };
 use crate::thalex_activity::{self, ActivityEvent, EmitError};
 
-const HELP: &str = "Usage: paradex-hedger serve|recorder|dashboard [--socket PATH] [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--demo] [--no-open] [--duration N] [--episode-journal FILE] [--shadow-taker-fee-bps N]\nThalex testnet dashboard with explicit manual commands. With a valid --env-file, cover 0.01 BTC submits one reduce-only market buy. Automatic trading stays off. Demo cannot trade. Bind address must be loopback.";
+const HELP: &str = "Usage: paradex-hedger serve|recorder|dashboard [--socket PATH] [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--demo] [--no-open] [--duration N] [--episode-journal FILE] [--shadow-taker-fee-bps N]\nThalex testnet dashboard with explicit manual commands. With a valid --env-file, take <BTC amount> sells at market and cover 0.01 BTC buys reduce-only. Automatic trading stays off. Demo cannot trade. Bind address must be loopback.";
 const INDEX: &str = include_str!("../../../src/gui/live_web/index.html");
 const SCRIPT: &str = include_str!("../../../src/gui/live_web/app.js");
 const STYLE: &str = include_str!("../../../src/gui/live_web/style.css");
@@ -150,6 +150,7 @@ struct Service {
     demo: bool,
     controls: Controls,
     advisor: Advisor,
+    news: crate::news::News,
 }
 
 impl Service {
@@ -157,8 +158,17 @@ impl Service {
         if self.advisor.configured()
             && let Some(now) = wall_ms()
         {
-            self.advisor
-                .observe(store.advisor_source(self.now_ms()), now);
+            let mut source = store.advisor_source(self.now_ms());
+            if let Some((view, _, _)) = &mut source {
+                let feed = self.news.view(now, true);
+                view["headline_windows"] = self.history.headline_windows(
+                    store.chart_account().as_ref(),
+                    &feed["unverified_headlines"],
+                    now,
+                );
+                view["public_news"] = feed;
+            }
+            self.advisor.observe(source, now);
         }
     }
 
@@ -278,9 +288,11 @@ async fn serve(options: Options, recorder: bool) -> crate::Result<()> {
         demo: options.demo,
         controls,
         advisor,
+        news: Default::default(),
     };
     let (failure, failed) = tokio::sync::oneshot::channel();
     let mut failure = Some(failure);
+    let news_path = options.episode_journal.with_extension("news.sqlite3");
     let (episode_sink, episode_worker) = if options.demo {
         (None, None)
     } else {
@@ -319,6 +331,13 @@ async fn serve(options: Options, recorder: bool) -> crate::Result<()> {
         (Some(sink), Some(worker))
     };
     service.ownership = episode_sink.clone();
+    let news_worker = if options.demo {
+        None
+    } else {
+        crate::news::start(news_path, service.news.clone(), stopped.clone())
+            .map_err(|_| eprintln!("News worker unavailable"))
+            .ok()
+    };
     let mut workers = Vec::new();
     if !options.demo {
         workers.push(tokio::spawn(crate::chart_feed::run(
@@ -393,7 +412,7 @@ async fn serve(options: Options, recorder: bool) -> crate::Result<()> {
         );
         if service.controls.enabled() {
             println!(
-                "Manual testnet cover available in the command bar. Automatic trading off. Ctrl-C stops the dashboard."
+                "Manual testnet orders available in the command bar. Automatic trading off. Ctrl-C stops the dashboard."
             );
         } else {
             println!("Read-only mode; orders disabled. Ctrl-C stops the dashboard.");
@@ -433,6 +452,9 @@ async fn serve(options: Options, recorder: bool) -> crate::Result<()> {
     for worker in workers {
         worker.abort();
         let _ = worker.await;
+    }
+    if let Some(thread) = news_worker {
+        let _ = tokio::task::spawn_blocking(move || thread.join()).await;
     }
     drop(episode_sink);
     if let Some(worker) = episode_worker {
@@ -662,15 +684,24 @@ async fn state(State(service): State<Service>) -> Response {
     view["orders_enabled"] = json!(service.controls.enabled());
     view["automatic_orders_enabled"] = json!(false);
     view["control"] = service.controls.view();
+    let now = wall_ms().unwrap_or(u64::MAX);
+    let mut news = service.news.view(now, false);
+    if news.is_object() {
+        news["windows"] =
+            service
+                .history
+                .headline_windows(store.chart_account().as_ref(), &news["items"], now);
+    }
+    view["news"] = news;
     view["advisor"] = service.advisor.view(wall_ms().unwrap_or(u64::MAX));
     let cover_available = view["control"]["cover_available"] == true;
     let control_detail = if cover_available {
-        "Only explicit 0.01 BTC reduce-only market covers are available. Automatic trading is off."
+        "Manual BTC shorts and 0.01 BTC reduce-only covers are available. Automatic trading is off."
             .to_owned()
     } else {
         view["control"]["reason"]
             .as_str()
-            .unwrap_or("Manual testnet cover unavailable.")
+            .unwrap_or("Manual testnet orders unavailable.")
             .to_owned()
     };
     if service.controls.enabled()
@@ -952,6 +983,7 @@ mod tests {
             demo: true,
             controls: Controls::new(None, PathBuf::from("unused")).unwrap(),
             advisor: Advisor::disabled("Synthetic demo; no AI provider requests are sent."),
+            news: Default::default(),
         };
         let task =
             tokio::spawn(async move { axum::serve(listener, router(service)).await.unwrap() });

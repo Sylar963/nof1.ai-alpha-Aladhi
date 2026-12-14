@@ -1,5 +1,6 @@
 //! Adapts the one-shot testnet cover and its private receipt for the control UI.
 
+use crate::control_commands::ManualOrder;
 use hedger_core::portfolio::AccountKey;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -109,9 +110,10 @@ pub(crate) fn execute(
     credentials: &crate::thalex_account::ThalexCredentials,
     receipts_dir: &Path,
     request_id: &str,
+    order: ManualOrder,
 ) -> ExecutionReply {
-    unix::execute_with(receipts_dir, request_id, |receipt| {
-        crate::testnet_cover::run_with_credentials(credentials, receipt)
+    unix::execute_with(receipts_dir, request_id, order, |receipt| {
+        crate::testnet_cover::run_with_credentials(credentials, receipt, order)
     })
 }
 
@@ -120,16 +122,17 @@ pub(crate) fn execute(
     _credentials: &crate::thalex_account::ThalexCredentials,
     _receipts_dir: &Path,
     _request_id: &str,
+    _order: ManualOrder,
 ) -> ExecutionReply {
     ExecutionReply::new(
         "failed",
-        "The testnet cover requires private receipt storage.",
+        "The testnet order requires private receipt storage.",
     )
 }
 
 #[cfg(unix)]
 mod unix {
-    use super::{ExecutionReply, valid_request_id};
+    use super::{ExecutionReply, ManualOrder, valid_request_id};
     use crate::binance_public::parse_checked_json;
     use crate::thalex_profit::atoms;
     use crate::thalex_public::MARKET;
@@ -140,6 +143,7 @@ mod unix {
     use std::path::Path;
 
     const MAX_RECEIPT_BYTES: u64 = 256 * 1024;
+    #[cfg(test)]
     const COVER_BASE_NANOS: i64 = 10_000_000;
     use crate::testnet_cover::Preflight;
     use crate::thalex_account::ThalexPrivateError;
@@ -164,9 +168,9 @@ mod unix {
             }
             Some(_) => "The desk could not prepare the authenticated testnet connection.".into(),
             None if error.is::<io::Error>() => {
-                "The desk could not initialize local cover resources.".into()
+                "The desk could not initialize local order resources.".into()
             }
-            None => "The testnet cover could not complete its preflight checks.".into(),
+            None => "The testnet order could not complete its preflight checks.".into(),
         };
         ExecutionReply::new("failed", format!("No order sent. {reason}"))
     }
@@ -174,6 +178,7 @@ mod unix {
     pub(super) fn execute_with(
         receipts_dir: &Path,
         request_id: &str,
+        order: ManualOrder,
         run: impl FnOnce(&Path) -> crate::Result<()>,
     ) -> ExecutionReply {
         if !valid_request_id(request_id) {
@@ -184,7 +189,7 @@ mod unix {
         }
         let id = request_id.replace('-', "").to_ascii_lowercase();
         let receipt = receipts_dir.join(format!("cover-{id}.ndjson"));
-        match read_existing_receipt(&receipt) {
+        match read_existing_receipt(&receipt, order) {
             Ok(None) => (),
             Ok(Some(reply)) => return reply,
             Err(_) => return unknown(),
@@ -193,12 +198,12 @@ mod unix {
         let result = run(&receipt);
         // The executor publishes intent atomically before the insert. Any existing or
         // unreadable receipt takes precedence over errors returned by the executor.
-        match read_existing_receipt(&receipt) {
+        match read_existing_receipt(&receipt, order) {
             Ok(Some(reply)) => reply,
             Ok(None) => match result {
                 Err(error) => {
                     let reply = preflight_reply(error.as_ref());
-                    eprintln!("Testnet cover preflight failed. {}", reply.message);
+                    eprintln!("Testnet order preflight failed. {}", reply.message);
                     reply
                 }
                 Ok(()) => unknown(),
@@ -229,8 +234,12 @@ mod unix {
         File::open(parent)?.sync_all()
     }
 
-    fn read_existing_receipt(path: &Path) -> io::Result<Option<ExecutionReply>> {
-        Ok(read_content(path)?.map(|content| receipt_reply(&content).unwrap_or_else(unknown)))
+    fn read_existing_receipt(
+        path: &Path,
+        order: ManualOrder,
+    ) -> io::Result<Option<ExecutionReply>> {
+        Ok(read_content(path)?
+            .map(|content| receipt_reply(&content, order).unwrap_or_else(unknown)))
     }
 
     fn read_content(path: &Path) -> io::Result<Option<String>> {
@@ -278,8 +287,15 @@ mod unix {
         )
     }
 
-    fn receipt_reply(content: &str) -> Option<ExecutionReply> {
-        validated_reply(&records(content)?)
+    fn receipt_reply(content: &str, expected: ManualOrder) -> Option<ExecutionReply> {
+        let rows = records(content)?;
+        if receipt_order(rows.first()?)? != expected {
+            return Some(ExecutionReply::new(
+                "rejected",
+                "This request ID belongs to a different order. No new order sent.",
+            ));
+        }
+        validated_reply(&rows)
     }
 
     fn records(content: &str) -> Option<Vec<Value>> {
@@ -291,22 +307,30 @@ mod unix {
             .ok()
     }
 
+    fn receipt_order(intent: &Value) -> Option<ManualOrder> {
+        let amount = intent["quantity_base_nanos"].as_i64()?;
+        match intent["request"]["direction"].as_str()? {
+            "buy" if amount == ManualOrder::Cover.amount() => Some(ManualOrder::Cover),
+            "sell" if amount > 0 => Some(ManualOrder::Take(amount)),
+            _ => None,
+        }
+    }
+
     fn validated_reply(records: &[Value]) -> Option<ExecutionReply> {
         let (intent, results) = records.split_first()?;
         let before = intent["before_position_base_nanos"].as_i64()?;
         let request = &intent["request"];
+        let order = receipt_order(intent)?;
         if intent["schema_version"] != 1
             || intent["status"] != "intent_recorded"
             || intent["purpose"] != "operator_initiated_testnet_order_submission_test"
             || intent["venue"] != "thalex-testnet"
-            || intent["quantity_base_nanos"] != COVER_BASE_NANOS
-            || before > -COVER_BASE_NANOS
+            || !order.allowed_at(before)
             || request["instrument_name"] != MARKET
-            || request["direction"] != "buy"
             || request["order_type"] != "market"
             || request["time_in_force"] != "immediate_or_cancel"
-            || request["reduce_only"] != true
-            || atoms(&request["amount"], 9) != Some(COVER_BASE_NANOS)
+            || request["reduce_only"] != order.reduce_only()
+            || atoms(&request["amount"], 9) != Some(order.amount())
         {
             return None;
         }
@@ -323,28 +347,35 @@ mod unix {
             {
                 Some(ExecutionReply::new(
                     "rejected",
-                    "Thalex testnet rejected the cover order.",
+                    "Thalex testnet rejected the order.",
                 ))
             }
             [record, end] if record["status"] == "acknowledged" => {
-                reconciled_reply(before, &record["acknowledgement"], end)
+                reconciled_reply(order, before, &record["acknowledgement"], end)
             }
             _ => None,
         }
     }
 
-    fn reconciled_reply(before: i64, ack: &Value, end: &Value) -> Option<ExecutionReply> {
+    fn reconciled_reply(
+        order: ManualOrder,
+        before: i64,
+        ack: &Value,
+        end: &Value,
+    ) -> Option<ExecutionReply> {
         let filled = end["filled_base_nanos"].as_i64()?;
         let after = end["after_position_base_nanos"].as_i64()?;
         let effective_amount = ack["order_amount_base_nanos"].as_i64()?;
         let order_id = ack["order_id"].as_str()?;
         if order_id.is_empty()
             || end["order_id"] != order_id
-            || !(1..=COVER_BASE_NANOS).contains(&effective_amount)
+            || !(1..=order.amount()).contains(&effective_amount)
+            || (!order.reduce_only() && effective_amount != order.amount())
+            || !(0..=effective_amount).contains(&filled)
             || ack["remaining_base_nanos"] != 0
             || ack["filled_base_nanos"] != filled
             || after > 0
-            || after.checked_sub(before) != Some(filled)
+            || after.checked_sub(before) != Some(order.signed(filled))
         {
             return None;
         }
@@ -364,21 +395,21 @@ mod unix {
 
         let amount = format_btc(filled.unsigned_abs());
         let remaining = format_btc(after.unsigned_abs());
+        let result = if order.reduce_only() {
+            format!("Bought {amount} BTC on Thalex testnet. {remaining} BTC of your short remains.")
+        } else {
+            format!("Sold {amount} BTC on Thalex testnet. Total short is now {remaining} BTC.")
+        };
         match (end["status"].as_str()?, ack["order_status"].as_str()?) {
-            ("reconciled", "filled") if filled == effective_amount => Some(ExecutionReply::new(
-                "reconciled",
-                format!(
-                    "Bought {amount} BTC on Thalex testnet. {remaining} BTC of your short remains."
-                ),
-            )),
+            ("reconciled", "filled") if filled == effective_amount => {
+                Some(ExecutionReply::new("reconciled", result))
+            }
             ("reconciled", "cancelled_partially_filled")
                 if (1..effective_amount).contains(&filled) =>
             {
                 Some(ExecutionReply::new(
                     "reconciled",
-                    format!(
-                        "Bought {amount} BTC on Thalex testnet. {remaining} BTC of your short remains. The unfilled portion was canceled."
-                    ),
+                    format!("{result} The unfilled portion was canceled."),
                 ))
             }
             ("cancelled_no_fill", "cancelled") if filled == 0 => Some(ExecutionReply::new(
@@ -432,7 +463,7 @@ mod unix {
             };
             let order = end["order_id"].as_str()?;
             let claims = index.entry(account.to_owned()).or_default();
-            let terms = cover_terms(&ack["acknowledgement"], end);
+            let terms = cover_terms(&ack["acknowledgement"], end, receipt_order(intent)?);
             claims
                 .entry(order.to_owned())
                 .and_modify(|claim| *claim = None)
@@ -441,7 +472,7 @@ mod unix {
         Some(index)
     }
 
-    fn cover_terms(ack: &Value, end: &Value) -> Option<super::Terms> {
+    fn cover_terms(ack: &Value, end: &Value, order: ManualOrder) -> Option<super::Terms> {
         let fills = end["fills"].as_object()?;
         if !ack["fills"].is_null() && ack["fills"] != end["fills"] {
             return None;
@@ -458,7 +489,7 @@ mod unix {
             .map(|(id, fill)| {
                 let quantity = fill["amount_base_nanos"].as_i64()?;
                 let price = fill["price_quote_micros"].as_i64().filter(|v| *v > 0)?;
-                Some((id.clone(), (quantity, price)))
+                Some((id.clone(), (order.signed(quantity), price)))
             })
             .collect()
     }
@@ -502,7 +533,7 @@ mod unix {
                 id: &str,
                 run: impl FnOnce(&Path) -> crate::Result<()>,
             ) -> ExecutionReply {
-                execute_with(&self.receipts(), id, run)
+                execute_with(&self.receipts(), id, ManualOrder::Cover, run)
             }
         }
 
@@ -680,6 +711,41 @@ mod unix {
                 assert_eq!(reply.status, "failed");
             }
             assert!(!temp.receipts().exists());
+        }
+
+        #[test]
+        fn short_receipt_binds_side_size_account_and_fill_across_restart() {
+            let temp = TempDirectory::new();
+            let order = ManualOrder::Take(15_000_000);
+            let reply = execute_with(&temp.receipts(), ID, order, |receipt| {
+                let mut rows = settled_cover();
+                rows[0]["before_position_base_nanos"] = json!(0);
+                rows[0]["quantity_base_nanos"] = json!(15_000_000);
+                rows[0]["request"]["direction"] = json!("sell");
+                rows[0]["request"]["amount"] = json!(0.015);
+                rows[0]["request"]["reduce_only"] = json!(false);
+                rows[1]["acknowledgement"]["order_amount_base_nanos"] = json!(15_000_000);
+                rows[1]["acknowledgement"]["order_status"] = json!("cancelled_partially_filled");
+                rows[2]["after_position_base_nanos"] = json!(-10_000_000);
+                write_receipt(receipt, &rows);
+                Ok(())
+            });
+            assert_eq!(reply.status, "reconciled");
+            assert!(reply.message.contains("Sold 0.01 BTC"));
+            for conflicting in [ManualOrder::Cover, ManualOrder::Take(10_000_000)] {
+                let result =
+                    execute_with(&temp.receipts(), ID, conflicting, |_| panic!("duplicate"));
+                assert_eq!(result.status, "rejected");
+            }
+            let orders = crate::control_execution::DeskCovers::default();
+            orders.reload(&temp.receipts());
+            let key = hedger_core::portfolio::AccountKey {
+                venue: "thalex-testnet".into(),
+                account: "private-account".into(),
+            };
+            let id = "private-fill:private-order:0";
+            assert!(orders.matches(&key, id, -10_000_000, 95_000_000_000));
+            assert!(!orders.matches(&key, id, 10_000_000, 95_000_000_000));
         }
 
         #[test]

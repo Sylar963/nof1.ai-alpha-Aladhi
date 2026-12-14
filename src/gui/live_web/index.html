@@ -78,6 +78,10 @@
           <button data-layer="recovery" title="Estimated Thalex best ask for a profit equal to the worst observed net short loss">Recovery</button>
           <button data-layer="sigma" title="Price mean plus and minus two standard deviations over 30 candles">±2σ</button>
           <button data-layer="shadow" title="Review simulated cover decisions from recorded Thalex observations">Shadow</button>
+          <button data-layer="news" title="Unverified Oggregator reports at local receipt time">News</button>
+          <button data-layer="macro" title="Scheduled events entered in this browser">Macro</button>
+          <button data-layer="ai" title="Advisor notes at publication time">AI notes</button>
+          <button data-layer="adverse" title="First observed 10 bp move against a fill within 60 seconds">Adverse</button>
           <button data-layer="fills" title="Thalex BTC-PERPETUAL fills at execution price">Fills</button>
         </div>
         <div class="chart-foot">
@@ -89,6 +93,33 @@
           <div class="zoom"><button id="zoom-out" aria-label="Zoom out">−</button><button id="zoom-in" aria-label="Zoom in">+</button><button id="follow">Latest</button></div>
         </div>
         <div class="chart-readout"><span id="market-ohlc">Waiting for candles…</span><span id="market-clock"></span></div>
+        <div id="event-strip" hidden>
+          <strong id="adverse-alert" role="status"></strong>
+          <span id="macro-next" role="status"></span>
+          <details id="news-wire">
+            <summary id="news-headline">Oggregator · connecting</summary>
+            <p>Unverified reports · latest 20 · chart markers use first local receipt of each revision. GOOD and BAD are provider labels, not price direction. Coverage can have gaps.</p>
+            <p>BTCUSDT perpetual moves use Binance trades around local receipt. Velocity uses elapsed trade time. Z uses six-minute returns. Distance is relative to the displayed opening-range level. Direction is compared with initial exposure. Timing alone cannot establish cause. Missing readings stay blank.</p>
+            <div id="news-items"></div>
+          </details>
+          <div id="news-reaction" hidden></div>
+          <details id="macro-editor">
+            <summary>Manual calendar</summary>
+            <form id="macro-form">
+              <label>Event <input id="macro-title" placeholder="CPI" maxlength="64" required></label>
+              <label>UTC <input id="macro-utc" type="datetime-local" required></label>
+              <button type="submit">Add event</button>
+            </form>
+            <p>Enter UTC. Chart times use Tijuana. Saved in this browser only.</p>
+            <p id="macro-error" role="status"></p>
+            <div id="macro-list"></div>
+          </details>
+          <details id="event-review">
+            <summary id="event-summary">Chart events</summary>
+            <p>Scheduled releases are manual. AI notes use publication time. Adverse marks flag the first sampled Thalex perp move of 10 bp or more against a fill within 60 seconds. Samples can miss moves. These alerts never place orders.</p>
+            <div id="event-list"></div>
+          </details>
+        </div>
         <div id="two-day" hidden>
           <strong id="two-day-title"></strong>
           <span id="two-day-high"></span>
@@ -135,10 +166,10 @@
       <div class="panel-heading">
         <h2 id="command-title">Command desk</h2>
         <span id="advisor-status" class="badge" role="status" hidden>AI offline</span>
-        <span id="cover-availability" class="badge" data-tone="neutral">Cover unavailable</span>
+        <span id="cover-availability" class="badge" data-tone="neutral">Orders unavailable</span>
       </div>
       <div class="command-body">
-        <p id="command-scope" class="command-note">Thalex testnet. Cover buys back up to 0.01 BTC reduce-only. Entries stay manual. Automatic orders are off.</p>
+        <p id="command-scope" class="command-note">Thalex testnet. Take sells BTC at market to open or add to a short. Cover buys back 0.01 BTC reduce-only. Automatic orders are off.</p>
         <div class="composer-tools">
           <div class="desk-mode-toggle" role="group" aria-label="Input mode">
             <button id="desk-mode-commands" type="button" aria-pressed="true">Commands</button>
@@ -177,6 +208,7 @@
           <button type="button" data-command="show trades">show trades</button>
           <button type="button" data-command="show hedge">show hedge</button>
           <button type="button" data-command="help">help</button>
+          <button id="take-example" type="button" data-command="take 0.01" title="Edit BTC size, then press Run to sell at market" disabled>take 0.01</button>
           <button id="cover-example" type="button" data-command="cover 0.01 BTC" disabled>cover 0.01 BTC</button>
         </div>
         <p id="cover-reason" class="command-note" hidden></p>

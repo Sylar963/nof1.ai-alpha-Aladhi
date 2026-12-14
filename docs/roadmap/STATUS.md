@@ -1,6 +1,6 @@
 # Trading roadmap status
 
-Updated: 2026-12-10, America/Los_Angeles.
+Updated: 2026-12-13, America/Los_Angeles.
 
 ## Current authorization
 
@@ -124,7 +124,9 @@ The Rust dashboard now connects the separate **AI Chat** transport to one
 bounded OpenRouter worker for questions and proactive portfolio reviews. The
 advisor uses selected live positions, Greeks, P&L, margin and hedge evidence.
 Opening range, speed, acceptance and cross-venue basis are not joined to the
-advisor context, and news is not connected. Advice expires or becomes historical
+advisor context. The UI-6 news overlay and optional advisor input use the
+[public Oggregator feed](../../rust/README.md#public-news-ingestion).
+The wire compares BTC velocity, six-minute Z, opening-range levels and portfolio exposure at local receipt and after 15 and 60 seconds. News has no order authority. Advice expires or becomes historical
 when its evidence changes. The operator retains order authority. Setup and
 provider disclosure are in the [Rust dashboard guide](../../rust/README.md#ai-hedge-advisor).
 

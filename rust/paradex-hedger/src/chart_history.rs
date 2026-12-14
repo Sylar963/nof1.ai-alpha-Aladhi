@@ -23,6 +23,7 @@ pub(crate) struct History(Arc<Mutex<Series>>);
 struct Series {
     account: Option<AccountKey>,
     points: VecDeque<Point>,
+    windows: crate::news_window::Windows,
     decisions: VecDeque<Decision>,
     has_active_decision: bool,
     pending: Option<&'static str>,
@@ -91,6 +92,8 @@ struct Point {
     delta: Option<f64>,
     index: Option<f64>,
     mark: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mark_time_ms: Option<u64>,
     entry: Option<f64>,
     margin: Option<f64>,
     hedge: Option<f64>,
@@ -105,6 +108,7 @@ fn usd(micros: Option<i64>) -> Option<f64> {
 impl History {
     pub(crate) fn interruption(&self, reason: &str) {
         if let Ok(mut series) = self.0.lock() {
+            series.windows.interrupt();
             series.pending.get_or_insert(match reason {
                 "observer_restart" => "restart",
                 "connection_interrupted" => "connection",
@@ -128,6 +132,7 @@ impl History {
             delta: record.net_delta,
             index: usd(record.evidence.fee_basis_price_quote),
             mark: usd(record.mark_price_quote),
+            mark_time_ms: record.mark_time_ms,
             entry: usd(record.average_entry_price_quote),
             margin: usd(record.required_margin_quote)
                 .zip(equity)
@@ -146,9 +151,28 @@ impl History {
             let decision = shadow
                 .assessment()
                 .and_then(|a| Decision::observed(a, record));
+            series.windows.record(record);
             series.record_decision(decision, point.time);
             series.push(account, point);
         }
+    }
+
+    pub(crate) fn headline_windows(
+        &self,
+        account: Option<&AccountKey>,
+        items: &Value,
+        now: u64,
+    ) -> Value {
+        let Some(items) = items.as_array().filter(|items| !items.is_empty()) else {
+            return Value::Null;
+        };
+        let Ok(series) = self.0.lock() else {
+            return Value::Null;
+        };
+        if account.is_none() || series.account.as_ref() != account {
+            return Value::Null;
+        }
+        series.windows.join(items, now)
     }
 
     fn samples(&self, account: Option<&AccountKey>, since: i64) -> Vec<Point> {
@@ -351,6 +375,7 @@ fn demo_history(bars: &[Minute], from: i64) -> Vec<Point> {
                     0.25 + (t / 80.).sin() * 0.08 + (b.close - bars.last().unwrap().close) * 0.0002,
                 ),
                 mark: Some(b.close + 7.),
+                mark_time_ms: None,
                 index: Some(b.close - 8.),
                 entry: None,
                 margin: Some(18. + (t / 126.).sin()),
@@ -437,6 +462,7 @@ mod tests {
             delta: None,
             index: None,
             mark: None,
+            mark_time_ms: None,
             entry: None,
             margin: None,
             hedge: None,

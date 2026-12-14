@@ -362,11 +362,14 @@ fn run(
                 if let EpisodeEvent::Fill(fill) = event
                     && fill.origin == FillAttribution::Unknown
                     && fill.scope.market == PERP_INSTRUMENT
-                    && fill.side == HedgeSide::Buy
                     && covers.matches(
                         &fill.scope.account,
                         &fill.id,
-                        fill.quantity_base,
+                        if fill.side == HedgeSide::Buy {
+                            fill.quantity_base
+                        } else {
+                            -fill.quantity_base
+                        },
                         fill.price_quote,
                     )
                 {

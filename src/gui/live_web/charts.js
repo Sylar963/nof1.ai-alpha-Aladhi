@@ -383,9 +383,122 @@
     return result;
   }
 
+  function macroEvents(rows) {
+    if (!Array.isArray(rows)) return [];
+    const unique = new Map();
+    for (const row of rows.slice(0, 128)) {
+      const title = typeof row?.title === 'string' && row.title.trim();
+      if (!title || title.length > 64 || !Number.isSafeInteger(row.time) ||
+          row.time < 0 || row.time > 253402300799) continue;
+      unique.set(row.time + '/' + title, { time: row.time, title });
+    }
+    return [...unique.values()].sort((a, b) => a.time - b.time);
+  }
+
+  function sameDesk(state, market) {
+    return !!market?.authenticated && !market.demo && !!state && state.instance_id === market.instance_id;
+  }
+
+  const signed = (n, digits = 1) => (n > 0 ? '+' : '') + num(n, digits);
+
+  function reactionText(label, row) {
+    const move = finite(row.change_bp)
+      ? signed(row.change_bp) + ' bp · ' + signed(row.velocity_bp_s, 2) + ' bp/s · '
+      : '';
+    const adverse = [];
+    if (row.against_initial_perp === true) adverse.push('perp');
+    if (row.against_initial_delta === true) adverse.push('net Δ');
+    return label + ' · BTC ' + num(row.btc_usdt) + ' · ' + move +
+      '6m Z ' + signed(row.speed_z, 2) + ' · ' + row.or_level + ' ' + num(row.level_usdt) +
+      ' (' + signed(row.distance_bp) + ' bp) · Perp ' + signed(row.perp_btc, 4) +
+      ' · Net Δ ' + signed(row.net_delta_btc, 4) + ' BTC' +
+      (adverse.length ? ' · Against initial ' + adverse.join(' + ') : '');
+  }
+
+  function reactionRows(event) {
+    const w = event?.reaction;
+    if (!w?.arrival) return [];
+    const rows = [['Arrival', w.arrival], ['+15s', w.after_15s], ['+60s', w.after_60s]];
+    if (w.developing && !w.after_60s) {
+      const seconds = Math.floor(w.developing.as_of_ms / 1000 - event.time);
+      rows.push(['At +' + seconds + 's', w.developing]);
+    }
+    return rows.filter(([, row]) => row);
+  }
+
+  function newsEmpty(status) {
+    switch (status) {
+      case 'unavailable': return 'No news data from recorder. Check the recorder version.';
+      case 'live': return 'Waiting for the next delivery since recording began';
+      case 'disabled': return 'News is disabled';
+      case 'recovering': return 'Restoring feed from the saved cursor';
+      default: return 'Waiting for a healthy feed';
+    }
+  }
+
+  function newsEvents(feed, now) {
+    if (!Array.isArray(feed?.items)) return [];
+    return feed.items.slice(0, 20).filter((item) =>
+      typeof item?.text === 'string' && item.text && finite(item.published_ms) &&
+      finite(item.observed_ms) && item.observed_ms <= now * 1000 && item.observed_ms >= (now - 172800) * 1000
+    ).map((item) => ({
+      kind: 'news', time: item.observed_ms / 1000, title: item.text, source: item.source,
+      published: item.published_ms / 1000, revision: item.revision, backfill: item.backfill,
+      classification: item.classification, reaction: feed.windows?.[item.cursor],
+    }));
+  }
+
+  function advisorEvents(state, market, now, offline) {
+    const advisor = state?.advisor;
+    if (!sameDesk(state, market) || advisor?.schema_version !== 1 || !Array.isArray(advisor.messages)) return [];
+    const events = new Map();
+    for (const msg of advisor.messages) {
+      if (msg?.role !== 'assistant' || !msg.id || !msg.body || !finite(msg.created_wall_ms)) continue;
+      const time = msg.created_wall_ms / 1000;
+      if (time > now || time < now - 172800) continue;
+      events.set(msg.id, { kind: 'ai', time, title: msg.title || 'Advisor', body: msg.body,
+        stale: offline || msg.stale !== false || msg.expires_wall_ms <= now * 1000 });
+    }
+    return [...events.values()];
+  }
+
+  // Account sample time can differ from the exchange mark time. Never substitute it.
+  function adverseEvents(fills, samples, now) {
+    if (!fills.length) return [];
+    const marks = samples.filter((p) => !p.gap && p.time <= now && finite(p.mark) && p.mark > 0 &&
+      Number.isSafeInteger(p.mark_time_ms) && p.mark_time_ms > fills[0].time_ms && p.mark_time_ms <= now * 1000)
+      .sort((a, b) => a.mark_time_ms - b.mark_time_ms);
+    const events = [];
+    let start = 0;
+    for (const fill of fills) {
+      if (!(fill.price > 0 && fill.quantity > 0)) continue;
+      while (start < marks.length && marks[start].mark_time_ms <= fill.time_ms) start++;
+      for (let i = start; i < marks.length; i++) {
+        const { mark_time_ms, mark } = marks[i];
+        if (mark_time_ms > fill.time_ms + 60000) break;
+        const time = mark_time_ms / 1000;
+        const bps = (mark - fill.price) * (fill.side === 'sell' ? 10000 : -10000) / fill.price;
+        if (bps + 1e-9 < 10) continue;
+        events.push({ kind: 'adverse', time, fill, mark, bps });
+        break;
+      }
+    }
+    return events.sort((a, b) => a.time - b.time);
+  }
+
+  function watchAvailable(state, market, now, unavailable) {
+    return !unavailable && sameDesk(state, market) && state.connection?.account === 'live' &&
+      state.connection.activity === 'live' && Math.abs(now - market.now) <= 5;
+  }
+
+  function liveAdverse(event, state, market, now, unavailable) {
+    return watchAvailable(state, market, now, unavailable) && event.time <= now && now <= event.fill.time_ms / 1000 + 60;
+  }
+
   if (typeof document === 'undefined') {
     if (typeof module !== 'undefined')
       module.exports = {
+        macroEvents, advisorEvents, adverseEvents, liveAdverse, newsEvents, newsEmpty, reactionText, reactionRows,
         mergeDecisions,
         decisionText,
         liveExit,
@@ -426,6 +539,8 @@
   let tf = [1, 3, 6, 15, 60].includes(prefs.tf) ? prefs.tf : 6;
   let span = [1800, 7200, 86400, 172800].includes(prefs.span) ? prefs.span : 7200;
   const layers = new Set(Array.isArray(prefs.layers) ? prefs.layers : defaults.layers);
+  if (prefs.news !== false) layers.add('news');
+  if (!prefs.eventsInitialized) for (const key of ['macro', 'ai', 'adverse']) layers.add(key);
   if (prefs.twoDay !== false) layers.add('twoDay');
   for (const [id, key] of [
     ['z-kind', 'z'],
@@ -443,7 +558,7 @@
     try {
       localStorage.setItem(
         'hedge.layout.v1',
-        JSON.stringify({ tf, span, twoDay: layers.has('twoDay'), layers: [...layers], z: el('z-kind').value, metric: el('metric-kind').value }),
+        JSON.stringify({ tf, span, eventsInitialized: true, news: layers.has('news'), twoDay: layers.has('twoDay'), layers: [...layers], z: el('z-kind').value, metric: el('metric-kind').value }),
       );
     } catch {
       /* persistence is optional */
@@ -475,6 +590,138 @@
       paintHistory();
     });
   }
+
+  const calendarKey = 'hedge.calendar.v1';
+  const eventKinds = { news: ['N', C.perp, 79], macro: ['M', C.spot, 28], ai: ['AI', C.index, 45], adverse: ['!', C.down, 62] };
+  const when = (time) => date(time) + ' ' + stamp(time) + ' TJ';
+  let calendar = [];
+  let adverse = [];
+  let reviewKey = '';
+  function saveCalendar(rows) {
+    calendar = macroEvents(rows);
+    try {
+      localStorage.setItem(calendarKey, JSON.stringify(calendar));
+      text('macro-error', '');
+    } catch {
+      text('macro-error', 'Storage unavailable. Changes last only until reload.');
+    }
+    renderCalendar();
+    draw();
+  }
+  function renderCalendar() {
+    const list = el('macro-list');
+    list.replaceChildren();
+    for (const item of calendar) {
+      const row = document.createElement('div');
+      row.textContent = when(item.time) + ' · ' + item.title;
+      const button = document.createElement('button');
+      button.textContent = 'Remove';
+      button.onclick = () => saveCalendar(calendar.filter((other) => other !== item));
+      row.append(button);
+      list.append(row);
+    }
+  }
+  try {
+    calendar = macroEvents(JSON.parse(localStorage.getItem(calendarKey)));
+  } catch {
+    text('macro-error', 'Could not read this browser’s calendar.');
+  }
+  renderCalendar();
+  el('macro-form').onsubmit = (e) => {
+    e.preventDefault();
+    const time = Date.parse(el('macro-utc').value + 'Z') / 1000;
+    const title = el('macro-title').value.trim();
+    const next = macroEvents([...calendar, { time, title }]);
+    if (next.length === calendar.length) {
+      text('macro-error', calendar.length >= 128 ? 'Calendar full. Remove an event.' : 'Enter a unique event and valid UTC time.');
+      return;
+    }
+    saveCalendar(next);
+    e.target.reset();
+  };
+
+  function eventText(event) {
+    const prefix = when(event.time) + ' · ';
+    if (event.kind === 'news') return prefix + event.source + ' · published ' + when(event.published) +
+      ' · rev ' + event.revision + ' · ' + event.classification + (event.backfill ? ' · backfill' : '') + ' — ' + event.title +
+      (reactionRows(event).map(([label, row]) => '\n' + reactionText(label, row)).join('') || '\nNo matching BTC snapshot');
+    if (event.kind === 'ai') return prefix + (event.stale ? 'AI · Historical · ' : 'AI · ') + event.title + ' — ' + event.body;
+    if (event.kind === 'macro') return prefix + 'Macro · ' + event.title;
+    const fill = event.fill;
+    return prefix + fill.side.toUpperCase() + ' ' + fill.quantity + ' BTC @ ' + num(fill.price) +
+      ' → mark ' + num(event.mark) + ' · ' + num(event.bps, 1) + ' bp adverse in ' +
+      num(event.time - fill.time_ms / 1000, 1) + 's';
+  }
+
+  function paintEvents(start, end) {
+    const now = Date.now() / 1000;
+    const strip = el('event-strip');
+    strip.hidden = !Object.keys(eventKinds).some((key) => layers.has(key));
+    if (strip.hidden) return [];
+    const macro = layers.has('macro');
+    el('macro-editor').hidden = !macro;
+    const next = macro && calendar.find((e) => e.time >= now - 60);
+    const minutes = next && Math.ceil((next.time - now) / 60);
+    el('macro-next').classList.toggle('hot', !!next && minutes <= 5);
+    text('macro-next', !macro ? '' : !next ? 'No upcoming manual events' :
+      next.title + ' · ' + when(next.time) + (minutes <= 0 ? ' · NOW' : minutes <= 60 ? ' · in ' + minutes + ' min' : ''));
+    const rows = macro ? calendar.map((e) => ({ ...e, kind: 'macro' })) : [];
+    const wire = el('news-wire');
+    wire.hidden = !layers.has('news');
+    const reaction = el('news-reaction');
+    reaction.hidden = true;
+    if (!wire.hidden) {
+      const feed = state?.news;
+      const items = newsEvents(feed, now);
+      const latest = items[0];
+      const status = offline ? 'offline' : feed?.status === 'live' &&
+        (!finite(feed.last_success_ms) || Math.abs(now * 1000 - feed.last_success_ms) > 45000)
+        ? 'stale' : feed?.status || 'unavailable';
+      const gaps = feed?.gaps ? ' · ' + feed.gaps + ' gaps' : '';
+      text('news-headline', 'Oggregator · ' + status + gaps + (latest ?
+        ' · Seen ' + when(latest.time) + ' · ' + latest.source + ' — ' + latest.title : ' · ' + newsEmpty(status)));
+      const current = reactionRows(latest).at(-1);
+      if (current) {
+        const [label, row] = current;
+        const live = status === 'live' && !failed && sameDesk(state, market) &&
+          state.connection?.account === 'live' && state.connection?.activity === 'live' &&
+          now >= row.trade_ms / 1000 && now - row.trade_ms / 1000 <= 5;
+        reaction.hidden = false;
+        reaction.classList.toggle('risk', live && (row.against_initial_perp === true || row.against_initial_delta === true));
+        text('news-reaction', (live ? '' : 'Historical · ') + reactionText(label, row));
+      }
+      if (wire.open) text('news-items', items.map(eventText).join('\n\n') || newsEmpty(status));
+      rows.push(...items);
+    }
+    if (layers.has('ai')) rows.push(...advisorEvents(state, market, now, offline || failed));
+    const enabled = layers.has('adverse');
+    const age = now - history.at(-1)?.mark_time_ms / 1000;
+    const available = watchAvailable(state, market, now, offline || failed) && age >= 0 && age <= 15;
+    if (enabled && sameDesk(state, market)) rows.push(...adverse);
+    const latest = enabled && available && adverse.findLast((e) => liveAdverse(e, state, market, now, offline || failed));
+    el('adverse-alert').classList.toggle('hot', !!latest);
+    text('adverse-alert', !enabled ? '' : latest ? 'ADVERSE · ' + eventText(latest) :
+      available ? 'Adverse watch · 10 bp / 60s' : 'Adverse watch · unavailable');
+    const visible = rows.filter((e) => e.time >= start && e.time < end).sort((a, b) => b.time - a.time);
+    text('event-summary', 'Chart events (' + visible.length + ')');
+    if (el('event-review').open) {
+      const entries = visible.slice(0, 100).map((e) => [eventKinds[e.kind][1], eventText(e)]);
+      if (visible.length > 100) entries.push([C.axis, 'Showing latest 100. Zoom in for more detail.']);
+      const key = JSON.stringify(entries);
+      if (key !== reviewKey) {
+        reviewKey = key;
+        el('event-list').replaceChildren(...entries.map(([color, body]) => {
+          const row = document.createElement('div');
+          row.style.color = color;
+          row.textContent = body;
+          return row;
+        }));
+      }
+    }
+    return visible;
+  }
+  el('event-review').ontoggle = draw;
+  el('news-wire').ontoggle = draw;
 
   let fullAt = -Infinity;
   async function load() {
@@ -511,6 +758,9 @@
       }
       if (!data.tail) fullAt = started;
       market = next;
+      adverse = market.authenticated && !market.demo
+        ? adverseEvents(visibleFills(market, state, data.now - 172800, data.now + 1), history, data.now)
+        : [];
       failed = false;
       paintTotals();
     } catch {
@@ -534,6 +784,7 @@
     text('fill-count', '');
     el('exit-levels').hidden = true;
     const bars = market?.timeframe === tf ? market.bars : [];
+    if (!bars.length) paintEvents(0, 0);
     const panes = ['z', 'basis', 'comparison', 'portfolio'].filter(enabled);
     el('decision-review').hidden = true;
     const strip = enabled('shadow') ? 108 : 0;
@@ -613,6 +864,7 @@
       label('No candles in this interval', 16, 45);
       return;
     }
+    const events = paintEvents(start, end + step);
     const account = history.filter((p) => p.time >= start && p.time < end + step);
     const trades = enabled('fills') ? visibleFills(market, state, start, end + step) : [];
     if (enabled('fills')) {
@@ -827,6 +1079,20 @@
       ctx.fillRect(stop - width, y(v) - 7, width, 14);
       label(title, stop - 5, y(v), color, 'right');
     }
+    const occupied = {};
+    const nearby = [];
+    for (const event of events) {
+      const [symbol, color, row] = eventKinds[event.kind];
+      const px = between(x(event.time), 10, right - 10);
+      if (hover?.source === 'main' && Math.abs(hover.px - px) <= 10 && Math.abs(hover.y - row) <= 8)
+        nearby.push(eventText(event));
+      if (occupied[row] - px < 21) continue;
+      occupied[row] = px;
+      line(px, row, px, mainH, color + '80', [2, 5]);
+      ctx.fillStyle = color;
+      ctx.fillRect(px - 9, row - 7, 18, 14);
+      label(symbol, px, row, '#000', 'center');
+    }
     const hits = [];
     for (const t of trades) {
       const px = x(t.time_ms / 1000),
@@ -847,7 +1113,11 @@
       )
         hits.push(t);
     }
-    if (hits.length) {
+    if (nearby.length) {
+      text('fill-details', nearby.slice(0, 3).map((s) => s.slice(0, 180)).join('\n'));
+      info.style.top = '76px';
+      info.hidden = false;
+    } else if (hits.length) {
       const shown = hits.slice(-4).reverse();
       text(
         'fill-details',

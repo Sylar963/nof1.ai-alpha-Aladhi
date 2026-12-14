@@ -3,8 +3,8 @@
 This workspace implements offline measurement and the first read-only public
 feed capture slice of the Rust migration, plus a shadow-only short-hedge profit
 observer. Explicit account commands can load Thalex testnet credentials for
-read-only access. The dashboard command bar and `testnet-cover-once` command can
-submit one explicitly requested, fixed reduce-only testnet market buy. Rust
+read-only access. The dashboard supports manual testnet market sells and reduce-only
+buys. The `testnet-cover-once` CLI supports only the fixed reduce-only buy. Rust
 serves the live browser dashboard and can connect its advisory worker to
 OpenRouter. The executable runs without Python, and existing replay assets and
 running Python collectors remain separate.
@@ -178,7 +178,7 @@ never go to Binance. The synthetic `--demo` workspace performs no live requests.
   limited to visible candles. SQLite backfills the executions index from older
   journals on first startup. Full chart refreshes read it every five seconds.
   A marker starts with B (buy) or S (sell), followed by M (manual), A (bot)
-  or ? (unconfirmed). A desk cover is manual. Conflicting executions are
+  or ? (unconfirmed). Desk orders are manual. Conflicting executions are
   hidden. Hover or tap for execution time, quantity, price and known fee.
   Stale or missing account history cannot be reconstructed from Binance candles.
   Amber shading marks journaled interruptions, observer restarts or more
@@ -186,6 +186,25 @@ never go to Binance. The synthetic `--demo` workspace performs no live requests.
   break in view or the break under the cursor. Times use America/Tijuana.
   Keep the observer running for continuous recording. Closing the browser
   alone does not stop it.
+- **News**, **Macro**, **AI notes** and **Adverse** toggle independent chart markers.
+  Open **Chart events** for the latest 100 events in view. Hover or tap a
+  marker to inspect it. These overlays have no order authority.
+  - **N** shows Oggregator reports at local receipt time. Expand the wire
+    to see publisher, publication time, provider classification and revision.
+    The wire displays up to 20 distinct reports from the latest 100 deliveries
+    within 48 hours. Only the latest revision appears. Storage keeps all revisions.
+  - **M** shows scheduled events entered in UTC under **Manual calendar**.
+    The browser keeps up to 128 entries locally and highlights the next event
+    five minutes before its scheduled time. Chart labels use Tijuana time.
+    This calendar has no live headline provider.
+  - **AI** uses publication times from the current advisor thread. Expired or
+    disconnected responses appear as historical. User messages stay off the chart.
+  - **!** marks the first retained Thalex mark at least 10 bp above a sell or
+    below a buy within 60 seconds after the fill. The live warning expires at
+    the end of that window. This measures price movement, excluding fees.
+    Ten-second sampling can miss moves or replace an earlier observation.
+    Records without exchange mark timestamps and samples flagged with gaps
+    are excluded. Restart the recorder and dashboard together after upgrading.
 - **2D OR** is on by default and works without a position. It compares the
   current and previous Tijuana opening-range sessions separately for spot
   and perpetual. High is the highest U1–U4 price reached on a completed
@@ -247,13 +266,27 @@ history. A new server instance resets browser revision ordering safely.
 | `show greeks` | Navigate to portfolio Greeks |
 | `show trades` | Navigate to recent activity |
 | `show hedge` / `show pnl` | Navigate to hedge accounting |
+| `take 0.015` / `take 0.015 BTC` | Sell the specified BTC amount at market to open or increase a testnet short |
 | `cover 0.01 BTC` / `buy back 0.01 BTC` | Request one fixed testnet short reduction |
 
 Type a command and press **Run** or Enter. Example buttons only fill the input.
+**Run or Enter submits the order immediately.** The `take 0.01` button gives
+you an editable size. Use a positive decimal that meets the Thalex BTC-PERPETUAL
+minimum and lot increment. The desk checks for a flat or short position, at most
+0.10 BTC per sell and at most 0.30 BTC short after the requested sell, including
+existing inventory. These limits use the position observed during preflight.
+The desk subscribes to the full BTC perpetual order book for both directions.
+Manual `take` checks total displayed bids across every price up to and including
+22 bps below the best bid. Displayed size includes implied liquidity. The
+preflight counts each price once and reports the first five levels' contribution
+if depth is insufficient. Covers and shadow exits still use outright asks.
+The book can move before execution. A market order can fill partially or
+at a different price. Check the receipt and position before entering another order.
+
 The **Commands / AI Chat** toggle keeps separate drafts and highlights the panel
 white in AI mode. Command actions are handled in **Commands**.
-Read commands navigate the existing backend data. Cover reuses the one-shot
-execution checks below and requires a valid explicit `--env-file` (supplied by
+Read commands navigate the existing backend data. Both orders reuse the one-shot
+execution checks below and require a valid explicit `--env-file` (supplied by
 the launcher). The parser is deterministic Rust: no model call, model cost, shell
 execution, or inferred trading intent. Unsupported quantities and ambiguous
 instructions are rejected. Demo supports read commands only.
@@ -263,25 +296,26 @@ Commands reuse the dashboard's loaded credentials; changing keys or accounts in
 The command API requires the bound Host, same browser Origin on POST, and a
 per-instance token. The browser polls the original request ID after a lost reply;
 it never retries an order submission automatically. Existing private receipts
-prevent resubmission of the same cover ID. Receipts are stored automatically in
+prevent resubmission of the same order ID. Receipts are stored automatically in
 `testnet-orders/` beside the episode journal, in a 0700 directory with 0600 files.
-An unknown outcome blocks further covers in that server instance; check the venue
+An unknown outcome blocks further orders in that server instance. Check the venue
 before restarting. Read requests and IDs are retained only in bounded memory.
 
 A live activity connection does not certify a complete fill watermark. Fills without
 verified ownership remain `unknown`; the UI does not infer that every non-bot
 fill was manual.
 
-The activity table labels an operator-requested BTC perpetual buy as
+The activity table labels an operator-requested BTC perpetual buy or sell as
 `manual (desk)` when its authenticated fill matches a reconciled dashboard
-cover receipt on venue, account, order, trade, leg, quantity and price. Receipt
+receipt on venue, account, order, trade, leg, signed quantity and price. Receipt
 lookup runs at startup and after reconciled dashboard commands. A fill arriving
 first can gain its label on the next account refresh. The journal records
 confirmed origin when it sees the matching execution again. The original
 short retains its own attribution and covers consume FIFO lots.
 
 Only private `cover-<compact UUID>.ndjson` files in the dashboard receipt
-directory participate. Standalone CLI receipts elsewhere are outside this
+directory participate. Both directions share this filename format to prevent
+request ID reuse across sides. Standalone CLI receipts elsewhere are outside this
 lookup. Duplicate order claims, incomplete evidence and unverified external
 orders cannot establish ownership. The lookup returns no matches if the scan
 exceeds 4,096 directory entries or 16 MiB of receipt content. It does not
@@ -341,7 +375,56 @@ and slower scaling into losers still need explicit price/time triggers. These
 budget checks also do not replace the core candidate-specific delta/stress and
 projected-margin execution checks.
 
+### Public news ingestion
+
+The non-demo recorder and combined server connect to the fixed public
+[Oggregator status endpoint](https://api.oggregator.xyz/api/bot/status),
+`/api/news/events` and `wss://api.oggregator.xyz/ws/news`. No settings or API
+key are needed. Requests contain only public feed parameters. The account loop
+runs independently of news network and disk work.
+
+First launch records a live-only starting boundary. An empty wire is expected
+until the next delivery. SQLite stores original event JSON, local arrival time,
+an opaque resume cursor and detected gaps beside the episode journal in
+`episode-journal.news.sqlite3`. Back up this file with SQLite-aware tooling
+and monitor disk space. There is no automatic news pruning. Reconnects use REST
+replay from the last committed cursor before resuming the WebSocket. An expired
+cursor records a gap and restarts from the provider's retained boundary.
+Upstream polling can miss headlines or delay delivery. Live status requires a
+successful upstream poll within 45 seconds. GOOD and BAD are provider labels
+and carry no assumed market direction. The macro endpoint supplies reported
+figures without a scheduled release calendar. Scheduled events remain manual.
+
+### BTC moves around headlines
+
+The news wire and chart review match each revision by cursor and local receipt
+time. Expand **News** to compare the arrival reading, developing move and
+completed 15-second and 60-second observations. Each comparison uses the last
+account snapshot completed by its cutoff and a Binance BTCUSDT perpetual trade
+no more than five seconds old. Velocity divides the price change in basis points
+by the actual seconds between trades. Six-minute Z uses the existing chart
+return statistic. OR distance uses the recorded Tijuana range boundary or target.
+
+The comparison shows the signed Thalex perpetual inventory and BTC net delta
+at each reading. Amber flags a fresh move against either initial exposure.
+This is a directional comparison and excludes realized P&L, fees and option
+repricing. A headline arriving before a move does not establish causality.
+The recorder skips backfill, reports delayed over five minutes, unavailable
+technical readings and comparisons spanning a session change or recording gap.
+The index retains up to 65,536 snapshots within 48 hours, rebuilt from the
+account journal. Advisor context includes matching observations when they fit
+its size budget. These updates do not introduce new automatic calls or orders.
+
 ### AI hedge advisor
+
+Set `SOSO_API_KEY` in the local `.env` and restart `./run-bot.sh` to enable
+[SoSoValue](https://sosovalue.com/developer/docs) in the live advisor. Leave it
+empty to disable the feed. Every 30 minutes the advisor requests US spot ETF
+flows for BTC and ETH separately. SoSoValue receives only the API key and public
+query parameters. OpenRouter receives up to five dated daily net inflows in USD
+per asset under `inputs.sosovalue`. Figures may be preliminary. Failed series,
+series more than four calendar days behind UTC and caches an hour old are omitted.
+To check, ask the advisor for the latest reported BTC ETF flow and its date.
 
 Open **AI Chat** to ask about current positions, hedge scenarios or portfolio
 risk. The shadow advisor can also post proactive reviews when a portfolio
@@ -359,8 +442,10 @@ the advisor. Demo mode uses synthetic dashboard data with the advisor disabled.
 The dashboard sends OpenRouter selected positions, Greeks, P&L, margin, available
 hedge evidence and chat. It excludes venue credentials, account and order IDs,
 and raw fills from the portfolio projection. Opening range, speed, acceptance
-and cross-venue basis are not joined to the live advisor context. News is not
-connected. The panel shows provider and model, request usage, last latency and
+and cross-venue basis are not joined to the live advisor context. When the feed is healthy,
+the advisor can also receive up to three unverified public headlines published,
+received and observed within five minutes. Backfill is excluded. Headlines
+alone never trigger model calls or orders. The panel shows provider and model, request usage, last latency and
 provider-reported token counts and cost. Missing usage values appear as **Unknown**.
 
 The background worker has a bounded queue and defaults to 12 requests per hour,
@@ -735,7 +820,7 @@ rust/target/release/paradex-hedger account-watch \
 
 This records account observations, fills and Greek diagnostics. It cannot place
 profit-taking orders. The Rust browser dashboard has the explicit manual testnet
-cover described above. `./run-desktop.sh` launches the legacy Python/NiceGUI application;
+orders described above. `./run-desktop.sh` launches the legacy Python/NiceGUI application;
 that application and launcher are **DEPRECATED for this project** and marked for
 future trimming in [the removal inventory](../src/gui/DEPRECATED_NICEGUI.md).
 Its Start action does not launch this Rust observer. Browser replay remains
