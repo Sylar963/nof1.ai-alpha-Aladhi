@@ -785,6 +785,27 @@ mod tests {
     }
 
     #[test]
+    fn chart_keeps_recorded_perp_and_mark_distinct_from_the_range_level() {
+        let mut tracker = ObservedEpisode::new(scope());
+        let mut shadow = ShadowState::default();
+        tracker.apply(&position(10, 0, 100_000)).unwrap();
+        shadow.update(&tracker, &scope(), Some(&record(10, 0, 100_000)));
+        tracker.apply(&sell(20)).unwrap();
+        tracker.apply(&position(30, -100_000_000, 100_440)).unwrap();
+        let mut row = record(30, -100_000_000, 100_440);
+        row.technical = news_sample(30, 100_432.5).technical;
+        shadow.update(&tracker, &scope(), Some(&row));
+        let h = crate::chart_history::History::default();
+        let key = scope().account;
+        h.record(&key, &row, None, &shadow);
+        let chart = h.chart(&Default::default(), Some(&key), 6, 0, 0, false);
+        let d = &chart["decisions"][0];
+        assert_eq!(d["signal_price"], 100_432.5);
+        assert_eq!(d["mark_price"], 100_440.0);
+        assert_eq!(d["level_price"], 100_000.0);
+    }
+
+    #[test]
     fn attributed_funding_and_costs_produce_only_one_observed_shadow_crossing() {
         let mut tracker = ObservedEpisode::new(scope());
         let mut shadow = ShadowState::default();

@@ -401,3 +401,15 @@ test('venue crossings require two comparable indices and separate up from down',
   assert.deepEqual(crossing(quotes, 'up_ms'), ['—', '']);
   assert.equal(venueSpread(quotes), null);
 });
+
+test('shadow points use the recorded trigger source and never substitute a clip or level', () => {
+  const { decisionPoint, decisionText } = require('./charts.js');
+  const d = { status: 'proposed', time_ms: 1000, signal_price: 47123, mark_price: 47150, clip_price: 47180, level_price: 47120 };
+  assert.deepEqual(decisionPoint(d), { price: 47150, source: 'Thalex mark USD' });
+  for (const kind of ['gamma_scalp', 'defensive']) {
+    assert.deepEqual(decisionPoint({ ...d, kind }), { price: 47123, source: 'Binance perp USDT' });
+  }
+  assert.match(decisionText({ ...d, status: 'below_target', rehedge: { level: 47120 } }), /Binance perp USDT 47,123/);
+  assert.equal(decisionPoint({ ...d, mark_price: null }), null);
+  assert.equal(decisionPoint({ ...d, status: 'blocked', signal_price: 0, mark_price: null }), null);
+});

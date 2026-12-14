@@ -74,12 +74,22 @@
     return decisionKinds[d.status];
   }
 
+  function decisionPoint(d) {
+    const valid = (v) => finite(v) && v > 0;
+    const cover = decisionKind(d)[0] === 'Cover';
+    if (!cover && valid(d.signal_price)) return { price: d.signal_price, source: 'Binance perp USDT' };
+    if (valid(d.mark_price)) return { price: d.mark_price, source: 'Thalex mark USD' };
+    return null;
+  }
+
   function decisionText(d) {
     const [kind, explanation] = decisionKind(d);
     const reason = d.reasons?.map((r) => r === 'insufficient_clip_depth' ? 'insufficient outright clip depth' : r.replaceAll('_', ' ')).join(', ') || explanation;
     const t = d.time_ms / 1000;
     const seconds = new Date(d.time_ms).toISOString().slice(17, 23);
     const parts = [date(t) + ' ' + stamp(t) + ':' + seconds + ' TJ', kind + ' · ' + reason];
+    const point = decisionPoint(d);
+    parts.push(point ? point.source + ' ' + num(point.price) : 'Recorded price unavailable');
     if (d.rehedge) {
       parts.push('Manual re-short review', num(d.rehedge.level) + ' USDT',
         'Net Δ +' + num(d.rehedge.delta, 5) + ' BTC', 'Speed Z ' + num(d.speed_z));
@@ -91,7 +101,7 @@
     if (finite(d.marked_usd)) parts.push('Net mark ' + money(d.marked_usd));
     if (finite(d.net_usd)) parts.push('Full exit ' + money(d.net_usd));
     if (finite(d.target_usd)) parts.push('Target ' + money(d.target_usd));
-    if (finite(d.clip_price)) parts.push(d.clip_btc + ' BTC @ ' + money(d.clip_price));
+    if (finite(d.clip_price)) parts.push('Simulated ' + d.clip_btc + ' BTC @ ' + money(d.clip_price));
     if (finite(d.clip_pnl)) parts.push('Clip P&L ' + money(d.clip_pnl));
     return parts.join('  |  ');
   }
@@ -534,6 +544,7 @@
         crossing, venueSpread,
         mergeDecisions,
         decisionText,
+        decisionPoint,
         liveExit,
         pastExit,
         exitSegments,
@@ -961,6 +972,8 @@
       text('fill-count', trades.length + ' fills' + note);
     }
     const priceValues = [...visible.flatMap((b) => [b.low, b.high]), ...trades.map((t) => t.price)];
+    const selection = strip ? selectDecision(mainH, start, end + step, x) : null;
+    if (selection?.point) priceValues.push(selection.point.price);
     for (const k of ['spot', 'perp', 'paradex']) if (enabled(k)) for (const b of visible) priceValues.push(b[k]);
     for (const k of ['mark', 'entry', 'index']) if (enabled(k)) for (const p of account) priceValues.push(p[k]);
     if (enabled('sigma')) for (const bar of visible) priceValues.push(bar.upper, bar.lower);
@@ -999,7 +1012,7 @@
       line(0, y(price), right, y(price));
       label(num(price, 0), right + 8, y(price));
     }
-    const focus = hover?.time ?? Math.min(market.now, end + step - 1);
+    const focus = selection?.hoverTime ?? hover?.time ?? Math.min(market.now, end + step - 1);
     if (exits.length) {
       const historical = !following || !!hover;
       const chosen = historical ? pastExit(history, focus) : active;
@@ -1219,7 +1232,7 @@
       ctx.fillRect(right, y(last.close) - 10, w - right, 20);
       label(num(last.close), right + (w - right) / 2, y(last.close), '#000000', 'center');
     }
-    if (strip) paintDecisions(graph, mainH, right, start, end + step, x);
+    if (strip) paintDecisions(graph, right, x, y, selection);
     panes.forEach((name, i) =>
       paintPane(graph, name, mainH + strip + i * paneH, paneH, right, visible, account, center, x, step, current, focus),
     );
@@ -1240,28 +1253,24 @@
     }
   }
 
-  function paintDecisions({ ctx, label, line }, top, right, start, stop, x) {
+  function selectDecision(top, start, stop, x) {
     el('decision-review').hidden = false;
     inView = decisions.filter((d) => d.time_ms >= start * 1000 && d.time_ms < stop * 1000);
     const lanes = {
       Cover: [top + 9, C.up], Scalp: [top + 27, C.net_be], Defense: [top + 45, C.mark],
       Review: [top + 63, C.entry], Hold: [top + 81, C.spot], Blocked: [top + 99, C.down],
     };
-    for (const [name, [y, color]] of Object.entries(lanes)) {
-      line(0, y - 9, right, y - 9);
-      label(name, right + 5, y, color);
-    }
     let nearest = 13;
+    let hoverTime;
     for (const d of inView) {
-      const [y, color] = lanes[decisionKind(d)[0]];
+      const [y] = lanes[decisionKind(d)[0]];
       const px = x(d.time_ms / 1000);
-      ctx.fillStyle = color;
-      ctx.fillRect(px - 2, y - 5, 4, 10);
       if (hover?.source === 'main' && Math.abs(hover.y - y) < 9) {
         const distance = Math.abs(hover.px - px);
         if (distance < nearest) {
           nearest = distance;
           selected = d.revision;
+          hoverTime = d.time_ms / 1000;
         }
       }
     }
@@ -1269,6 +1278,21 @@
     if (i < 0) {
       selected = null;
       i = inView.length - 1;
+    }
+    const point = selected === null ? null : decisionPoint(inView[i]);
+    return { lanes, i, point, hoverTime };
+  }
+
+  function paintDecisions({ ctx, label, line }, right, x, priceY, { lanes, i, point }) {
+    for (const [name, [y, color]] of Object.entries(lanes)) {
+      line(0, y - 9, right, y - 9);
+      label(name, right + 5, y, color);
+    }
+    for (const d of inView) {
+      const [y, color] = lanes[decisionKind(d)[0]];
+      const px = x(d.time_ms / 1000);
+      ctx.fillStyle = color;
+      ctx.fillRect(px - 2, y - 5, 4, 10);
     }
     el('decision-prev').disabled = i <= 0;
     el('decision-next').disabled = i >= inView.length - 1;
@@ -1278,7 +1302,26 @@
       text('decision-detail', market.authenticated ? 'No recorded changes in view' : 'Account unavailable');
       return;
     }
-    const [y] = lanes[decisionKind(d)[0]];
+    const kind = decisionKind(d)[0];
+    const [y, color] = lanes[kind];
+    if (point) {
+      const px = x(d.time_ms / 1000);
+      const py = priceY(point.price);
+      line(px, py, px, y, color, [3, 3]);
+      ctx.beginPath();
+      ctx.arc(px, py, 5, 0, 2 * Math.PI);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.strokeStyle = '#000';
+      ctx.stroke();
+      const tag = kind + ' ' + num(point.price) + ' ' + point.source.split(' ').pop();
+      const width = ctx.measureText(tag).width + 10;
+      const left = between(px - width / 2, 0, right - width);
+      const cy = py < 30 ? py + 18 : py - 18;
+      ctx.fillStyle = color;
+      ctx.fillRect(left, cy - 9, width, 18);
+      label(tag, left + 5, cy, '#000');
+    }
     ctx.strokeStyle = C.text;
     ctx.strokeRect(x(d.time_ms / 1000) - 4, y - 7, 8, 14);
     text('decision-detail', (i + 1) + '/' + inView.length + ' · ' + decisionText(d));

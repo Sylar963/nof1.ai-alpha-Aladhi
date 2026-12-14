@@ -159,6 +159,15 @@
           <button id="decision-next" aria-label="Next visible shadow decision">▶</button>
           <button id="decision-last">Latest</button>
           <span id="decision-detail"></span>
+          <details class="shadow-rules"><summary>Trigger rules</summary>
+            <p>Hover or tap a tick for its recorded price. Use ◀ ▶ for overlapping ticks. Shadow simulates exits only. A new fill and fresh evidence are required before another proposal.</p>
+            <p><b>Cover</b> · After a loss, net marked hedge P&amp;L crosses from below to at least the size of its worst loss on a newer book. Buying back 0.01 BTC must earn money after fees. No speed filter.</p>
+            <p><b>Scalp and Defense</b> · Positive gamma, fresh delta and Binance perp price at or up to 4 bp above ORH, ORL or a target (1–4). Speed Z uses the developing 6m return regardless of chart interval. Confirmation uses 1m candles after the fill.</p>
+            <p><b>Scalp</b> · Before recovery, 6m return negative and Z ≤ −1.5. Previous close above the level, current low touches or breaks it, price reclaims it. The 0.01 BTC buyback must profit after fees.</p>
+            <p><b>Defense</b> · Positive return and Z ≥ +1.5. Last three closes at/below, above, above the level. Both hedge and half-cover must show a loss. Size rounds down to whole lots.</p>
+            <p><b>Review</b> · After Defense and an actual partial reduction, still short in the same session with net Δ above +0.001 BTC. Price falls within 4 bp below the breakout from above (Z ≤ −1.5), or touches the next higher target from below and rejects within 4 bp (Z ≥ +1.5). Manual alert only.</p>
+            <p><b>Hold</b> · Waiting for conditions or a new fill. <b>Blocked</b> · Check the reason above. Checks include reconciliation, fresh post-fill book, costs, short size, outright asks and the 22 bp slippage limit.</p>
+          </details>
         </div>
         <div class="plot" id="plot"><canvas id="market-canvas" tabindex="0" aria-label="Candles and indicators. Arrow keys pan, plus and minus zoom, End returns to the latest candle."></canvas><span id="fill-details" hidden></span><span id="market-empty" role="status">Loading BTC history…</span></div>
         <div class="market-notes"><span id="range-status"></span><span id="fill-count"></span><span id="feed-status" role="status"></span></div>

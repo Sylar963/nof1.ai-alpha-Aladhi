@@ -671,3 +671,8 @@ button[data-layer][aria-pressed=true]::before { background:var(--swatch,var(--bl
 #venue-board th:nth-child(4) { color:#c392ff; }
 #venue-board [data-tone=up] { color:var(--mint); }
 #venue-board [data-tone=down] { color:var(--red); }
+
+.shadow-rules { flex: 0 1 auto; }
+.shadow-rules summary { cursor: pointer; color: var(--amber); }
+.shadow-rules[open] { flex-basis: 100%; }
+.shadow-rules p { margin: 5px 0; }
