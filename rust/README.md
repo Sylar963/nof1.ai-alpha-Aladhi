@@ -594,7 +594,9 @@ until flat. The full liquidation estimate and Recovery price line are informatio
 - **Recovery** uses a 0.01 BTC clip. Net marked hedge P&L must cross from below
   to at least the magnitude of the worst observed net loss. When only slippage
   fails, the advisor can wait for a new in-cap book while still recovered.
-- **Gamma scalp** uses a 0.01 BTC clip before recovery. The developing
+- **Gamma scalp** uses the smaller of 0.01 BTC and the remaining short before
+  recovery. The exact size must meet the venue minimum and lot increment.
+  The developing
   one-minute low must touch or penetrate a level from above and the latest
   trade reclaim it on a fast negative six-minute return (speed Z ≤ −1.5).
   Both profit-taking rules require strictly positive incremental FIFO P&L

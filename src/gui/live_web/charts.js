@@ -101,6 +101,12 @@
     if (finite(d.marked_usd)) parts.push('Net mark ' + money(d.marked_usd));
     if (finite(d.net_usd)) parts.push('Full exit ' + money(d.net_usd));
     if (finite(d.target_usd)) parts.push('Target ' + money(d.target_usd));
+    if (d.depth && finite(d.depth.outright_btc)) {
+      const { levels, outright_btc, displayed_btc } = d.depth;
+      parts.push('Need ' + d.clip_btc + ' BTC · Outright ' + outright_btc + ' BTC across ' + levels +
+        (levels === 1 ? ' ask level' : ' ask levels'));
+      parts.push(finite(displayed_btc) ? 'Full book incl. implied ' + displayed_btc + ' BTC' : 'Displayed total unavailable');
+    }
     if (finite(d.clip_price)) parts.push('Simulated ' + d.clip_btc + ' BTC @ ' + money(d.clip_price));
     if (finite(d.clip_pnl)) parts.push('Clip P&L ' + money(d.clip_pnl));
     return parts.join('  |  ');

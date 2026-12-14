@@ -426,13 +426,7 @@ impl ShadowState {
         let mut reasons = labels(&assessment.reasons);
         let book = record.evidence.book.as_ref().ok();
         let displayed = book.and_then(|b| b.displayed_ask_nanos).map(base);
-        let outright = book
-            .and_then(|b| {
-                b.asks
-                    .iter()
-                    .try_fold(0_i64, |sum, ask| sum.checked_add(ask.quantity_base_nanos))
-            })
-            .map(base);
+        let outright = book.and_then(|b| b.outright_ask_nanos()).map(base);
         if assessment.funding_quote.is_none() && assessment.episode_id.is_some() {
             reasons.push(self.funding_reason.into());
         }
@@ -794,6 +788,9 @@ mod tests {
         tracker.apply(&position(30, -100_000_000, 100_440)).unwrap();
         let mut row = record(30, -100_000_000, 100_440);
         row.technical = news_sample(30, 100_432.5).technical;
+        let book = row.evidence.book.as_mut().unwrap();
+        book.asks[0].quantity_base_nanos = 6_800_000;
+        book.displayed_ask_nanos = Some(500_000_000);
         shadow.update(&tracker, &scope(), Some(&row));
         let h = crate::chart_history::History::default();
         let key = scope().account;
@@ -803,6 +800,9 @@ mod tests {
         assert_eq!(d["signal_price"], 100_432.5);
         assert_eq!(d["mark_price"], 100_440.0);
         assert_eq!(d["level_price"], 100_000.0);
+        assert_eq!(d["depth"]["levels"], 1);
+        assert_eq!(d["depth"]["outright_btc"], 0.0068);
+        assert_eq!(d["depth"]["displayed_btc"], 0.5);
     }
 
     #[test]

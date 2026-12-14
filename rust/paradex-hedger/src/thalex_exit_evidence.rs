@@ -75,6 +75,14 @@ pub(crate) struct ExitBook {
     pub(crate) age_ns: u64,
 }
 
+impl ExitBook {
+    pub(crate) fn outright_ask_nanos(&self) -> Option<i64> {
+        self.asks
+            .iter()
+            .try_fold(0_i64, |sum, ask| sum.checked_add(ask.quantity_base_nanos))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ExitBookLevel {

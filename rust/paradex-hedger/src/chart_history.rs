@@ -30,6 +30,13 @@ struct Series {
 }
 
 #[derive(Clone, Serialize)]
+struct AskDepth {
+    levels: usize,
+    outright_btc: f64,
+    displayed_btc: Option<f64>,
+}
+
+#[derive(Clone, Serialize)]
 struct Decision {
     #[serde(skip)]
     episode: u64,
@@ -48,6 +55,8 @@ struct Decision {
     marked_usd: Option<f64>,
     net_usd: Option<f64>,
     target_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    depth: Option<AskDepth>,
     clip_btc: f64,
     clip_price: Option<f64>,
     clip_pnl: Option<f64>,
@@ -56,6 +65,20 @@ struct Decision {
 impl Decision {
     fn observed(a: &ShadowAssessment, record: &ShadowRecord) -> Option<Self> {
         let market = record.technical.as_ref();
+        let base = |n| n as f64 / BASE_ATOMS_PER_UNIT as f64;
+        let depth = record
+            .evidence
+            .book
+            .as_ref()
+            .ok()
+            .filter(|_| a.reasons.contains(&ShadowReason::InsufficientClipDepth))
+            .and_then(|book| {
+                Some(AskDepth {
+                    levels: book.asks.len(),
+                    outright_btc: base(book.outright_ask_nanos()?),
+                    displayed_btc: book.displayed_ask_nanos.map(base),
+                })
+            });
         Some(Self {
             episode: a.episode_id?,
             revision: a.revision,
@@ -73,7 +96,8 @@ impl Decision {
             marked_usd: usd(a.net_pnl_quote),
             net_usd: usd(a.net_liquidation_quote),
             target_usd: usd(a.recovery_target_quote),
-            clip_btc: a.clip_base as f64 / BASE_ATOMS_PER_UNIT as f64,
+            depth,
+            clip_btc: base(a.clip_base),
             clip_price: usd(a.clip.map(|c| c.average_price_quote)),
             clip_pnl: usd(a.clip.and_then(|c| c.pnl_after_taker_fee_quote)),
         })
@@ -273,6 +297,7 @@ impl Series {
                 prev.episode == next.episode
                     && prev.rehedge == next.rehedge
                     && prev.kind == next.kind
+                    && prev.clip_btc == next.clip_btc
                     && prev.status == next.status
                     && prev.reasons == next.reasons
             })
@@ -421,6 +446,7 @@ mod tests {
             marked_usd: None,
             net_usd: None,
             target_usd: None,
+            depth: None,
             clip_btc: 0.01,
             clip_price: None,
             clip_pnl: None,

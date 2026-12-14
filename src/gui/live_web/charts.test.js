@@ -413,3 +413,12 @@ test('shadow points use the recorded trigger source and never substitute a clip 
   assert.equal(decisionPoint({ ...d, mark_price: null }), null);
   assert.equal(decisionPoint({ ...d, status: 'blocked', signal_price: 0, mark_price: null }), null);
 });
+
+test('blocked shadow depth distinguishes outright asks from full displayed totals', () => {
+  const { decisionText } = require('./charts.js');
+  const d = { time_ms: 1000, status: 'blocked', reasons: ['insufficient_clip_depth'], clip_btc: 0.01,
+    depth: { levels: 3, outright_btc: 0.0068, displayed_btc: 0.5 } };
+  assert.match(decisionText(d), /Need 0.01 BTC · Outright 0.0068 BTC across 3 ask levels.*incl. implied 0.5 BTC/);
+  d.depth.displayed_btc = null;
+  assert.match(decisionText(d), /Displayed total unavailable/);
+});

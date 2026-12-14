@@ -448,6 +448,12 @@ impl ShadowAssessment {
         }
     }
 
+    fn recovered(&self) -> bool {
+        self.net_pnl_quote
+            .zip(self.recovery_target_quote)
+            .is_some_and(|(net, target)| net >= target)
+    }
+
     fn record_context(&mut self, evidence: &ShadowEvidence) {
         self.book_source_wall_ns = evidence.book_source_wall_ns;
         self.book_age_ns = evidence.book_age_ns;
@@ -688,6 +694,9 @@ impl ShadowAdvisor {
         if defensive && let Some(step) = evidence.lot_step_base.filter(|step| *step > 0) {
             // Round down so half an odd number of lots never exceeds 50%.
             assessment.clip_base = active.short_base / step / 2 * step;
+        } else if setup == Some(ExitKind::GammaScalp) && !assessment.recovered() {
+            // Price the entire residual before checking venue lots, depth and net FIFO profit.
+            assessment.clip_base = assessment.clip_base.min(active.short_base);
         }
         let clip = eligible_clip(assessment.clip_base, active.short_base, evidence);
         if let Err(reason) = clip {
@@ -786,7 +795,7 @@ impl EpisodeCrossing {
             return;
         };
         let target = assessment.recovery_target_quote;
-        let recovered = target.is_some_and(|threshold| net >= threshold);
+        let recovered = assessment.recovered();
         let crossing = recovered
             && self
                 .below_target_book_ns
@@ -1220,6 +1229,94 @@ mod tests {
             low: 49_998.,
             price: 50_005.,
         }
+    }
+
+    fn residual_short(now: u64, size: i64) -> ObservedEpisode {
+        let mut episode = ObservedEpisode::new(scope());
+        snapshot(&mut episode, 10, 0, MARK);
+        fill(&mut episode, 20, HedgeSide::Sell, size, 50_000, 0);
+        snapshot(&mut episode, now, size, MARK);
+        episode
+    }
+
+    #[test]
+    fn residual_scalp_preserves_lot_depth_and_profit_checks() {
+        let now = 600 * crate::NS;
+        let size = 68 * LOT;
+        let episode = residual_short(now, size);
+        let assess = |book: &ShadowEvidence| {
+            ShadowAdvisor::new(CLIP, 22).observe_with_market(
+                &episode,
+                book,
+                1,
+                Some(&technical(false)),
+                Some(0.01),
+            )
+        };
+        let mut book = evidence(now, 49_900);
+        book.min_order_base = Some(size + LOT);
+        assert!(
+            assess(&book)
+                .reasons
+                .contains(&ShadowReason::InvalidClipLot)
+        );
+        book.min_order_base = Some(LOT);
+        book.asks[0].quantity_base = size - LOT;
+        assert!(
+            assess(&book)
+                .reasons
+                .contains(&ShadowReason::InsufficientClipDepth)
+        );
+        let losing = assess(&evidence(now, 49_999));
+        assert!(losing.clip.unwrap().pnl_after_taker_fee_quote.unwrap() < 0);
+        assert!(losing.proposal.is_none());
+        let normal = ShadowAdvisor::new(CLIP, 22).observe(&episode, &book, 1);
+        assert!(normal.reasons.contains(&ShadowReason::InsufficientShort));
+    }
+
+    #[test]
+    fn automatic_paper_scalp_reconciles_a_residual_once_without_reversing() {
+        let now = 600 * crate::NS;
+        let size = 68 * LOT;
+        let mut episode = residual_short(now, size);
+        let mut advisor = ShadowAdvisor::new(CLIP, 22);
+        let mut simulated_buys = 0;
+        for revision in 1..=3 {
+            let t = now + revision * 10;
+            let assessment = advisor.observe_with_market(
+                &episode,
+                &evidence(t, 49_900),
+                revision,
+                Some(&technical(false)),
+                Some(0.01),
+            );
+            assert!(!assessment.orders_enabled);
+            if let Some(proposal) = assessment.proposal {
+                assert_eq!(proposal.kind, ExitKind::GammaScalp);
+                assert_eq!(proposal.quantity_base, size);
+                let clip = assessment.clip.unwrap();
+                assert_eq!(clip.remaining_short_base, 0);
+                assert!(clip.pnl_after_taker_fee_quote.unwrap() > 0);
+                simulated_buys += 1;
+                episode
+                    .apply(&EpisodeEvent::Fill(EpisodeFill {
+                        scope: scope(),
+                        id: format!("paper-{revision}"),
+                        side: HedgeSide::Buy,
+                        quantity_base: proposal.quantity_base,
+                        price_quote: clip.average_price_quote,
+                        fee_quote: clip.taker_fee_quote,
+                        source_ns: t + 2,
+                        origin: FillAttribution::Bot,
+                    }))
+                    .unwrap();
+                snapshot(&mut episode, t + 3, 0, MARK);
+            }
+        }
+        assert_eq!(simulated_buys, 1);
+        assert!(episode.view().reconciled);
+        assert!(episode.view().active.is_none());
+        assert!(episode.view().archived.is_some());
     }
 
     #[test]
