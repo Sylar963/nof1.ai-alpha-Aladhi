@@ -1,14 +1,14 @@
 //! Adapts the one-shot testnet cover and its private receipt for the control UI.
 
 use crate::control_commands::ManualOrder;
-use hedger_core::portfolio::AccountKey;
+use hedger_core::{hedge_ledger::FillAttribution, portfolio::AccountKey};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 // None quarantines duplicate order claims. Only exact native execution terms match.
-type Terms = BTreeMap<String, (i64, i64)>;
+type Terms = BTreeMap<String, (i64, i64, FillAttribution)>;
 type Orders = BTreeMap<String, BTreeMap<String, Option<Terms>>>;
 
 #[derive(Clone, Default)]
@@ -31,7 +31,10 @@ impl DeskCovers {
             .or_default()
             .insert(
                 order.into(),
-                Some(Terms::from([(trade.into(), (quantity, price))])),
+                Some(Terms::from([(
+                    trade.into(),
+                    (quantity, price, FillAttribution::Manual),
+                )])),
             );
     }
 
@@ -49,6 +52,7 @@ impl DeskCovers {
     #[cfg(not(unix))]
     pub(crate) fn reload(&self, _directory: &Path) {}
 
+    #[cfg(test)]
     pub(crate) fn matches(
         &self,
         account: &AccountKey,
@@ -56,23 +60,32 @@ impl DeskCovers {
         quantity: i64,
         price: i64,
     ) -> bool {
+        self.origin(account, id, quantity, price).is_some()
+    }
+
+    pub(crate) fn origin(
+        &self,
+        account: &AccountKey,
+        id: &str,
+        quantity: i64,
+        price: i64,
+    ) -> Option<FillAttribution> {
         if account.venue != "thalex-testnet" {
-            return false;
+            return None;
         }
         let mut parts = id.split(':');
         let (Some(trade), Some(order), Some("" | "0"), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
         else {
-            return false;
+            return None;
         };
-        self.0.read().is_ok_and(|index| {
-            index
-                .get(&account.account)
-                .and_then(|orders| orders.get(order))
-                .and_then(Option::as_ref)
-                .and_then(|fills| fills.get(trade))
-                == Some(&(quantity, price))
-        })
+        let index = self.0.read().ok()?;
+        let &(q, p, origin) = index
+            .get(&account.account)?
+            .get(order)?
+            .as_ref()?
+            .get(trade)?;
+        ((q, p) == (quantity, price)).then_some(origin)
     }
 }
 
@@ -80,6 +93,8 @@ impl DeskCovers {
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct ExecutionReply {
     pub(crate) status: String,
+    #[serde(skip)]
+    pub(crate) filled: i64,
     pub(crate) message: String,
 }
 
@@ -87,6 +102,7 @@ impl ExecutionReply {
     fn new(status: &str, message: impl Into<String>) -> Self {
         Self {
             status: status.to_owned(),
+            filled: 0,
             message: message.into(),
         }
     }
@@ -111,9 +127,10 @@ pub(crate) fn execute(
     receipts_dir: &Path,
     request_id: &str,
     order: ManualOrder,
+    guard: Option<&crate::auto_exit::Guard>,
 ) -> ExecutionReply {
     unix::execute_with(receipts_dir, request_id, order, |receipt| {
-        crate::testnet_cover::run_with_credentials(credentials, receipt, order)
+        crate::testnet_cover::run_with_credentials(credentials, receipt, order, guard)
     })
 }
 
@@ -123,11 +140,19 @@ pub(crate) fn execute(
     _receipts_dir: &Path,
     _request_id: &str,
     _order: ManualOrder,
+    _guard: Option<&crate::auto_exit::Guard>,
 ) -> ExecutionReply {
     ExecutionReply::new(
         "failed",
         "The testnet order requires private receipt storage.",
     )
+}
+
+#[cfg(unix)]
+pub(crate) use unix::unresolved_auto;
+#[cfg(not(unix))]
+pub(crate) fn unresolved_auto(_: &Path) -> bool {
+    true
 }
 
 #[cfg(unix)]
@@ -188,7 +213,12 @@ mod unix {
             return unknown();
         }
         let id = request_id.replace('-', "").to_ascii_lowercase();
-        let receipt = receipts_dir.join(format!("cover-{id}.ndjson"));
+        let prefix = if matches!(order, ManualOrder::AutoCover(_)) {
+            "auto"
+        } else {
+            "cover"
+        };
+        let receipt = receipts_dir.join(format!("{prefix}-{id}.ndjson"));
         match read_existing_receipt(&receipt, order) {
             Ok(None) => (),
             Ok(Some(reply)) => return reply,
@@ -309,6 +339,14 @@ mod unix {
 
     fn receipt_order(intent: &Value) -> Option<ManualOrder> {
         let amount = intent["quantity_base_nanos"].as_i64()?;
+        if intent["purpose"] == "automatic_testnet_exit" {
+            return (intent["request"]["direction"] == "buy"
+                && matches!(
+                    intent["auto_exit"]["kind"].as_str(),
+                    Some("gamma_scalp" | "recovery")
+                ))
+            .then_some(ManualOrder::AutoCover(amount));
+        }
         match intent["request"]["direction"].as_str()? {
             "buy" if amount == ManualOrder::Cover.amount() => Some(ManualOrder::Cover),
             "sell" if amount > 0 => Some(ManualOrder::Take(amount)),
@@ -323,7 +361,10 @@ mod unix {
         let order = receipt_order(intent)?;
         if intent["schema_version"] != 1
             || intent["status"] != "intent_recorded"
-            || intent["purpose"] != "operator_initiated_testnet_order_submission_test"
+            || !matches!(
+                intent["purpose"].as_str(),
+                Some("operator_initiated_testnet_order_submission_test" | "automatic_testnet_exit")
+            )
             || intent["venue"] != "thalex-testnet"
             || !order.allowed_at(before)
             || request["instrument_name"] != MARKET
@@ -335,7 +376,12 @@ mod unix {
             return None;
         }
         match results {
-            [record] if record["status"] == "not_sent" && record["reason"] == "stale_preflight" => {
+            [record]
+                if record["status"] == "not_sent"
+                    && (record["reason"] == "stale_preflight"
+                        || (matches!(order, ManualOrder::AutoCover(_))
+                            && record["reason"] == "auto_exit_guard_invalid")) =>
+            {
                 Some(ExecutionReply::new(
                     "not_sent",
                     "No order sent. The market or account data expired before submission.",
@@ -351,7 +397,9 @@ mod unix {
                 ))
             }
             [record, end] if record["status"] == "acknowledged" => {
-                reconciled_reply(order, before, &record["acknowledgement"], end)
+                let mut reply = reconciled_reply(order, before, &record["acknowledgement"], end)?;
+                reply.filled = end["filled_base_nanos"].as_i64()?;
+                Some(reply)
             }
             _ => None,
         }
@@ -422,6 +470,36 @@ mod unix {
         }
     }
 
+    pub(crate) fn unresolved_auto(directory: &Path) -> bool {
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(e) => return e.kind() != io::ErrorKind::NotFound,
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            if !entry.file_name().as_encoded_bytes().starts_with(b"auto-") {
+                continue;
+            }
+            let Some(rows) = read_content(&entry.path())
+                .ok()
+                .flatten()
+                .and_then(|text| records(&text))
+            else {
+                return true;
+            };
+            if rows
+                .first()
+                .is_none_or(|intent| intent["purpose"] != "automatic_testnet_exit")
+                || validated_reply(&rows).is_none()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn read_covers(directory: &Path) -> Option<super::Orders> {
         let meta = fs::symlink_metadata(directory).ok()?;
         if !meta.is_dir() || meta.mode() & 0o7777 != 0o700 {
@@ -437,7 +515,7 @@ mod unix {
             let name = entry.file_name();
             let Some(id) = name
                 .to_str()
-                .and_then(|s| s.strip_prefix("cover-"))
+                .and_then(|s| s.strip_prefix("cover-").or_else(|| s.strip_prefix("auto-")))
                 .and_then(|s| s.strip_suffix(".ndjson"))
             else {
                 continue;
@@ -489,7 +567,12 @@ mod unix {
             .map(|(id, fill)| {
                 let quantity = fill["amount_base_nanos"].as_i64()?;
                 let price = fill["price_quote_micros"].as_i64().filter(|v| *v > 0)?;
-                Some((id.clone(), (order.signed(quantity), price)))
+                let origin = if matches!(order, ManualOrder::AutoCover(_)) {
+                    super::FillAttribution::Bot
+                } else {
+                    super::FillAttribution::Manual
+                };
+                Some((id.clone(), (order.signed(quantity), price, origin)))
             })
             .collect()
     }
@@ -608,6 +691,46 @@ mod unix {
             rows[2]["fills"]["private-fill"]["price_quote_micros"] = json!(95_000_000_000_i64);
             rows[1]["acknowledgement"]["fills"] = rows[2]["fills"].clone();
             rows
+        }
+
+        #[test]
+        fn auto_receipt_recovery_locks_incomplete_orders_and_identifies_bot_fills() {
+            let tmp = TempDirectory::new();
+            let path = tmp
+                .0
+                .join(format!("auto-{}.ndjson", COMPACT_ID.to_ascii_lowercase()));
+            let mut rows = settled_cover();
+            rows[0]["purpose"] = json!("automatic_testnet_exit");
+            rows[0]["auto_exit"] = json!({"kind":"recovery"});
+            write_receipt(&path, &rows);
+            assert!(!unresolved_auto(&tmp.0));
+            let account = hedger_core::portfolio::AccountKey {
+                venue: "thalex-testnet".into(),
+                account: "private-account".into(),
+            };
+            let covers = crate::control_execution::DeskCovers::default();
+            covers.reload(&tmp.0);
+            assert_eq!(
+                covers.origin(
+                    &account,
+                    "private-fill:private-order:0",
+                    COVER_BASE_NANOS,
+                    95_000_000_000
+                ),
+                Some(hedger_core::hedge_ledger::FillAttribution::Bot)
+            );
+            let reply = execute_with(
+                &tmp.0,
+                COMPACT_ID,
+                ManualOrder::AutoCover(COVER_BASE_NANOS),
+                |_| panic!("duplicate insert"),
+            );
+            assert_eq!(reply.filled, COVER_BASE_NANOS);
+            write_receipt(
+                &tmp.0.join("auto-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.ndjson"),
+                &rows[..1],
+            );
+            assert!(unresolved_auto(&tmp.0));
         }
 
         #[test]

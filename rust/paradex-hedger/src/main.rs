@@ -6,6 +6,7 @@ mod advisor_api;
 mod advisor_context;
 mod advisor_provider;
 mod advisor_runtime;
+mod auto_exit;
 mod binance_alignment;
 mod binance_public;
 mod binance_rest;

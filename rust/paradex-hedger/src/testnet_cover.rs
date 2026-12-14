@@ -1,5 +1,6 @@
-//! One operator-initiated Thalex testnet market order with a durable receipt.
+//! One Thalex testnet order with a durable receipt.
 
+use crate::auto_exit::Guard;
 use crate::binance_public::parse_checked_json;
 use crate::control_commands::ManualOrder;
 use crate::thalex_account::{
@@ -34,6 +35,7 @@ use tokio_tungstenite::{
 
 const BASE_PLACES: i32 = 9;
 const QUOTE_PLACES: i32 = 6;
+const MAX_AUTO_COVER_BASE_NANOS: i64 = 10_000_000;
 const MAX_IMPACT_BPS: u32 = 22;
 const MAX_AGE: Duration = Duration::from_secs(3);
 const MAX_AGE_NS: u64 = 3_000_000_000;
@@ -55,6 +57,16 @@ pub(crate) enum Preflight {
     Long,
     #[error("The requested size exceeds the manual testnet order or total short limit.")]
     Limit,
+    #[error("Automatic testnet covers require a positive quantity of at most 0.01 BTC.")]
+    AutoSize,
+    #[error(
+        "An automatic testnet cover requires an existing BTC perpetual short of the requested size."
+    )]
+    AutoShort,
+    #[error(
+        "The automatic testnet exit authorization is missing, expired, or no longer matches preflight."
+    )]
+    AutoGuard,
     #[error("An active or conditional order can change the BTC perpetual position.")]
     Pending,
     #[error("The BTC perpetual instrument parameters are missing or invalid.")]
@@ -71,7 +83,7 @@ pub(crate) enum Preflight {
     Empty,
     #[error("The BTC perpetual order book is missing or malformed.")]
     Book,
-    #[error("Only {available} BTC of outright ask depth was available for the 0.01 BTC cover.")]
+    #[error("Only {available} BTC of outright ask depth was available for this cover.")]
     Depth { available: f64 },
     #[error(
         "Take requested {requested} BTC. Within {MAX_IMPACT_BPS} bp of the best bid, displayed depth was {available} BTC including implied size across {levels} levels. The first five contributed {first_five} BTC."
@@ -92,7 +104,7 @@ pub(crate) fn run(args: impl Iterator<Item = OsString>) -> crate::Result<()> {
     let (env_file, output) = parse_args(args)?;
     require_new_receipt(&output)?;
     let credentials = ThalexCredentials::load(Some(&env_file))?;
-    run_with_credentials(&credentials, &output, ManualOrder::Cover)
+    run_with_credentials(&credentials, &output, ManualOrder::Cover, None)
 }
 
 /// Reuses the dashboard's loaded identity so editing dotenv cannot switch accounts.
@@ -100,6 +112,7 @@ pub(crate) fn run_with_credentials(
     credentials: &ThalexCredentials,
     output: &Path,
     order: ManualOrder,
+    guard: Option<&Guard>,
 ) -> crate::Result<()> {
     require_new_receipt(output)?;
     tokio::runtime::Builder::new_current_thread()
@@ -107,7 +120,7 @@ pub(crate) fn run_with_credentials(
         .build()?
         .block_on(async {
             let (mut session, account) = Session::connect(credentials).await?;
-            submit_order(&mut session, &account, output, order).await
+            submit_order(&mut session, &account, output, order, guard).await
         })
 }
 
@@ -155,6 +168,12 @@ struct Observation {
     requested: Instant,
 }
 
+struct OrderSend<'a> {
+    deadline: Instant,
+    guard: Option<&'a Guard>,
+    started: bool,
+}
+
 impl Session<MaybeTlsStream<TcpStream>> {
     async fn connect(credentials: &ThalexCredentials) -> crate::Result<(Self, AccountKey)> {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -186,7 +205,7 @@ impl<S: WebSocketIo> Session<S> {
         &mut self,
         method: &'static str,
         params: Value,
-        send_deadline: Option<Instant>,
+        mut order_send: Option<&mut OrderSend<'_>>,
     ) -> Result<Observation, ThalexPrivateError> {
         if self.send_failed {
             return Err(ThalexPrivateError::Transport);
@@ -197,13 +216,24 @@ impl<S: WebSocketIo> Session<S> {
             Message::text(json!({"id": id, "method": method, "params": params}).to_string());
         let requested = Instant::now();
         let deadline = requested + RPC_TIMEOUT;
-        let send_deadline = send_deadline.unwrap_or(deadline).min(deadline);
+        let send_deadline = order_send
+            .as_ref()
+            .map_or(deadline, |order| deadline.min(order.deadline));
         let sent = timeout_at(send_deadline, async {
             let mut send = std::pin::pin!(self.socket.send(request));
             poll_fn(|context| {
                 // The timeout polls its inner future before checking its timer.
-                if Instant::now() >= send_deadline {
+                if order_send
+                    .as_ref()
+                    .and_then(|order| order.guard)
+                    .is_some_and(|guard| !guard.valid())
+                    || Instant::now() >= send_deadline
+                {
                     return Poll::Ready(Err(ThalexPrivateError::Timeout(method)));
+                }
+                if let Some(order) = order_send.as_deref_mut() {
+                    // An interrupted send may have put some or all of the frame on the wire.
+                    order.started = true;
                 }
                 send.as_mut()
                     .poll(context)
@@ -406,7 +436,7 @@ fn worst_swept_price(
     }
     let available = (order.amount() - remaining) as f64 / 1e9;
     Err(match order {
-        ManualOrder::Cover => Preflight::Depth { available },
+        ManualOrder::Cover | ManualOrder::AutoCover(_) => Preflight::Depth { available },
         ManualOrder::Take(_) => Preflight::BidDepth {
             requested: order.btc(),
             available,
@@ -468,12 +498,26 @@ async fn submit_order(
     account: &AccountKey,
     path: &Path,
     order: ManualOrder,
+    guard: Option<&Guard>,
 ) -> crate::Result<()> {
+    if matches!(order, ManualOrder::AutoCover(_)) != guard.is_some()
+        || guard.is_some_and(|guard| !guard.valid())
+    {
+        return Err(Preflight::AutoGuard.into());
+    }
+    if let ManualOrder::AutoCover(amount) = order
+        && !(1..=MAX_AUTO_COVER_BASE_NANOS).contains(&amount)
+    {
+        return Err(Preflight::AutoSize.into());
+    }
     let before = session.read(BREAKDOWN, json!({})).await?;
     let before_position = position(&before.rpc.value, account)?;
     match order {
         ManualOrder::Cover if before_position > -order.amount() => {
             return Err(Preflight::Short.into());
+        }
+        ManualOrder::AutoCover(amount) if before_position > -amount => {
+            return Err(Preflight::AutoShort.into());
         }
         ManualOrder::Take(_) if before_position > 0 => return Err(Preflight::Long.into()),
         ManualOrder::Take(_) if !order.allowed_at(before_position) => {
@@ -510,18 +554,21 @@ async fn submit_order(
         _ => Preflight::Book,
     })?;
     let (ladder, best, action) = match order {
-        ManualOrder::Cover => (&book.asks, book.best_ask_quote_micros, "cover"),
+        ManualOrder::Cover | ManualOrder::AutoCover(_) => {
+            (&book.asks, book.best_ask_quote_micros, "cover")
+        }
         ManualOrder::Take(_) => (&bids, book.best_bid_quote_micros, "take"),
     };
     let worst = worst_swept_price(ladder, best, order)?;
+    if guard.is_some_and(|guard| !guard.check(account, before_position, order.amount(), worst)) {
+        return Err(Preflight::AutoGuard.into());
+    }
 
     let client_order_id = new_client_order_id()?;
     let label = format!("hedger-testnet-{action}-{client_order_id:014x}");
     let request = order_params(client_order_id, &label, order);
     let intent_time = wall_ns()?;
-    let mut receipt = publish_intent(
-        path,
-        &json!({
+    let mut intent = json!({
             "schema_version": 1,
             "status": "intent_recorded",
             "purpose": "operator_initiated_testnet_order_submission_test",
@@ -540,11 +587,17 @@ async fn submit_order(
             "execution_price_protection": "venue_market_collar",
             "profit_and_portfolio_margin_assessed": false,
             "missing_outcome": "submission_unknown",
-        }),
-    )?;
+    });
+    if let Some(guard) = guard {
+        intent["purpose"] = json!("automatic_testnet_exit");
+        intent["auto_exit"] = guard.metadata();
+    }
+    let mut receipt = publish_intent(path, &intent)?;
 
     let now = Instant::now();
-    let book_age = wall_ns()?.checked_sub(book.source_wall_ns);
+    let book_age = wall_ns()
+        .ok()
+        .and_then(|time| time.checked_sub(book.source_wall_ns));
     let book_budget = book_age
         .and_then(|age| MAX_AGE_NS.checked_sub(age))
         .map(Duration::from_nanos)
@@ -553,15 +606,16 @@ async fn submit_order(
         .min(conditional.requested + MAX_AGE)
         .min(pending.requested + MAX_AGE)
         .min(before.requested + MAX_AGE);
-    if send_deadline <= now {
-        append_receipt(
-            &mut receipt,
-            &json!({"status": "not_sent", "reason": "stale_preflight"}),
-        )?;
-        return Err("testnet order evidence expired before submission".into());
-    }
+    let send_deadline = guard.map_or(send_deadline, |guard| {
+        send_deadline.min(now + guard.remaining())
+    });
+    let mut send = OrderSend {
+        deadline: send_deadline,
+        guard,
+        started: false,
+    };
 
-    let response = session.call(INSERT, request, Some(send_deadline)).await;
+    let response = session.call(INSERT, request, Some(&mut send)).await;
     let acknowledgement = match response {
         Ok(observed) => match parse_ack(
             &observed.rpc.value,
@@ -585,6 +639,23 @@ async fn submit_order(
                 .await;
             }
         },
+        Err(_) if !send.started => {
+            let invalid_guard = guard.is_some_and(|guard| !guard.valid());
+            let reason = if invalid_guard {
+                "auto_exit_guard_invalid"
+            } else {
+                "stale_preflight"
+            };
+            append_receipt(
+                &mut receipt,
+                &json!({"status": "not_sent", "reason": reason}),
+            )?;
+            return if invalid_guard {
+                Err(Preflight::AutoGuard.into())
+            } else {
+                Err("testnet order evidence expired before submission".into())
+            };
+        }
         Err(error @ ThalexPrivateError::Rejected(_, _)) => {
             append_receipt(
                 &mut receipt,
@@ -1078,8 +1149,21 @@ mod tests {
         } else {
             ManualOrder::Cover
         };
-        let direction = if sell { "sell" } else { "buy" };
-        let amount = if sell { 0.015 } else { 0.01 };
+        run_mock_order(scenario, receipt, instruction, None).await
+    }
+
+    async fn run_mock_order(
+        scenario: Scenario,
+        receipt: &TempReceipt,
+        instruction: ManualOrder,
+        guard: Option<&Guard>,
+    ) -> (crate::Result<()>, Vec<String>) {
+        let (direction, amount) = match instruction {
+            ManualOrder::Cover => ("buy", 0.01),
+            ManualOrder::AutoCover(amount) => ("buy", amount as f64 / 1e9),
+            ManualOrder::Take(amount) => ("sell", amount as f64 / 1e9),
+        };
+        let sell = direction == "sell";
         let (stream, server) = duplex(64 * 1024);
         let path = receipt.0.clone();
         let venue = tokio::spawn(async move {
@@ -1270,8 +1354,8 @@ mod tests {
             venue: "thalex-testnet".to_owned(),
             account: "A123".to_owned(),
         };
-        let outcome = submit_order(&mut session, &account, &receipt.0, instruction).await;
-        let _ = session.socket.close(None).await;
+        let outcome = submit_order(&mut session, &account, &receipt.0, instruction, guard).await;
+        drop(session);
         (outcome, venue.await.unwrap())
     }
 
@@ -1291,10 +1375,15 @@ mod tests {
         let mut received = [0; 512];
         {
             let deadline = Instant::now() + Duration::from_millis(100);
+            let mut send = OrderSend {
+                deadline,
+                guard: None,
+                started: false,
+            };
             let mut insert = std::pin::pin!(session.call(
                 INSERT,
                 order_params(1, "cover", ManualOrder::Cover),
-                Some(deadline)
+                Some(&mut send),
             ));
             assert!(futures_util::poll!(&mut insert).is_pending());
             tokio::time::sleep_until(deadline).await;
@@ -1314,6 +1403,123 @@ mod tests {
         ));
         let late_write = futures_util::poll!(std::pin::pin!(server.read(&mut received)));
         assert!(matches!(late_write, Poll::Pending), "{late_write:?}");
+    }
+
+    #[tokio::test]
+    async fn armed_recovery_reaches_mock_market_once_and_records_actual_partial_fill() {
+        let mut auto = crate::auto_exit::Session::default();
+        assert!(auto.arm());
+        let (key, mut view) = crate::auto_exit::fixture_view();
+        view["hedge"]["inventory"] = json!(-0.01);
+        let shadow = &mut view["hedge"]["shadow_exit"];
+        shadow["proposal"]["kind"] = json!("recovery");
+        shadow["proposal"]["quantity"] = json!(0.01);
+        shadow["clip"]["quantity"] = json!(0.01);
+        shadow["clip"]["average_price"] = json!(100.22);
+        let source: crate::auto_exit::Source =
+            std::sync::Arc::new(move || Some((key.clone(), view.clone())));
+        let guard = auto.consider(source.clone(), source().unwrap()).unwrap();
+        let receipt = TempReceipt::new();
+        let (outcome, methods) =
+            run_mock_order(Scenario::PartialFill, &receipt, guard.order(), Some(&guard)).await;
+        outcome.unwrap();
+        assert_eq!(methods.iter().filter(|method| *method == INSERT).count(), 1);
+        let records = receipt.read();
+        assert_eq!(records[0]["auto_exit"]["kind"], "recovery");
+        assert_eq!(records[2]["filled_base_nanos"], 6_000_000);
+        assert_eq!(records[2]["after_position_base_nanos"], -4_000_000);
+        assert!(auto.consider(source.clone(), source().unwrap()).is_none());
+    }
+
+    #[tokio::test]
+    async fn automatic_cover_submits_once_with_a_guarded_intent() {
+        let receipt = TempReceipt::new();
+        let guard = Guard::fixture(-10_000_000, 8_000_000, 100_220_000);
+        let order = ManualOrder::AutoCover(8_000_000);
+        let (outcome, methods) =
+            run_mock_order(Scenario::PartialFill, &receipt, order, Some(&guard)).await;
+        outcome.unwrap();
+        assert_eq!(methods.iter().filter(|method| *method == INSERT).count(), 1);
+        let records = receipt.read();
+        let intent = &records[0];
+        assert_eq!(intent["purpose"], "automatic_testnet_exit");
+        assert_eq!(intent["auto_exit"], guard.metadata());
+        assert_eq!(intent["quantity_base_nanos"], 8_000_000);
+        assert_eq!(intent["book_worst_swept_ask_quote_micros"], 100_220_000);
+        assert!(
+            intent["request"]["label"]
+                .as_str()
+                .is_some_and(|label| label.starts_with("hedger-testnet-cover-"))
+        );
+        assert_eq!(records.last().unwrap()["status"], "reconciled");
+    }
+
+    #[tokio::test]
+    async fn automatic_cover_rejects_changed_price_or_position_before_intent() {
+        let order = ManualOrder::AutoCover(8_000_000);
+        for guard in [
+            Guard::fixture(-10_000_000, 8_000_000, 100_210_000),
+            Guard::fixture(-11_000_000, 8_000_000, 100_220_000),
+        ] {
+            let receipt = TempReceipt::new();
+            let (outcome, methods) =
+                run_mock_order(Scenario::PartialFill, &receipt, order, Some(&guard)).await;
+            let error = outcome.unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<Preflight>(),
+                Some(Preflight::AutoGuard)
+            ));
+            assert_eq!(methods.last().map(String::as_str), Some(SUBSCRIBE));
+            assert!(methods.iter().all(|method| method != INSERT));
+            assert!(!receipt.0.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_cover_requires_authorization_and_a_bounded_quantity() {
+        let guard = Guard::fixture(-12_000_000, 11_000_000, 100_220_000);
+        for (order, guard) in [
+            (ManualOrder::AutoCover(10_000_000), None),
+            (ManualOrder::AutoCover(11_000_000), Some(&guard)),
+            (ManualOrder::Cover, Some(&guard)),
+        ] {
+            let receipt = TempReceipt::new();
+            let (outcome, methods) =
+                run_mock_order(Scenario::PartialFill, &receipt, order, guard).await;
+            assert!(outcome.is_err());
+            assert!(methods.is_empty());
+            assert!(!receipt.0.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn disarmed_automatic_cover_cannot_poll_the_socket_send() {
+        let (stream, mut server) = duplex(512);
+        let socket = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+        let mut session = Session {
+            socket,
+            next_id: 1,
+            origin: Instant::now(),
+            send_failed: false,
+        };
+        let guard = Guard::fixture(-10_000_000, 8_000_000, 100_220_000);
+        let mut send = OrderSend {
+            deadline: Instant::now() + Duration::from_secs(1),
+            guard: Some(&guard),
+            started: false,
+        };
+        let request = order_params(1, "cover", ManualOrder::AutoCover(8_000_000));
+        {
+            let mut insert = std::pin::pin!(session.call(INSERT, request, Some(&mut send)));
+            guard.cancel();
+            assert!(matches!(
+                futures_util::poll!(&mut insert),
+                Poll::Ready(Err(_))
+            ));
+        }
+        assert!(!send.started);
+        let mut received = [0; 512];
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut received))).is_pending());
     }
 
     #[test]

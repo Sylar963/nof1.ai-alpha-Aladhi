@@ -17,10 +17,11 @@ pub(crate) const SUPPORTED_PHRASES: &[&str] = &[
     "buy back .01 btc",
 ];
 
-/// Manual BTC perpetual orders only. Quantities are integer billionths of BTC.
+/// BTC perpetual orders. AutoCover is never parsed from a browser quantity. Quantities are integer billionths of BTC.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ManualOrder {
     Cover,
+    AutoCover(i64),
     Take(i64),
 }
 
@@ -28,12 +29,13 @@ impl ManualOrder {
     pub(crate) fn amount(self) -> i64 {
         match self {
             Self::Cover => 10_000_000,
-            Self::Take(n) => n,
+            Self::Take(n) | Self::AutoCover(n) => n,
         }
     }
     pub(crate) fn allowed_at(self, before: i64) -> bool {
         match self {
             Self::Cover => before <= -self.amount(),
+            Self::AutoCover(n) => (1..=Self::Cover.amount()).contains(&n) && before <= -n,
             Self::Take(n) => {
                 (1..=100_000_000).contains(&n)
                     && before <= 0
@@ -45,12 +47,12 @@ impl ManualOrder {
     }
     pub(crate) fn direction(self) -> &'static str {
         match self {
-            Self::Cover => "buy",
+            Self::Cover | Self::AutoCover(_) => "buy",
             Self::Take(_) => "sell",
         }
     }
     pub(crate) fn reduce_only(self) -> bool {
-        self == Self::Cover
+        matches!(self, Self::Cover | Self::AutoCover(_))
     }
     pub(crate) fn signed(self, quantity: i64) -> i64 {
         if self.reduce_only() {
@@ -90,6 +92,7 @@ pub(crate) enum ControlCommand {
     Trades,
     Hedge,
     Order(ManualOrder),
+    AutoExits(bool),
 }
 
 impl ControlCommand {
@@ -111,6 +114,8 @@ impl ControlCommand {
             .join(" ")
             .to_ascii_lowercase();
         match phrase.as_str() {
+            "auto exits on" => Ok(Self::AutoExits(true)),
+            "auto exits off" => Ok(Self::AutoExits(false)),
             "help" => Ok(Self::Help),
             "status" => Ok(Self::Status),
             "show portfolio" | "show positions" => Ok(Self::Portfolio),
@@ -137,6 +142,9 @@ impl ControlCommand {
             Self::Greeks => "Portfolio Greeks",
             Self::Trades => "Recent activity",
             Self::Hedge => "Current hedge and P&L",
+            Self::AutoExits(true) => "Arm testnet auto exits",
+            Self::AutoExits(false) => "Stop testnet auto exits",
+            Self::Order(ManualOrder::AutoCover(_)) => "Automatic testnet buyback",
             Self::Order(ManualOrder::Cover) => "Cover 0.01 BTC on Thalex testnet",
             Self::Order(ManualOrder::Take(_)) => "Short BTC on Thalex testnet",
         }
@@ -150,7 +158,7 @@ impl ControlCommand {
             Self::Greeks => Some("greeks-title"),
             Self::Trades => Some("activity-title"),
             Self::Hedge => Some("hedge-title"),
-            Self::Help | Self::Order(_) => None,
+            Self::Help | Self::AutoExits(_) | Self::Order(_) => None,
         }
     }
 

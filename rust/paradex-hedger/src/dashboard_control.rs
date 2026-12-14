@@ -1,4 +1,4 @@
-//! Operator commands; only explicit manual testnet orders can execute.
+//! Manual commands and recorder-driven testnet exits share one submission lock.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -15,12 +15,13 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::auto_exit::{Guard, Session, Source};
 use crate::control_commands::{ControlCommand, ManualOrder, SUPPORTED_PHRASES};
 use crate::control_execution::{self, ExecutionReply};
 use crate::thalex_account::ThalexCredentials;
 
 const MAX_COMMANDS: usize = 128;
-type Runner = dyn Fn(&Path, &str, ManualOrder) -> ExecutionReply + Send + Sync;
+type Runner = dyn Fn(&Path, &str, ManualOrder, Option<&Guard>) -> ExecutionReply + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) struct Controls(Arc<Inner>);
@@ -39,6 +40,8 @@ struct Jobs {
     entries: BTreeMap<String, Job>,
     active: bool,
     uncertain: bool,
+    shutdown: bool,
+    auto: Session,
 }
 
 struct Job {
@@ -88,15 +91,22 @@ impl Controls {
         SystemRandom::new()
             .fill(&mut bytes)
             .map_err(|_| "Could not initialize dashboard controls")?;
+        let uncertain = credentials.is_some() && control_execution::unresolved_auto(&receipts_dir);
         Ok(Self(Arc::new(Inner {
             enabled: credentials.is_some(),
             covers: control_execution::DeskCovers::default(),
             receipts_dir,
             token: URL_SAFE_NO_PAD.encode(bytes),
-            jobs: Mutex::new(Jobs::default()),
-            runner: Arc::new(move |directory, id, order| match &credentials {
-                Some(credentials) => control_execution::execute(credentials, directory, id, order),
+            jobs: Mutex::new(Jobs {
+                uncertain,
+                ..Jobs::default()
+            }),
+            runner: Arc::new(move |directory, id, order, guard| match &credentials {
+                Some(credentials) => {
+                    control_execution::execute(credentials, directory, id, order, guard)
+                }
                 None => ExecutionReply {
+                    filled: 0,
                     status: "not_sent".into(),
                     message: "Testnet orders unavailable.".into(),
                 },
@@ -113,12 +123,14 @@ impl Controls {
     }
 
     pub(crate) fn view(&self) -> Value {
+        let locked = self.0.jobs.lock();
         let reason = if !self.enabled() {
             Some(
                 "Orders unavailable: start with a valid Thalex testnet environment file; demo cannot trade.",
             )
         } else {
-            match self.0.jobs.lock() {
+            match &locked {
+                Ok(jobs) if jobs.shutdown => Some("Recorder stopping."),
                 Ok(jobs) if jobs.uncertain => Some(
                     "Earlier order outcome unknown. Check Thalex testnet before restarting controls.",
                 ),
@@ -127,7 +139,12 @@ impl Controls {
                 }
                 Ok(jobs)
                     if jobs.entries.len() >= MAX_COMMANDS
-                        && jobs.entries.values().all(|job| job.command.is_order()) =>
+                        && jobs.entries.values().all(|job| {
+                            matches!(
+                                job.command,
+                                ControlCommand::Order(_) | ControlCommand::AutoExits(true)
+                            )
+                        }) =>
                 {
                     Some(
                         "Order command history is full. Restart the dashboard before requesting another order.",
@@ -137,7 +154,11 @@ impl Controls {
                 Err(_) => Some("Command state unavailable."),
             }
         };
-        json!({"token": self.0.token, "cover_available": reason.is_none(), "reason": reason})
+        let auto = locked.map_or_else(
+            |_| Session::default().view(false),
+            |jobs| jobs.auto.view(reason.is_none()),
+        );
+        json!({"auto_exits":auto,"token": self.0.token, "cover_available": reason.is_none(), "reason": reason})
     }
 
     pub(crate) fn authorized(&self, headers: &HeaderMap) -> bool {
@@ -194,11 +215,16 @@ impl Controls {
             let removable = jobs
                 .entries
                 .iter()
-                .find(|(_, job)| !job.command.is_order())
+                .find(|(_, job)| {
+                    !matches!(
+                        job.command,
+                        ControlCommand::Order(_) | ControlCommand::AutoExits(true)
+                    )
+                })
                 .map(|(id, _)| id.clone());
             if let Some(id) = removable {
                 jobs.entries.remove(&id);
-            } else if !command.is_order() {
+            } else if !command.is_order() && command != ControlCommand::AutoExits(true) {
                 // Reads cannot submit orders and remain usable when every reserved
                 // history slot belongs to an earlier cover. Never evict those IDs.
                 retain = false;
@@ -217,8 +243,26 @@ impl Controls {
         }
         let mut reply = Reply::new(&id, Some(command), "done", command.label());
         let mut execute = None;
-        if let ControlCommand::Order(order) = command {
-            if !self.enabled() {
+        if let ControlCommand::AutoExits(arm) = command {
+            if !arm {
+                jobs.auto.stop();
+                reply.message = "Auto exits off. Orders already submitted still reconcile.".into();
+            } else if !self.enabled()
+                || jobs.shutdown
+                || jobs.uncertain
+                || jobs.active
+                || !jobs.auto.arm()
+            {
+                reply.status = "not_sent".into();
+                reply.message =
+                    "Cannot arm while testnet controls are unavailable, busy or uncertain.".into();
+            } else {
+                reply.message =
+                    "Auto exits armed for new profitable testnet Scalp and Recovery signals."
+                        .into();
+            }
+        } else if let ControlCommand::Order(order) = command {
+            if !self.enabled() || jobs.shutdown {
                 reply.status = "not_sent".into();
                 reply.message = "No order sent. Trading is unavailable in demo or without a valid testnet environment file.".into();
             } else if jobs.uncertain {
@@ -230,13 +274,13 @@ impl Controls {
             } else {
                 jobs.active = true;
                 reply.status = "queued".into();
-                reply.message = match order {ManualOrder::Cover=>"Cover queued: buy back up to 0.01 BTC of the existing Thalex testnet short, reduce-only market order. No automatic retry.".into(),
+                reply.message = match order {ManualOrder::AutoCover(_)=>unreachable!("not a browser command"),ManualOrder::Cover=>"Cover queued: buy back up to 0.01 BTC of the existing Thalex testnet short, reduce-only market order. No automatic retry.".into(),
                 ManualOrder::Take(_) => format!("Take queued. Sell {} BTC at market on Thalex testnet to open or add to the short. No automatic retry.",order.btc())};
                 execute = Some(order);
             }
         } else if command == ControlCommand::Help {
             reply.message = format!(
-                "Commands: {}. Take sells the specified BTC amount to open or add to a testnet short. Cover buys back 0.01 BTC reduce-only. Automatic trading stays off.",
+                "Commands: {}. Take sells the specified BTC amount to open or add to a testnet short. Cover buys back 0.01 BTC reduce-only. Use auto exits on or auto exits off to control testnet profit taking.",
                 SUPPORTED_PHRASES.join(", ")
             );
         }
@@ -253,7 +297,7 @@ impl Controls {
         if let Some(order) = execute {
             let controls = self.clone();
             tokio::spawn(async move {
-                controls.execute(key, order).await;
+                controls.execute(key, order, None).await;
             });
             (StatusCode::ACCEPTED, Json(reply)).into_response()
         } else {
@@ -261,11 +305,45 @@ impl Controls {
         }
     }
 
-    async fn execute(self, id: String, order: ManualOrder) {
+    pub(crate) fn shutdown(&self) {
+        if let Ok(mut jobs) = self.0.jobs.lock() {
+            jobs.shutdown = true;
+            jobs.auto.stop();
+        }
+    }
+
+    // Only called after the recorder durably publishes a new observation.
+    pub(crate) fn on_proposal(&self, source: Source, runtime: &tokio::runtime::Handle) {
+        // Never lock the dashboard store while the command mutex is held.
+        let Some(observation) = source() else {
+            return;
+        };
+        let Ok(mut jobs) = self.0.jobs.lock() else {
+            return;
+        };
+        if !self.enabled() || jobs.shutdown || jobs.active || jobs.uncertain {
+            return;
+        }
+        let Some(guard) = jobs.auto.consider(source, observation) else {
+            return;
+        };
+        jobs.active = true;
+        let controls = self.clone();
+        runtime.spawn(controls.execute(guard.request_id(), guard.order(), Some(guard)));
+    }
+
+    async fn execute(self, id: String, order: ManualOrder, guard: Option<Guard>) {
         let controls = self.clone();
         let request_id = id.clone();
+        let guard = guard.map(Arc::new);
+        let worker_guard = guard.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let result = (controls.0.runner)(&controls.0.receipts_dir, &request_id, order);
+            let result = (controls.0.runner)(
+                &controls.0.receipts_dir,
+                &request_id,
+                order,
+                worker_guard.as_deref(),
+            );
             if result.status == "reconciled" {
                 controls.0.covers.reload(&controls.0.receipts_dir);
             }
@@ -273,6 +351,7 @@ impl Controls {
         })
         .await
         .unwrap_or_else(|_| ExecutionReply {
+            filled: 0,
             status: "unknown".into(),
             message: "Order outcome unknown. Check Thalex testnet before placing another order."
                 .into(),
@@ -280,7 +359,12 @@ impl Controls {
         if let Ok(mut jobs) = self.0.jobs.lock() {
             jobs.active = false;
             jobs.uncertain |= result.status == "unknown";
-            if let Some(job) = jobs.entries.get_mut(&id) {
+            if jobs.uncertain {
+                jobs.auto.stop();
+            }
+            if let Some(guard) = guard {
+                jobs.auto.finish(&guard, &result);
+            } else if let Some(job) = jobs.entries.get_mut(&id) {
                 job.reply.status = result.status;
                 job.reply.message = result.message;
             }
@@ -363,6 +447,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn armed_recorder_submits_one_reduction_and_counts_only_the_reconciled_partial_fill() {
+        let mut controls = Controls::new(None, PathBuf::from("unused")).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let inner = Arc::get_mut(&mut controls.0).unwrap();
+        inner.enabled = true;
+        inner.runner = Arc::new(move |_, id, order, guard| {
+            let guard = guard.unwrap();
+            assert!(guard.valid());
+            assert_eq!(guard.request_id(), id);
+            assert_eq!(order, ManualOrder::AutoCover(6_800_000));
+            count.fetch_add(1, Ordering::SeqCst);
+            ExecutionReply {
+                status: "reconciled".into(),
+                message: "Partial".into(),
+                filled: 3_400_000,
+            }
+        });
+        let runtime = tokio::runtime::Handle::current();
+        controls.on_proposal(
+            Arc::new(|| Some(crate::auto_exit::fixture_view())),
+            &runtime,
+        );
+        assert_eq!(controls.view()["auto_exits"]["attempts"], 0);
+        assert_eq!(
+            value(controls.submit(request("auto exits on", ID))).await["status"],
+            "done"
+        );
+        let observation = crate::auto_exit::fixture_view();
+        let source: Source = Arc::new(move || Some(observation.clone()));
+        controls.on_proposal(source.clone(), &runtime);
+        assert_eq!(
+            value(controls.submit(request("take 0.01", OTHER))).await["status"],
+            "not_sent"
+        );
+        for _ in 0..100 {
+            if controls.view()["cover_available"] == true {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        controls.on_proposal(source, &runtime);
+        let state = controls.view();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(state["auto_exits"]["attempts"], 1);
+        assert_eq!(state["auto_exits"]["filled_btc"], 0.0034);
+        assert_eq!(state["auto_exits"]["estimated_pnl_usd"], 0.6);
+        controls.submit(request(
+            "auto exits off",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ));
+        controls.submit(request("auto exits on", ID));
+        assert_eq!(controls.view()["auto_exits"]["armed"], false);
+    }
+
+    #[tokio::test]
+    async fn kill_switch_remains_available_while_busy_and_uncertain() {
+        let mut controls = Controls::new(None, PathBuf::from("unused")).unwrap();
+        assert_eq!(
+            value(controls.submit(request("auto exits on", OTHER))).await["status"],
+            "not_sent"
+        );
+        Arc::get_mut(&mut controls.0).unwrap().enabled = true;
+        controls.submit(request("auto exits on", ID));
+        assert_eq!(controls.view()["auto_exits"]["armed"], true);
+        controls.0.jobs.lock().unwrap().active = true;
+        controls.submit(request(
+            "auto exits off",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ));
+        assert_eq!(controls.view()["auto_exits"]["armed"], false);
+        controls.0.jobs.lock().unwrap().active = false;
+        controls.0.jobs.lock().unwrap().uncertain = true;
+        assert_eq!(
+            value(controls.submit(request("auto exits on", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")))
+                .await["status"],
+            "not_sent"
+        );
+    }
+
+    #[tokio::test]
     async fn demo_can_navigate_but_cannot_trade() {
         let controls = Controls::new(None, PathBuf::from("unused")).unwrap();
         assert_eq!(
@@ -387,10 +552,11 @@ mod tests {
         let count = calls.clone();
         let inner = Arc::get_mut(&mut controls.0).unwrap();
         inner.enabled = true;
-        inner.runner = Arc::new(move |_, _, order| {
+        inner.runner = Arc::new(move |_, _, order, _| {
             assert_eq!(order, ManualOrder::Take(15_000_000));
             count.fetch_add(1, Ordering::SeqCst);
             ExecutionReply {
+                filled: 0,
                 status: "reconciled".into(),
                 message: "Mock sell".into(),
             }
@@ -424,9 +590,10 @@ mod tests {
         let calls = count.clone();
         let mut controls = Controls::new(None, PathBuf::from("unused")).unwrap();
         Arc::get_mut(&mut controls.0).unwrap().enabled = true;
-        Arc::get_mut(&mut controls.0).unwrap().runner = Arc::new(move |_, _, _| {
+        Arc::get_mut(&mut controls.0).unwrap().runner = Arc::new(move |_, _, _, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             ExecutionReply {
+                filled: 0,
                 status: "reconciled".into(),
                 message: "Mock fill".into(),
             }
@@ -466,7 +633,8 @@ mod tests {
     async fn unknown_outcome_blocks_further_orders_and_lookup_never_executes() {
         let mut controls = Controls::new(None, PathBuf::from("unused")).unwrap();
         Arc::get_mut(&mut controls.0).unwrap().enabled = true;
-        Arc::get_mut(&mut controls.0).unwrap().runner = Arc::new(|_, _, _| ExecutionReply {
+        Arc::get_mut(&mut controls.0).unwrap().runner = Arc::new(|_, _, _, _| ExecutionReply {
+            filled: 0,
             status: "unknown".into(),
             message: "Unknown".into(),
         });

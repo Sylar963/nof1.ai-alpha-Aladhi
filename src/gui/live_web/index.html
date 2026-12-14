@@ -160,7 +160,7 @@
           <button id="decision-last">Latest</button>
           <span id="decision-detail"></span>
           <details class="shadow-rules"><summary>Trigger rules</summary>
-            <p>Hover or tap a tick for its recorded price. Use ◀ ▶ for overlapping ticks. Shadow simulates exits only. A new fill and fresh evidence are required before another proposal.</p>
+            <p>Hover or tap a tick for its recorded price. Use ◀ ▶ for overlapping ticks. Live Cover and Scalp signals may trigger testnet orders when Auto exits is armed. A new fill and fresh evidence are required before another proposal.</p>
             <p><b>Cover</b> · After a loss, net marked hedge P&amp;L crosses from below to at least the size of its worst loss on a newer book. Buying back 0.01 BTC must earn money after fees. No speed filter.</p>
             <p><b>Scalp and Defense</b> · Positive gamma, fresh delta and Binance perp price at or up to 4 bp above ORH, ORL or a target (1–4). Speed Z uses the developing 6m return regardless of chart interval. Confirmation uses 1m candles after the fill.</p>
             <p><b>Scalp</b> · Before recovery, 6m return negative and Z ≤ −1.5. Previous close above the level, current low touches or breaks it, price reclaims it. Buy back up to 0.01 BTC, capped at the remaining short. The size must meet venue rules and earn a profit after fees.</p>
@@ -174,7 +174,7 @@
         <details class="chart-help"><summary>Chart guide &amp; data sources</summary>
           <p>Drag to pan, scroll to zoom, double-click to follow the latest candle. All market times use Tijuana. OR uses 15 one-minute bars from 20:00. Targets start 0.33% from midpoint and step outward by 2 ranges. Use Fit levels to include distant targets. Spot OR switches the range and targets to Binance spot.</p>
           <p>2D OR uses completed six-minute closes from the previous and current Tijuana sessions. High is the highest upside target price reached. Projected applies the highest number reached to today's range. A live trade within 4 bps on either side lights up its level. Both levels turn amber together when their zones overlap at the current price. This alert is for manual review.</p>
-          <p>Shadow replays recorded observations under the current rules. The trigger uses marked hedge P&amp;L. The Recovery price line models a full exit. Hover or tap a mark, or step through overlapping decisions using the arrows. Cover means loss recovery. Scalp marks a profitable buyback on a fast reclaim. Defense marks a simulated half-cover at a loss after a bullish break. Review flags a manual re-short setup after a reduction. Hold means the advisor is waiting. Blocked means a check failed. These marks never submit orders.</p>
+          <p>Shadow replays recorded observations under the current rules. The trigger uses marked hedge P&amp;L. The Recovery price line models a full exit. Hover or tap a mark, or step through overlapping decisions using the arrows. Cover means loss recovery. Scalp marks a profitable buyback on a fast reclaim. Defense marks a simulated half-cover at a loss after a bullish break. Review flags a manual re-short setup after a reduction. Hold means the advisor is waiting. Blocked means a check failed. Historical marks never submit orders.</p>
           <p>Binance BTCUSDT candles use the perpetual market when available. Basis is the perpetual premium to spot in bps. Thalex overlays use USD without an FX conversion. Thalex perp markers start with B for buy or S for sell. M means manual, A means automated, and ? means unconfirmed. Hover or tap for time, quantity, execution price and fee. The dot marks the actual execution. The archive covers up to 2,048 fills in 48 hours within the available candles. Only recorded observations appear.</p>
           <p>Net BE and Recovery estimate the highest Thalex best ask for buying back the entire short. Net BE targets zero hedge P&amp;L. Recovery targets a profit equal to the worst observed net loss since the short opened. Both include realized trades, actual fees, attributed funding, observed depth and an estimated exit fee. The model moves the ask ladder together and holds the fee index fixed. These levels exclude options and do not trigger orders.</p>
           <p>Dashed lines show current estimates. Step lines show recorded estimates. Hover for historical values. Use Fit levels for prices outside the Binance range. Missing estimates stay blank until the short, fees, funding and full depth can be verified.</p>
@@ -200,7 +200,7 @@
         <span id="cover-availability" class="badge" data-tone="neutral">Orders unavailable</span>
       </div>
       <div class="command-body">
-        <p id="command-scope" class="command-note">Thalex testnet. Take sells BTC at market to open or add to a short. Cover buys back 0.01 BTC reduce-only. Automatic orders are off.</p>
+        <p id="command-scope" class="command-note">Thalex testnet. Take sells BTC at market to open or add to a short. Cover buys back 0.01 BTC reduce-only. Check Auto exits for the current arming state.</p>
         <div class="composer-tools">
           <div class="desk-mode-toggle" role="group" aria-label="Input mode">
             <button id="desk-mode-commands" type="button" aria-pressed="true">Commands</button>
@@ -478,7 +478,21 @@
               <span id="hedge-state" class="badge" data-tone="neutral">Unavailable</span>
             </div>
           </div>
-          <p id="hedge-scope" class="panel-message hedge-scope">Observed P&amp;L excludes funding and exit costs. No automatic exits armed.</p>
+          <p id="hedge-scope" class="panel-message hedge-scope">Observed P&amp;L excludes funding and exit costs. Auto exits apply only to Thalex testnet.</p>
+          <section class="auto-exits" aria-labelledby="auto-exits-title">
+            <div class="panel-heading"><h3 id="auto-exits-title">Thalex testnet auto exits</h3><span id="auto-exits-status" class="badge" data-tone="neutral" role="status">Off</span></div>
+            <p id="auto-exits-note" class="panel-message">Off by default. Arms profitable GammaScalp and Recovery buybacks only, up to 0.01 BTC reduce-only. Defense and entries stay manual.</p>
+            <div class="auto-exits-controls">
+              <button id="auto-exits-arm" type="button" disabled>Arm auto exits</button>
+              <button id="auto-exits-off" type="button" disabled>Disarm now</button>
+            </div>
+            <dl class="hedge-metrics auto-exits-stats" aria-label="Auto exit session statistics">
+              <div class="metric"><dt>Attempts · recorder session</dt><dd id="auto-exits-attempts">Unavailable</dd></div>
+              <div class="metric"><dt>Filled BTC · recorder session</dt><dd id="auto-exits-filled">Unavailable</dd></div>
+              <div class="metric"><dt>Estimated P&amp;L · scaled to fills</dt><dd id="auto-exits-pnl">Unavailable</dd></div>
+            </dl>
+            <p class="command-note">Estimated P&amp;L applies the simulated proposal P&amp;L per BTC to the actual fill size. It is not realized P&amp;L.</p>
+          </section>
           <dl class="hedge-metrics">
             <div class="metric"><dt>Inventory</dt><dd id="hedge-inventory" class="unavailable">Unavailable</dd></div>
             <div class="metric"><dt>Max inventory</dt><dd id="hedge-max-inventory" class="unavailable">Unavailable</dd></div>

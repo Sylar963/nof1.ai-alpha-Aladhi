@@ -182,11 +182,11 @@
         continue;
       }
       const desk = live?.origin === 'manual (desk)';
-      if (desk && fill.origin === 'bot') {
+      if ((desk && fill.origin === 'bot') || (live?.origin === 'bot' && fill.origin === 'manual')) {
         rows.delete(fill.id);
         continue;
       }
-      rows.set(fill.id, { ...fill, origin: desk ? live.origin : fill.origin, fee: fill.fee ?? live?.fee });
+      rows.set(fill.id, { ...fill, origin: desk || live?.origin === 'bot' ? live.origin : fill.origin, fee: fill.fee ?? live?.fee });
     }
     return [...rows.values()]
       .filter(

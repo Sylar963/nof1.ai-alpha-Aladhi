@@ -16,7 +16,7 @@ advisor and the existing explicit manual order controls. The dashboard serves
 the embedded UI and forwards API requests over a private Unix socket.
 Only the dashboard listens on TCP, at `127.0.0.1:8787` by default.
 Both processes must use the same user, socket and browser address.
-Only the recorder reads the environment file. Automatic orders remain disabled.
+Only the recorder reads the environment file. Auto exits start disarmed on each recorder launch.
 
 From the project root, stop any combined observer using this journal first.
 Run in separate terminals, starting the recorder first.
@@ -292,11 +292,12 @@ unavailable; stale observations are retained and labeled. Activity is bounded
 to the latest 200 distinct native trade identities and merged across stream and
 history. A new server instance resets browser revision ordering safely.
 
-**Automatic trading is off.** The command bar supports these whole phrases:
+**Auto exits start off.** The command bar supports these whole phrases:
 
 | Command | Action |
 | --- | --- |
 | `help` | List supported commands |
+| `auto exits on` / `auto exits off` | Arm or disarm testnet profit-taking for this recorder session |
 | `status` | Show connection status |
 | `show portfolio` / `show positions` | Navigate to current positions |
 | `show greeks` | Navigate to portfolio Greeks |
@@ -684,9 +685,44 @@ exact filled-margin result. Projected equity subtracts adverse execution and a
 fragmented-fill fee bound. The amount, limit price and bound are shown in the
 readiness evidence. Changed inventory or expired evidence invalidates the result.
 
-Every proposal remains `shadow_only` with automatic orders disabled. Readiness
-can pass when live data and configured budgets satisfy these checks; it does not
-activate entries, martingale additions or automatic profit-taking.
+## Auto exits V1 on Thalex testnet
+
+Start with **Arm auto exits** in the hedge panel or enter `auto exits on` in
+Commands and confirm. This applies to the combined BTC perpetual short,
+including manual inventory. Closing the browser or restarting the gateway
+leaves the recorder armed. **Disarm now** or `auto exits off` revokes pending
+authorization. An order already sent still needs reconciliation. Restarting
+the recorder disarms it. AI chat has no order authority.
+
+Only new durably recorded Recovery and Gamma scalp proposals qualify.
+The recorder ignores replay, Defense, Review and all entries. It requires
+positive estimated FIFO profit after fees and passing Fill reconciliation,
+Operator limits, Post-trade margin and Close costs checks. Configure the
+operator settings described above. Full-close costs and projected margin
+must be available even for a smaller buyback. These checks use reconciled
+observations and cannot certify that the venue reported every fill.
+
+The recorder shares one order slot with manual commands. It rechecks the
+account and exact position, pending orders, lots and outright asks. The
+worst swept price must fit 22 bp and stay at or below both the profitable
+simulated average and the margin scenario price. Authorization expires
+three seconds after assessment. A market IOC is reduce-only and capped at
+0.01 BTC. Market movements can still produce a worse fill or loss.
+Manual orders and skipped signals never trigger an automatic retry.
+A new reconciled fill and fresh qualifying evidence are needed to propose again.
+
+**First testnet run**
+
+1. Verify the recorder starts disarmed and check readiness with your manual short.
+2. Arm and check the status in a second browser. Old marks must produce zero attempts.
+3. On a new qualifying signal, compare the attempt, fill and remaining short
+   against Thalex. An automated buy is marked BA. The session estimate scales
+   proposal profit by filled quantity. Use the hedge ledger for realized P&L.
+4. Disarm and verify the state. Session counters reset when the recorder restarts.
+   Inspect private `data/hedger/testnet-orders/auto-*.ndjson` receipts for
+   persistent intent and outcome details. Unresolved automatic receipts lock
+   order submission across restarts. Verify venue history and position before
+   reconciling an unknown result. Never delete a receipt to bypass the lock.
 
 ## One-shot Thalex testnet cover
 

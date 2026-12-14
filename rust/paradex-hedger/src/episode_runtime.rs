@@ -362,7 +362,7 @@ fn run(
                 if let EpisodeEvent::Fill(fill) = event
                     && fill.origin == FillAttribution::Unknown
                     && fill.scope.market == PERP_INSTRUMENT
-                    && covers.matches(
+                    && let Some(origin) = covers.origin(
                         &fill.scope.account,
                         &fill.id,
                         if fill.side == HedgeSide::Buy {
@@ -373,7 +373,7 @@ fn run(
                         fill.price_quote,
                     )
                 {
-                    fill.origin = FillAttribution::Manual;
+                    fill.origin = origin;
                 }
             }
             check_input(failed, &mut state, &mut journal)?;
@@ -770,7 +770,7 @@ impl Replay {
             "fees":as_quote(active.and_then(|episode| episode.fees_quote)),
             "worst_pnl":as_quote(active.and_then(|episode| episode.worst_observed_pnl_quote)),
             "observed_recovery_amount":as_quote(active.and_then(|episode| episode.provisional_recovery_quote)),
-            "reason":format!("Observed accounting: {}. Automatic trading is disabled.", reason),
+            "reason":format!("Observed accounting: {}.", reason),
             "target":null,"candidate":null,"funding":null,"close_cost":null,
             "last_episode":last_episode,
             "shadow_exit":self.shadow.view(),

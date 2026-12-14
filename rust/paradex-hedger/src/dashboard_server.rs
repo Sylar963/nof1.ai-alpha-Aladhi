@@ -28,7 +28,7 @@ use crate::thalex_account::{
 };
 use crate::thalex_activity::{self, ActivityEvent, EmitError};
 
-const HELP: &str = "Usage: paradex-hedger serve|recorder|dashboard [--socket PATH] [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--venue-tickers BTC,ETH,SOL,NVDA,TSLA] [--demo] [--no-open] [--duration N] [--episode-journal FILE] [--shadow-taker-fee-bps N]\nThalex testnet dashboard with explicit manual commands. With a valid --env-file, take <BTC amount> sells at market and cover 0.01 BTC buys reduce-only. Automatic trading stays off. Demo cannot trade. Bind address must be loopback.";
+const HELP: &str = "Usage: paradex-hedger serve|recorder|dashboard [--socket PATH] [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--venue-tickers BTC,ETH,SOL,NVDA,TSLA] [--demo] [--no-open] [--duration N] [--episode-journal FILE] [--shadow-taker-fee-bps N]\nThalex testnet dashboard with explicit manual commands. With a valid --env-file, take <BTC amount> sells at market and cover 0.01 BTC buys reduce-only. Automatic exits start disarmed. Demo cannot trade. Bind address must be loopback.";
 const INDEX: &str = include_str!("../../../src/gui/live_web/index.html");
 const SCRIPT: &str = include_str!("../../../src/gui/live_web/app.js");
 const STYLE: &str = include_str!("../../../src/gui/live_web/style.css");
@@ -308,6 +308,14 @@ async fn serve(options: Options, recorder: bool) -> crate::Result<()> {
     } else {
         let store = service.store.clone();
         let origin = service.origin;
+        let controls = service.controls.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let live_store = store.clone();
+        let source: crate::auto_exit::Source = Arc::new(move || {
+            let state = live_store.lock().ok()?;
+            let now = origin.elapsed().as_millis().try_into().ok()?;
+            Some((state.chart_account()?, state.view(now)))
+        });
         // Do not enqueue account reads while a long journal is still replaying.
         let (ready, started) = tokio::sync::oneshot::channel();
         let mut ready = Some(ready);
@@ -330,8 +338,16 @@ async fn serve(options: Options, recorder: bool) -> crate::Result<()> {
                     shadow["publication_ms"] =
                         json!(u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX));
                 }
+                let proposal = view["receipt_sequence"].is_u64()
+                    && view["shadow_exit"]["proposal"].is_object();
+                if view["journal_status"] == "error" {
+                    controls.shutdown();
+                }
                 if let Ok(mut store) = store.lock() {
                     store.episode_update(account, view);
+                }
+                if proposal {
+                    controls.on_proposal(source.clone(), &runtime);
                 }
             },
         )?;
@@ -442,11 +458,13 @@ async fn serve(options: Options, recorder: bool) -> crate::Result<()> {
         }
     }
     let (exit, reason) = tokio::sync::oneshot::channel();
+    let shutdown_controls = service.controls.clone();
     let shutdown = async move {
         let fatal = tokio::select! {
             _=shutdown_signal(options.duration)=>false,
             _=failed, if recorder && !options.demo =>true,
         };
+        shutdown_controls.shutdown();
         let _ = exit.send(fatal);
         let _ = stop.send(true);
     };
@@ -698,8 +716,8 @@ async fn state(State(service): State<Service>) -> Response {
         "read_only"
     });
     view["orders_enabled"] = json!(service.controls.enabled());
-    view["automatic_orders_enabled"] = json!(false);
     view["control"] = service.controls.view();
+    view["automatic_orders_enabled"] = view["control"]["auto_exits"]["armed"].clone();
     let now = wall_ms().unwrap_or(u64::MAX);
     let mut news = service.news.view(now, false);
     if news.is_object() {
@@ -712,7 +730,7 @@ async fn state(State(service): State<Service>) -> Response {
     view["advisor"] = service.advisor.view(wall_ms().unwrap_or(u64::MAX));
     let cover_available = view["control"]["cover_available"] == true;
     let control_detail = if cover_available {
-        "Manual BTC shorts and 0.01 BTC reduce-only covers are available. Automatic trading is off."
+        "Manual BTC shorts and 0.01 BTC reduce-only covers are available. Check Auto exits for the current arming state."
             .to_owned()
     } else {
         view["control"]["reason"]

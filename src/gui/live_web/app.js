@@ -201,11 +201,17 @@ function feedAfterFailure(hasSnapshot) {
 
 function hasValidControlState(snapshot) {
   const control = snapshot.control;
-  if (snapshot.automatic_orders_enabled !== false || !textValue(control?.token) ||
+  const autoExits = control?.auto_exits;
+  if (typeof snapshot.automatic_orders_enabled !== 'boolean' || !textValue(control?.token) ||
       typeof control.cover_available !== 'boolean' ||
-      (control.reason !== null && typeof control.reason !== 'string')) return false;
+      (control.reason !== null && typeof control.reason !== 'string') ||
+      !autoExits || typeof autoExits.armed !== 'boolean' || typeof autoExits.available !== 'boolean' ||
+      !Number.isInteger(autoExits.attempts) || autoExits.attempts < 0 ||
+      !hasNumber(autoExits.filled_btc) || autoExits.filled_btc < 0 ||
+      !hasNumber(autoExits.estimated_pnl_usd) || typeof autoExits.last !== 'string' ||
+      snapshot.automatic_orders_enabled !== autoExits.armed) return false;
 
-  if (snapshot.mode === 'read_only') return snapshot.orders_enabled === false && control.cover_available === false;
+  if (snapshot.mode === 'read_only') return snapshot.orders_enabled === false && control.cover_available === false && !autoExits.armed;
   return snapshot.mode === 'manual_testnet' && snapshot.demo !== true && snapshot.orders_enabled === true;
 }
 
@@ -296,6 +302,73 @@ function sendAdvisorMessage(message, id, token, onProgress, wait) {
   }, wait);
 }
 
+function confirmAutoExits() {
+  return globalThis.confirm('Arm Thalex testnet auto exits?\n\nNew profitable Scalp and Recovery signals can buy back up to 0.01 BTC reduce-only at market. Actual fills can differ. Entries and Defense stay manual. Closing the browser leaves exits armed.');
+}
+
+function startAutoExitControls(doc) {
+  const byId = (id) => doc.getElementById(id);
+  const arm = byId('auto-exits-arm');
+  const off = byId('auto-exits-off');
+  const status = byId('auto-exits-status');
+  let control = null;
+  let snapshotFresh = false;
+  let pending = '';
+  let feedback = '';
+
+  function update(snapshot, transportError = '') {
+    control = snapshot?.control ?? null;
+    snapshotFresh = !transportError && Boolean(snapshot);
+    const state = control?.auto_exits;
+    const armed = state?.armed === true;
+    setBadge(status, armed ? ['Armed · testnet', 'amber'] : state?.available ? ['Off · available', 'green'] : ['Off · unavailable', 'neutral']);
+    setText(byId('auto-exits-attempts'), Number.isInteger(state?.attempts) ? formatNumber(state.attempts) : UNAVAILABLE);
+    setText(byId('auto-exits-filled'), hasNumber(state?.filled_btc) ? `${formatNumber(state.filled_btc)} BTC` : UNAVAILABLE);
+    setText(byId('auto-exits-pnl'), hasNumber(state?.estimated_pnl_usd) ? `${formatNumber(state.estimated_pnl_usd, 'money')} · estimated, not realized` : UNAVAILABLE);
+    const waiting = snapshot?.readiness?.filter((r) =>
+      ['fill_sync', 'operator_limits', 'close_cost', 'post_margin'].includes(r.id) &&
+      !['pass', 'not_applicable'].includes(r.status)).map((r) => r.label);
+    const reason = transportError ? 'Connection is stale. Disarm remains available while armed.' : feedback || textValue(state?.last);
+    const note = reason || 'Off by default. Arms Scalp and Recovery buybacks only, up to 0.01 BTC reduce-only.';
+    setOptionalText(byId('auto-exits-note'), waiting?.length ? note + ' Waiting for ' + waiting.join(', ') + '.' : note);
+    arm.disabled = !!pending || armed || !snapshotFresh || state?.available !== true || !textValue(control?.token) || typeof globalThis.crypto?.randomUUID !== 'function';
+    // The kill switch depends on the armed state and control token, never on cover availability.
+    off.disabled = pending === 'auto exits off' || !armed || !textValue(control?.token) || typeof globalThis.crypto?.randomUUID !== 'function';
+  }
+
+  async function issue(command) {
+    if ((pending && command !== 'auto exits off') || !textValue(control?.token) || typeof globalThis.crypto?.randomUUID !== 'function') return;
+    pending = command;
+    feedback = '';
+    arm.disabled = true;
+    off.disabled = true;
+    setOptionalText(byId('auto-exits-note'), command === 'auto exits off' ? 'Disarming auto exits…' : 'Arming auto exits…');
+    try {
+      const result = await runCommand(command, globalThis.crypto.randomUUID(), control.token, () => {});
+      if (pending !== command) return;
+      const failed = result.status !== 'done';
+      feedback = failed ? result.message || 'Command outcome uncertain. Check status.' : '';
+    } catch {
+      if (pending === command) feedback = 'Command outcome uncertain. Check status.';
+    } finally {
+      if (pending === command) {
+        pending = '';
+        update({ control }, snapshotFresh ? '' : 'Connection is stale.');
+      }
+    }
+  }
+
+  arm.addEventListener('click', () => {
+    if (arm.disabled || !confirmAutoExits()) return;
+    void issue('auto exits on');
+  });
+  off.addEventListener('click', () => {
+    if (!off.disabled) void issue('auto exits off');
+  });
+  update(null);
+  return update;
+}
+
 function advisorDraftError(draft) {
   if (/[\u0000-\u001f\u007f-\u009f]/u.test(draft)) return 'Remove control characters from the message.';
   if (new TextEncoder().encode(draft.trim()).length > ADVISOR_MESSAGE_MAX_BYTES) return 'Messages are limited to 2,000 UTF-8 bytes.';
@@ -328,6 +401,7 @@ function startCommandDesk(doc) {
   let advisorAvailable = false;
   let control = null;
   let busy = false;
+  const updateAutoExits = startAutoExitControls(doc);
 
   function canSubmit() {
     return !busy && textValue(control?.token) && canCreateId && textValue(input.value) &&
@@ -524,6 +598,7 @@ function startCommandDesk(doc) {
     if (run.disabled || !canSubmit()) return;
     const ai = inputMode === 'ai';
     const text = ai ? input.value.trim() : textValue(input.value);
+    if (!ai && /^auto[ \t]+exits[ \t]+on$/i.test(text.trim()) && !confirmAutoExits()) return;
     const id = globalThis.crypto.randomUUID();
     const token = control.token;
     busy = true;
@@ -545,10 +620,11 @@ function startCommandDesk(doc) {
 
   function updateCommandDesk(snapshot, transportError = '') {
     control = transportError ? null : snapshot?.control ?? null;
+    updateAutoExits(snapshot, transportError);
     updateAdvisor(snapshot, transportError);
     const manual = !transportError && snapshot?.mode === 'manual_testnet';
-    const mode = snapshot?.demo === true ? 'Thalex testnet · Demo · Read only' :
-      manual ? 'Manual testnet control · Auto off' : 'Thalex testnet · Read only';
+    const mode = transportError ? 'Connection stale · verify auto exits' : snapshot?.demo === true ? 'Thalex testnet · Demo · Read only' :
+      manual ? (snapshot?.automatic_orders_enabled ? 'Manual testnet control · Auto exits armed' : 'Manual testnet control · Auto off') : 'Thalex testnet · Read only';
     setText(byId('dashboard-mode'), mode);
     const coverAvailable = control?.cover_available === true;
     setBadge(byId('cover-availability'), coverAvailable ? ['Orders available', 'green'] : ['Orders unavailable', 'neutral']);
@@ -1005,7 +1081,8 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
 
     const snapshotFixture = {
       schema_version: 1, instance_id: 'test-run', mode: 'read_only', orders_enabled: false,
-      automatic_orders_enabled: false, control: { token: 'test-token', cover_available: false, reason: null },
+      automatic_orders_enabled: false, control: { token: 'test-token', cover_available: false, reason: null,
+        auto_exits: { armed: false, available: false, attempts: 0, filled_btc: 0, estimated_pnl_usd: 0, last: '' } },
       revision: 0, connection: {}, summary: {}, greeks: {}, hedge: {}, positions: [], activity: [], readiness: [],
     };
     const advisorFixture = {
@@ -1055,6 +1132,39 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
       elements.get('command-scope').textContent = 'Commands only';
       return doc;
     }
+
+    test('auto exits require confirmation and allow disarming during a manual lock', async (context) => {
+      const doc = commandDeskDocument();
+      const get = (id) => doc.getElementById(id);
+      const update = startCommandDesk(doc);
+      const calls = [];
+      context.mock.method(globalThis, 'fetch', async (path, options) => {
+        const {command, request_id: id} = JSON.parse(options.body);
+        calls.push(command);
+        return {json: async () => ({id, status: 'done', message: 'Updated', is_order: false, section: null})};
+      });
+      const prior = globalThis.confirm;
+      try {
+        const auto = { ...snapshotFixture.control.auto_exits, available: true };
+        const control = { ...snapshotFixture.control, auto_exits: auto };
+        update({ ...snapshotFixture, control, mode: 'manual_testnet' });
+        globalThis.confirm = () => false;
+        await get('auto-exits-arm').fire('click');
+        assert.deepEqual(calls, []);
+        globalThis.confirm = () => true;
+        await get('auto-exits-arm').fire('click');
+        assert.deepEqual(calls, ['auto exits on']);
+        update({ ...snapshotFixture, control: { ...control, cover_available: false,
+          auto_exits: { ...auto, armed: true, available: false } }, automatic_orders_enabled: true, mode: 'manual_testnet' });
+        globalThis.confirm = () => false;
+        assert.equal(get('auto-exits-off').disabled, false);
+        await get('auto-exits-off').fire('click');
+        assert.deepEqual(calls, ['auto exits on', 'auto exits off']);
+      } finally {
+        if (prior === undefined) delete globalThis.confirm;
+        else globalThis.confirm = prior;
+      }
+    });
 
     test('take example fills an editable command and does not submit on click', async (context) => {
       const doc = commandDeskDocument();
@@ -1395,17 +1505,25 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
         ...snapshotFixture,
         mode: 'manual_testnet',
         orders_enabled: true,
-        control: { ...snapshotFixture.control, cover_available: true },
+        control: { ...snapshotFixture.control, cover_available: true,
+          auto_exits: { ...snapshotFixture.control.auto_exits, available: true } },
         hedge: { shadow_exit: { orders_enabled: false } },
       };
       const parse = (snapshot) => parseSnapshot(JSON.stringify(snapshot));
       assert.equal(parse(manual).hedge.shadow_exit.orders_enabled, false);
       assert.equal(parse({ ...snapshotFixture, demo: true }).control.cover_available, false);
+      const armed = { ...manual, automatic_orders_enabled: true,
+        control: { ...manual.control, cover_available: false,
+          auto_exits: { ...manual.control.auto_exits, armed: true } } };
+      assert.equal(parse(armed).control.auto_exits.armed, true);
+      assert.equal(parse(armed).control.cover_available, false);
       for (const snapshot of [
         { ...manual, demo: true },
         { ...manual, orders_enabled: false },
         { ...manual, automatic_orders_enabled: true },
         { ...manual, control: { ...manual.control, token: '' } },
+        { ...manual, control: { ...manual.control, auto_exits: { ...manual.control.auto_exits, armed: true } } },
+        { ...manual, control: { ...manual.control, auto_exits: { ...manual.control.auto_exits, attempts: -1 } } },
         { ...snapshotFixture, orders_enabled: true },
         { ...snapshotFixture, control: manual.control },
       ]) assert.throws(() => parse(snapshot), /unsupported/);
@@ -1427,6 +1545,21 @@ if (typeof module !== 'undefined' && typeof require !== 'undefined') {
       assert.deepEqual(calls.map(([, options]) => options.method ?? 'GET'), ['POST', 'GET', 'GET']);
       assert.deepEqual(JSON.parse(calls[0][1].body), { command: 'cover 0.01 BTC', request_id: id });
       assert.ok(calls.every(([, options]) => options.headers['X-Control-Token'] === 'test-token'));
+    });
+
+    test('auto exit controls use the exact command phrases and never repeat a POST', async (context) => {
+      const calls = [];
+      context.mock.method(globalThis, 'fetch', async (path, options) => {
+        calls.push([path, options]);
+        return { json: async () => ({ id: JSON.parse(options.body).request_id, status: 'done', message: 'Updated', is_order: false, section: null }) };
+      });
+      for (const [index, command] of ['auto exits on', 'auto exits off'].entries()) {
+        const receipt = await runCommand(command, `auto-${index}`, 'test-token', () => {}, async () => {});
+        assert.equal(receipt.status, 'done');
+      }
+      assert.deepEqual(calls.map(([, options]) => JSON.parse(options.body).command), ['auto exits on', 'auto exits off']);
+      assert.equal(calls.filter(([, options]) => options.method === 'POST').length, 2);
+      assert.deepEqual(calls.map(([, options]) => options.method), ['POST', 'POST']);
     });
 
     test('an ambiguous submission recovers its receipt without sending another POST', async (context) => {

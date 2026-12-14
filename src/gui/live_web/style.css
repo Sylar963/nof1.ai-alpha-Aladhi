@@ -359,6 +359,15 @@ tbody tr:has(.empty-row):hover { background: transparent; }
 .panel-message, .candidate-reason { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 #confirm-manual { display: block; margin-top: 8px; padding: 6px 10px; border: 1px solid var(--rule); border-radius: 4px; color: var(--mint); background: var(--raised); cursor: pointer; }
 #confirm-manual:disabled { opacity: .6; cursor: wait; }
+.auto-exits { margin: 10px 0; padding: 10px; border: 1px solid var(--rule); }
+.auto-exits > .panel-heading { align-items: center; }
+.auto-exits h3 { margin: 0; font-size: 13px; }
+.auto-exits-controls { display: flex; gap: 8px; margin: 8px 0; }
+.auto-exits-controls button { padding: 6px 10px; border: 1px solid var(--rule); color: var(--mint); background: var(--raised); cursor: pointer; }
+.auto-exits-controls #auto-exits-arm:not(:disabled) { border-color: var(--amber); color: var(--amber); }
+.auto-exits-controls #auto-exits-off:not(:disabled) { border-color: #a3473e; color: #ff9a8f; }
+.auto-exits-controls button:disabled { opacity: .55; cursor: not-allowed; }
+.auto-exits-stats { margin-top: 7px; }
 .panel-message.hedge-scope { border-top: 0; border-bottom: 1px solid var(--rule); }
 .last-episode .hedge-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .last-episode .metric:nth-child(odd) { border-right: 0; }

@@ -440,7 +440,7 @@ impl ShadowState {
         if record.post_margin.is_none() {
             execution_blockers.push("post trade margin unverified".into());
         }
-        execution_blockers.push("Automatic trading is disabled.".into());
+
         if !record.fee_bound_verified {
             execution_blockers.push(
                 "Account fee schedule is not verified; configured fees are simulation assumptions."

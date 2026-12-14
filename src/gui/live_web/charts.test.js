@@ -129,6 +129,8 @@ test('markers merge receipt evidence by execution id without losing partial fill
   };
   const rows = visibleFills(market, state, 101, 102);
   assert.deepEqual(rows.map(fillLabel), ['BM', 'BA', 'B?']);
+  state.activity.push({ ...trade, id: '3', origin: 'bot' });
+  assert.deepEqual(visibleFills(market, state, 101, 102).map(fillLabel), ['BM', 'BA', 'BA']);
   assert.match(fillText(rows[0]), /manual \(desk\).*\n0.01 BTC @ 75,000.00 · Fee \$-0.02/);
   assert.deepEqual(visibleFills(market, state, 100, 101), []);
   assert.deepEqual(visibleFills({ ...market, authenticated: false }, state, 100, 102), []);

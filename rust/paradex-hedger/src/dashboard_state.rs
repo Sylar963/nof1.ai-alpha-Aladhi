@@ -96,13 +96,13 @@ impl ActivityRow {
     }
 
     fn attribute(&mut self, account: &AccountKey, covers: &crate::control_execution::DeskCovers) {
-        self.origin = if self
+        self.origin = match self
             .cover_terms
-            .is_some_and(|(qty, price)| covers.matches(account, &self.id, qty, price))
+            .and_then(|(qty, price)| covers.origin(account, &self.id, qty, price))
         {
-            "manual (desk)"
-        } else {
-            "unknown"
+            Some(hedger_core::hedge_ledger::FillAttribution::Manual) => "manual (desk)",
+            Some(hedger_core::hedge_ledger::FillAttribution::Bot) => "bot",
+            _ => "unknown",
         };
     }
 
