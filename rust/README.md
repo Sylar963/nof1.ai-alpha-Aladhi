@@ -144,6 +144,42 @@ and private trade/order activity uses an independent authenticated WebSocket.
 These polling intervals are observation cadence, not execution latency claims.
 Ctrl-C stops observation; it does not undo an already submitted order.
 
+### Venue indices and trades
+
+Open **Indices** to compare BTC, ETH, SOL, NVDA and TSLA. **Paradex index**
+also plots the BTC underlying on the main chart. This overlay uses the last
+locally received index in each candle since startup, with no historical backfill.
+The watchlist is public and read-only. Portfolio, advisor and order controls
+remain scoped to BTC.
+
+To change the list, pass base symbols to the live server or recorder.
+
+```bash
+./run-bot.sh --venue-tickers BTC,ETH,SOL,AAPL,NVDA,TSLA
+```
+
+BTC is always included. The limit is 12 distinct base symbols. Use matching
+uppercase alphanumeric symbols after verifying that they refer to the same
+underlying and units on both venues. The adapter pairs Paradex
+`<BASE>-USD-PERP` market summary underlying prices with Binance `<BASE>USDT`
+perpetual index prices. Thalex testnet adds `price_index.BTCUSD` and
+`price_index.ETHUSD` only. A missing feed can remain at Waiting. These are
+perpetual reference prices, including for equity-linked contracts.
+No options chains or cash equity quotes are requested.
+
+- The signed change beside each index is in basis points from the last
+  sample at or before the common 10-second cutoff. The spread is
+  `10000 × (Paradex / Binance − 1)` without a USD/USDT conversion.
+- First +1 bp and First −1 bp compare each index against its own baseline.
+  They show the first locally observed crossing in each direction and the
+  delay to the next qualifying venue. At least two warmed-up indices are
+  required. A single crossing is unconfirmed. Feed cadence and transport
+  delays affect the order, so it cannot establish which trade caused a move.
+- The trade line shows the latest Binance aggregate trade or Paradex FILL/RPI
+  print received within ten seconds, including side, quantity, price and age.
+  Indices expire after three seconds. Disconnects clear timing and trade data.
+  A new continuous window is required after a gap. Demo makes no subscriptions.
+
 ### Chart workspace
 
 The live dashboard independently reads public Binance BTCUSDT spot and USDⓈ-M
@@ -161,7 +197,7 @@ never go to Binance. The synthetic `--demo` workspace performs no live requests.
 - OR and Targets use the core levels from 20:00–20:15 America/Tijuana.
   Spot OR selects the independent spot range. Fit levels includes off-screen
   targets in the price scale. A complete range needs all 15 minute candles.
-- Use Indices for matched spot and perpetual lines. Positive basis means
+- Indices also shows BTC spot, perpetual and Paradex index lines. Positive basis means
   the perpetual is above spot. Basis is measured in bps of spot. Thalex
   USD overlays are unconverted and independent of the Binance USDT basis.
 - The four Z-scores use 30 consecutive chart bars including the developing
@@ -406,7 +442,12 @@ by the actual seconds between trades. Six-minute Z uses the existing chart
 return statistic. OR distance uses the recorded Tijuana range boundary or target.
 
 The comparison shows the signed Thalex perpetual inventory and BTC net delta
-at each reading. Amber flags a fresh move against either initial exposure.
+at each reading. The news strip compares the BTC move with exposure at arrival.
+Red means the move went against net delta. Yellow means it favored net delta
+while going against the perpetual. Green means it favored net delta without a
+known opposing hedge move. Gray labels historical, neutral or missing evidence.
+A separate purple badge marks an absolute six-minute speed Z-score of at least
+3. This display threshold does not identify liquidations or affect orders.
 This is a directional comparison and excludes realized P&L, fees and option
 repricing. A headline arriving before a move does not establish causality.
 The recorder skips backfill, reports delayed over five minutes, unavailable

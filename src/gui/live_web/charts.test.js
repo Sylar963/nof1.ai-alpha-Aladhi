@@ -354,3 +354,50 @@ test('a recorder without the news field does not claim an empty 48-hour history'
   assert.match(newsEmpty('live'), /next delivery/);
   assert.match(newsEmpty('recovering'), /cursor/);
 });
+
+test('news color prioritizes arrival delta over the hedge and later position changes', () => {
+  const { reactionSignal } = require('./charts.js');
+  const arrival = { net_delta_btc: 0.095, perp_btc: -0.0268 };
+  const row = { change_bp: 3.6, speed_z: 0.45, net_delta_btc: -0.1, against_initial_perp: true };
+  assert.equal(reactionSignal(arrival, row, true).tone, 'hedge');
+  assert.equal(reactionSignal(arrival, { ...row, change_bp: -3.6 }, true).tone, 'adverse');
+  assert.equal(reactionSignal({ ...arrival, perp_btc: 0 }, row, true).tone, 'favorable');
+  assert.equal(reactionSignal({ net_delta_btc: -0.1, perp_btc: -0.1 }, row, true).tone, 'adverse');
+  for (const delta of [null, 0, undefined]) {
+    assert.equal(reactionSignal({ ...arrival, net_delta_btc: delta }, row, true).tone, 'neutral');
+  }
+  assert.equal(reactionSignal(arrival, { change_bp: 0 }, true).tone, 'neutral');
+  assert.equal(reactionSignal(arrival, arrival, true).tone, 'neutral');
+});
+
+test('extreme six-minute Z is independent of direction and expires with the reading', () => {
+  const { reactionSignal } = require('./charts.js');
+  const arrival = { net_delta_btc: 0.1, perp_btc: -0.05 };
+  for (const speed_z of [-3, 3.2]) {
+    const row = { speed_z, change_bp: -4 };
+    const signal = reactionSignal(arrival, row, true);
+    assert.equal(signal.tone, 'adverse');
+    assert.equal(signal.extreme, true);
+    const stale = reactionSignal(arrival, row, false);
+    assert.equal(stale.tone, 'historical');
+    assert.equal(stale.extreme, false);
+  }
+  assert.equal(reactionSignal(arrival, { speed_z: 2.99 }, true).extreme, false);
+});
+
+test('venue crossings require two comparable indices and separate up from down', () => {
+  const { crossing, venueSpread } = require('./charts.js');
+  const quotes = {
+    binance: { index: 10000, move_bp: 2, up_ms: 430 },
+    paradex: { index: 10002, move_bp: 3, up_ms: 320, down_ms: 100 },
+    thalex: { age_ms: 4000 },
+  };
+  assert.deepEqual(crossing(quotes, 'up_ms'), ['Paradex', 'Binance +110ms']);
+  assert.deepEqual(crossing(quotes, 'down_ms'), ['Paradex', 'No follow yet']);
+  assert.equal(venueSpread(quotes), 2);
+  quotes.binance.up_ms = 320;
+  assert.deepEqual(crossing(quotes, 'up_ms'), ['Tie', 'Same ms']);
+  delete quotes.binance.index;
+  assert.deepEqual(crossing(quotes, 'up_ms'), ['—', '']);
+  assert.equal(venueSpread(quotes), null);
+});

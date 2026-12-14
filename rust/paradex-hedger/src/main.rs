@@ -13,6 +13,7 @@ mod binance_shadow;
 mod capture;
 mod capture_writer;
 mod chart_feed;
+mod venue_feed;
 mod chart_history;
 mod chart_stats;
 mod control_commands;
@@ -69,7 +70,7 @@ use std::time::Instant;
 const USAGE: &str = "\
 Usage:
   paradex-hedger testnet-cover-once --env-file FILE --output NEW_PRIVATE_FILE
-  paradex-hedger serve [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--demo] [--no-open] [--duration N] [--episode-journal FILE] [--shadow-taker-fee-bps N]
+  paradex-hedger serve [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--venue-tickers BTC,ETH,SOL,NVDA,TSLA] [--demo] [--no-open] [--duration N] [--episode-journal FILE] [--shadow-taker-fee-bps N]
   paradex-hedger replay --capture DIR [--config FILE] [--checkpoints FILE] --output FILE
   paradex-hedger bench --capture DIR [--config FILE] --iterations N --output FILE
   paradex-hedger decode-frame --source SOURCE --input FILE [--format text|binary]

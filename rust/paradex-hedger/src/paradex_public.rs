@@ -48,6 +48,7 @@ pub(crate) fn decode_paradex_frame(raw: &[u8]) -> Result<Value, ProtocolError> {
         1 => ("trade", "trades", 50),
         2 => ("bbo", "bbo", 48),
         3 => ("depth", "order_book", 89),
+        4 => ("index", "markets_summary", 240),
         40 => ("control", "heartbeat", 16),
         _ => return Err(ProtocolError("unsupported Paradex SBE template")),
     };
@@ -72,6 +73,12 @@ pub(crate) fn decode_paradex_frame(raw: &[u8]) -> Result<Value, ProtocolError> {
         }
         3 => {
             decode_book(&mut root, &mut frame, &mut payload)?;
+            None
+        }
+        4 => {
+            // Schema 1:1 MarketSummaryEvent. The last trade is a snapshot,
+            // never a new print. Only the actual trades channel emits trades.
+            decode_decimals(&mut root, &mut payload, &["mark_price", "underlying_price"])?;
             None
         }
         _ => None,
@@ -334,6 +341,18 @@ mod tests {
 
     fn words(words: &[i64]) -> Vec<u8> {
         words.iter().flat_map(|word| word.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn market_summary_reads_index_separately_from_mark_and_last() {
+        let mut root = words(&[TS, 0, 10200000000, 10100000000, 10300000000]);
+        root.resize(240, 0);
+        let row = decode_paradex_frame(&frame(4, &root, &[], Some(MARKET))).unwrap();
+        assert_eq!(row["channel"], "markets_summary.BTC-USD-PERP");
+        assert_eq!(row["payload"]["underlying_price"], "101.00000000");
+        assert_eq!(row["kind"], "index");
+        root.pop();
+        assert!(decode_paradex_frame(&frame(4, &root, &[], Some(MARKET))).is_err());
     }
 
     fn bbo_frame() -> Vec<u8> {

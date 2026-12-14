@@ -1778,3 +1778,19 @@ mod tests {
         );
     }
 }
+
+#[test]
+fn temporary_shadow_review() {
+ use std::io::BufRead;
+ let file=std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"),"/../../data/hedger/episode-journal.ndjson")).unwrap();
+ let mut state=Replay::default();
+ let mut counts=std::collections::BTreeMap::new();
+ for line in std::io::BufReader::new(file).lines(){
+ let line=line.unwrap();let env:serde_json::Value=serde_json::from_str(&line).unwrap(); let batch:Batch=serde_json::from_value(env["payload"].clone()).unwrap(); state.apply(&batch).unwrap();
+ if let (Some(a),Some(record))=(state.shadow.assessment(),batch.shadow.as_ref()){
+ let count=counts.entry(format!("{:?}",a.status)).or_insert(0); *count+=1;
+ if a.proposal.is_some() || a.rehedge.is_some() || (*count==1 && format!("{:?}",a.status)=="AlreadyProposed"){println!("{} {} {:?} {:?} {:?} {:?}",a.revision,a.as_of_wall_ns,a.status,a.proposal.map(|p|p.kind),a.rehedge,record.technical.as_ref().map(|m|m.price));}
+ }
+ }
+ println!("{:?}",counts);
+}

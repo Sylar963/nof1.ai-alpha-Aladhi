@@ -72,6 +72,7 @@
           <button data-layer="spot">Spot</button>
           <button data-layer="perp">Perp</button>
           <button data-layer="index" title="Thalex BTC/USD index in USD, compared to BTCUSDT">Thalex index</button>
+          <button data-layer="paradex" title="Paradex BTC-USD-PERP underlying index · sampled since startup">Paradex index</button>
           <button data-layer="mark" title="Thalex BTC perpetual mark in USD">Mark</button>
           <button data-layer="entry" title="Observed average perp entry, before costs">Avg entry</button>
           <button data-layer="net_be" title="Estimated Thalex best ask for zero net P&amp;L on a full short buyback">Net BE</button>
@@ -88,10 +89,20 @@
           <button data-layer="z">Z-score</button>
           <select id="z-kind" aria-label="Z-score series"><option value="speed_z">Velocity</option><option value="price_z">Price</option><option value="accel_z">Acceleration</option><option value="basis_z">Basis</option></select>
           <button data-layer="basis">Basis</button>
-          <button data-layer="comparison">Indices</button>
+          <button data-layer="comparison" aria-controls="venue-board" title="Compare index moves and public perp trades across tickers">Indices</button>
           <button data-layer="portfolio">Portfolio</button>
           <div class="zoom"><button id="zoom-out" aria-label="Zoom out">−</button><button id="zoom-in" aria-label="Zoom in">+</button><button id="follow">Latest</button></div>
         </div>
+        <section id="venue-board" hidden aria-label="Venue index comparison">
+          <div class="venue-heading"><strong>Venue indices</strong><span id="venue-status"></span></div>
+          <div class="venue-scroll" tabindex="0" aria-label="Index prices and ten-second changes">
+            <table>
+              <thead><tr><th>Asset</th><th>Binance · USDT</th><th>Paradex · USD</th><th>Thalex · Testnet USD</th><th title="Paradex relative to Binance, without FX adjustment">PDX − BN · bp</th><th>First +1 bp</th><th>First −1 bp</th></tr></thead>
+              <tbody id="venue-rows"></tbody>
+            </table>
+          </div>
+          <p>10s change in bp · Latest perp trade below each index · First crossing by local receipt, then gap to second. Feed cadence and network delay affect order. USD and USDT are unadjusted.</p>
+        </section>
         <div class="chart-readout"><span id="market-ohlc">Waiting for candles…</span><span id="market-clock"></span></div>
         <div id="event-strip" hidden>
           <strong id="adverse-alert" role="status"></strong>
@@ -100,9 +111,20 @@
             <summary id="news-headline">Oggregator · connecting</summary>
             <p>Unverified reports · latest 20 · chart markers use first local receipt of each revision. GOOD and BAD are provider labels, not price direction. Coverage can have gaps.</p>
             <p>BTCUSDT perpetual moves use Binance trades around local receipt. Velocity uses elapsed trade time. Z uses six-minute returns. Distance is relative to the displayed opening-range level. Direction is compared with initial exposure. Timing alone cannot establish cause. Missing readings stay blank.</p>
+            <div id="reaction-legend" aria-label="News reaction colors at initial exposure">
+              <span data-tone="favorable">Favors net Δ</span>
+              <span data-tone="hedge">Favors net Δ, against perp</span>
+              <span data-tone="adverse">Against net Δ</span>
+              <span data-tone="extreme">Extreme speed · |6m Z| ≥ 3</span>
+              <span data-tone="historical">Historical or stale</span>
+            </div>
             <div id="news-items"></div>
           </details>
-          <div id="news-reaction" hidden></div>
+          <div id="news-reaction" hidden>
+            <strong id="reaction-label"></strong>
+            <strong id="reaction-extreme" hidden>Extreme speed</strong>
+            <span id="reaction-values"></span>
+          </div>
           <details id="macro-editor">
             <summary>Manual calendar</summary>
             <form id="macro-form">

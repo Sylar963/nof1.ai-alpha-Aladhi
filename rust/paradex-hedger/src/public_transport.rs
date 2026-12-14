@@ -191,6 +191,36 @@ impl PublicFeed {
         Ok(feed)
     }
 
+    pub(crate) fn comparison(source: Source, ticker: &str) -> Result<Self, TransportError> {
+        match source {
+            Source::Paradex => {
+                let mut feed = Self::new(source, &format!("{ticker}-USD-PERP"))?;
+                feed.channels = vec![
+                    format!("markets_summary.{}", feed.market),
+                    format!("trades.{}", feed.market),
+                ];
+                Ok(feed)
+            }
+            Source::BinancePerpMarket => {
+                let mut feed = Self::new(source, &format!("{ticker}USDT"))?;
+                feed.channels.retain(|c| !c.ends_with("@forceOrder"));
+                let (route, _) = feed.url.split_once('?').ok_or(TransportError)?;
+                feed.url = format!("{route}?streams={}", feed.channels.join("/"));
+                Ok(feed)
+            }
+            Source::ThalexTestnet if matches!(ticker, "BTC" | "ETH") => {
+                let market = format!("{ticker}USD");
+                Ok(Self {
+                    source,
+                    channels: vec![format!("price_index.{market}")],
+                    url: crate::thalex_public::URL.to_owned(),
+                    market,
+                })
+            }
+            _ => Err(TransportError),
+        }
+    }
+
     pub(crate) fn new_paradex_deltas(symbol: &str) -> Result<Self, TransportError> {
         let mut feed = Self::new(Source::Paradex, symbol)?;
         feed.channels = vec![format!("order_book.{}.deltas", feed.market)];
@@ -212,6 +242,14 @@ impl PublicFeed {
     ) -> Result<Value, GapReason> {
         let mut row = match (self.source, message) {
             (Source::ThalexTestnet, Message::Text(text)) => {
+                if self.channels[0].starts_with("price_index.") {
+                    return crate::thalex_public::decode_index(
+                        text,
+                        &self.channels[0],
+                        &self.market,
+                        missing_acknowledgments,
+                    );
+                }
                 return crate::thalex_public::decode(text, missing_acknowledgments);
             }
             (Source::Paradex, Message::Binary(bytes)) => {
@@ -240,15 +278,16 @@ impl PublicFeed {
         }
         if self.source == Source::Paradex && row["kind"] == "depth" {
             // The socket's sole book subscription disambiguates SBE snapshots.
-            let delta_socket = self.channels.len() == 1 && self.channels[0].ends_with(".deltas");
+            let channel = self
+                .channels
+                .iter()
+                .find(|c| c.starts_with("order_book."))
+                .ok_or(GapReason::UnexpectedStream)?;
+            let delta_socket = channel.ends_with(".deltas");
             if !delta_socket && row["payload"]["pkg_type"] != "SNAPSHOT" {
                 return Err(GapReason::UnexpectedStream);
             }
-            row["channel"] = json!(if delta_socket {
-                self.channels[0].clone()
-            } else {
-                self.channels[1].clone()
-            });
+            row["channel"] = json!(channel);
         }
         let subscribed = row["channel"]
             .as_str()
@@ -539,7 +578,7 @@ impl Session<'_> {
         let mut missing = 0;
         let acknowledgements_due = tokio::time::Instant::now() + SUBSCRIPTION_TIMEOUT;
         if source == Source::ThalexTestnet {
-            let request = crate::thalex_public::subscribe_request();
+            let request = json!({"id":1,"method":"public/subscribe","params":{"channels":self.feed.channels}});
             write(
                 timeout(
                     WRITE_TIMEOUT,
@@ -1299,6 +1338,23 @@ mod tests {
     fn rejects_symbol_that_changes_the_endpoint_or_subscription() {
         assert!(PublicFeed::new(Source::BinanceSpot, "BTCUSDT/ethusdt").is_err());
         assert!(PublicFeed::new(Source::Paradex, "BTC-USD-PERP?foo=bar").is_err());
+    }
+
+    #[test]
+    fn comparison_accepts_early_thalex_index_only_for_requested_market() {
+        let feed = PublicFeed::comparison(Source::ThalexTestnet, "ETH").unwrap();
+        let mut missing = 1;
+        let raw = r#"{"channel_name":"price_index.ETHUSD","notification":{"index_name":"ETHUSD","price":1200,"timestamp":400}}"#;
+        let row = feed.decode(&Message::text(raw), &mut missing).unwrap();
+        assert_eq!(row["kind"], "index");
+        assert_eq!(missing, 1);
+        let ack = r#"{"id":1,"result":["price_index.ETHUSD"]}"#;
+        feed.decode(&Message::text(ack), &mut missing).unwrap();
+        assert_eq!(missing, 0);
+        assert!(
+            feed.decode(&Message::text(raw.replace("ETH", "BTC")), &mut missing)
+                .is_err()
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Public BTC perpetual ticker notifications from Thalex testnet.
+//! Public perpetual ticker and USD index notifications from Thalex testnet.
 
 use crate::binance_public::parse_checked_json;
 use crate::decimal::{decimal_parts, scaled_integer};
@@ -11,8 +11,29 @@ pub(crate) const MARKET: &str = "BTC-PERPETUAL";
 pub(crate) const CHANNEL: &str = "ticker.BTC-PERPETUAL.raw";
 pub(crate) const URL: &str = "wss://testnet.thalex.com/ws/api/v2";
 
-pub(crate) fn subscribe_request() -> Value {
-    json!({"id":1,"method":"public/subscribe","params":{"channels":[CHANNEL]}})
+pub(crate) fn decode_index(
+    raw: &str,
+    channel: &str,
+    market: &str,
+    missing: &mut usize,
+) -> Result<Value, GapReason> {
+    let frame = parse_checked_json(raw).map_err(|_| GapReason::Protocol)?;
+    if frame.get("error").is_some() || frame.get("code").is_some() {
+        return Err(GapReason::SubscriptionRejected);
+    }
+    if frame.get("id").is_some() {
+        if *missing != 1 || frame["id"] != 1 || frame["result"] != json!([channel]) {
+            return Err(GapReason::SubscriptionRejected);
+        }
+        *missing = 0;
+        return Ok(json!({"kind":"control","channel":channel,"payload":frame}));
+    }
+    // Thalex may deliver the initial index notification before the ack.
+    let data = &frame["notification"];
+    if frame["channel_name"] != channel || data["index_name"] != market {
+        return Err(GapReason::UnexpectedStream);
+    }
+    Ok(json!({"kind":"index","market":market,"channel":channel,"payload":data}))
 }
 
 pub(crate) fn decode(raw: &str, missing: &mut usize) -> Result<Value, GapReason> {

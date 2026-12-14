@@ -28,7 +28,7 @@ use crate::thalex_account::{
 };
 use crate::thalex_activity::{self, ActivityEvent, EmitError};
 
-const HELP: &str = "Usage: paradex-hedger serve|recorder|dashboard [--socket PATH] [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--demo] [--no-open] [--duration N] [--episode-journal FILE] [--shadow-taker-fee-bps N]\nThalex testnet dashboard with explicit manual commands. With a valid --env-file, take <BTC amount> sells at market and cover 0.01 BTC buys reduce-only. Automatic trading stays off. Demo cannot trade. Bind address must be loopback.";
+const HELP: &str = "Usage: paradex-hedger serve|recorder|dashboard [--socket PATH] [--env-file FILE] [--listen 127.0.0.1:8787] [--poll-ms N] [--venue-tickers BTC,ETH,SOL,NVDA,TSLA] [--demo] [--no-open] [--duration N] [--episode-journal FILE] [--shadow-taker-fee-bps N]\nThalex testnet dashboard with explicit manual commands. With a valid --env-file, take <BTC amount> sells at market and cover 0.01 BTC buys reduce-only. Automatic trading stays off. Demo cannot trade. Bind address must be loopback.";
 const INDEX: &str = include_str!("../../../src/gui/live_web/index.html");
 const SCRIPT: &str = include_str!("../../../src/gui/live_web/app.js");
 const STYLE: &str = include_str!("../../../src/gui/live_web/style.css");
@@ -40,6 +40,7 @@ struct Options {
     env_file: Option<PathBuf>,
     episode_journal: PathBuf,
     shadow_config: crate::shadow_runtime::ShadowConfig,
+    venue_tickers: Option<Vec<String>>,
     poll: Duration,
     demo: bool,
     open: bool,
@@ -53,6 +54,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> crate::Result<Option<Optio
         env_file: None,
         shadow_config: crate::shadow_runtime::ShadowConfig::default(),
         episode_journal: PathBuf::from("data/hedger/episode-journal.ndjson"),
+        venue_tickers: None,
         poll: Duration::from_secs(2),
         demo: false,
         open: true,
@@ -97,6 +99,12 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> crate::Result<Option<Optio
                     .ok_or("--episode-journal requires a path")?
                     .into();
             }
+            "--venue-tickers" => {
+                let list = args.next().ok_or("--venue-tickers requires base symbols")?;
+                options.venue_tickers = Some(crate::venue_feed::tickers(
+                    list.to_str().ok_or("Invalid ticker")?,
+                )?);
+            }
             "--poll-ms" => {
                 let millis = args
                     .next()
@@ -129,8 +137,8 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> crate::Result<()>
         .enable_all()
         .build()?;
     if mode == "dashboard" {
-        if options.env_file.is_some() || options.demo {
-            return Err("Use --env-file or --demo only on the recorder".into());
+        if options.env_file.is_some() || options.demo || options.venue_tickers.is_some() {
+            return Err("Use --env-file, --venue-tickers or --demo only on the recorder".into());
         }
         return runtime.block_on(gateway(options));
     }
@@ -141,6 +149,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> crate::Result<()>
 struct Service {
     database: PathBuf,
     feed: Arc<Mutex<crate::chart_feed::Feed>>,
+    venues: crate::venue_feed::Watchlist,
     history: crate::chart_history::History,
     ownership: Option<EpisodeSink>,
     store: Arc<Mutex<DashboardState>>,
@@ -279,6 +288,7 @@ async fn serve(options: Options, recorder: bool) -> crate::Result<()> {
     let mut service = Service {
         database: crate::portfolio_db::database_path(&options.episode_journal),
         feed: Default::default(),
+        venues: Default::default(),
         history: Default::default(),
         ownership: None,
         store: Arc::new(Mutex::new(initial_state)),
@@ -340,6 +350,11 @@ async fn serve(options: Options, recorder: bool) -> crate::Result<()> {
     };
     let mut workers = Vec::new();
     if !options.demo {
+        let tickers = options
+            .venue_tickers
+            .unwrap_or(crate::venue_feed::tickers("BTC,ETH,SOL,NVDA,TSLA")?);
+        service.venues =
+            crate::venue_feed::Watchlist::start(&tickers, stopped.clone(), &mut workers);
         workers.push(tokio::spawn(crate::chart_feed::run(
             service.feed.clone(),
             stopped.clone(),
@@ -652,6 +667,7 @@ async fn charts(
             data["executions"] = crate::fill_history::recent(&service.database, account, now)
                 .unwrap_or_else(|_| json!({"unavailable":true}));
         }
+        service.venues.attach(&mut data);
         data["instance_id"] = json!(service.instance_id);
         data["authenticated"] = json!(account.is_some() || service.demo);
         Json(data).into_response()
@@ -974,6 +990,7 @@ mod tests {
         let service = Service {
             database: PathBuf::new(),
             feed: Default::default(),
+            venues: Default::default(),
             history: Default::default(),
             ownership: None,
             store: Arc::new(Mutex::new(DashboardState::demo(0))),

@@ -34,6 +34,7 @@
     spot: '#ffab27',
     perp: '#60caff',
     index: '#c392ff',
+    paradex: '#34e6ce',
     mark: '#ff85dc',
     entry: '#ffec65',
     net_be: '#50e4ff',
@@ -401,7 +402,21 @@
 
   const signed = (n, digits = 1) => (n > 0 ? '+' : '') + num(n, digits);
 
-  function reactionText(label, row) {
+  function reactionSignal(arrival, row, live) {
+    if (!live) return { tone: 'historical', label: 'Historical', extreme: false };
+    const extreme = finite(row.speed_z) && Math.abs(row.speed_z) >= 3;
+    const move = row.change_bp;
+    const delta = arrival.net_delta_btc;
+    if (!finite(move)) return { tone: 'neutral', label: 'Baseline', extreme };
+    if (!finite(delta)) return { tone: 'neutral', label: 'Initial Δ unavailable', extreme };
+    if (!move || !delta) return { tone: 'neutral', label: 'Neutral', extreme };
+    if (move * delta < 0) return { tone: 'adverse', label: 'Against net Δ', extreme };
+    if (finite(arrival.perp_btc) && move * arrival.perp_btc < 0)
+      return { tone: 'hedge', label: 'Favors net Δ · Against perp', extreme };
+    return { tone: 'favorable', label: 'Favors net Δ', extreme };
+  }
+
+  function reactionText(label, row, includeAdverse = true) {
     const move = finite(row.change_bp)
       ? signed(row.change_bp) + ' bp · ' + signed(row.velocity_bp_s, 2) + ' bp/s · '
       : '';
@@ -412,7 +427,7 @@
       '6m Z ' + signed(row.speed_z, 2) + ' · ' + row.or_level + ' ' + num(row.level_usdt) +
       ' (' + signed(row.distance_bp) + ' bp) · Perp ' + signed(row.perp_btc, 4) +
       ' · Net Δ ' + signed(row.net_delta_btc, 4) + ' BTC' +
-      (adverse.length ? ' · Against initial ' + adverse.join(' + ') : '');
+      (includeAdverse && adverse.length ? ' · Against initial ' + adverse.join(' + ') : '');
   }
 
   function reactionRows(event) {
@@ -495,10 +510,28 @@
     return watchAvailable(state, market, now, unavailable) && event.time <= now && now <= event.fill.time_ms / 1000 + 60;
   }
 
+  const venueNames = { binance: 'Binance', paradex: 'Paradex', thalex: 'Thalex' };
+  function crossing(venues, key) {
+    const ready = Object.keys(venueNames).filter((k) => finite(venues[k]?.move_bp) && finite(venues[k].index));
+    if (ready.length < 2) return ['—', ''];
+    const hits = ready.filter((k) => finite(venues[k][key])).sort((a, b) => venues[a][key] - venues[b][key]);
+    if (!hits.length) return ['—', ''];
+    const [first, next] = hits;
+    if (!next) return [venueNames[first], 'No follow yet'];
+    const lag = venues[next][key] - venues[first][key];
+    return lag ? [venueNames[first], venueNames[next] + ' +' + lag + 'ms'] : ['Tie', 'Same ms'];
+  }
+
+  function venueSpread(row) {
+    const b = row.binance?.index, p = row.paradex?.index;
+    return finite(b) && finite(p) && b > 0 && p > 0 ? ((p - b) / b) * 10000 : null;
+  }
+
   if (typeof document === 'undefined') {
     if (typeof module !== 'undefined')
       module.exports = {
-        macroEvents, advisorEvents, adverseEvents, liveAdverse, newsEvents, newsEmpty, reactionText, reactionRows,
+        macroEvents, advisorEvents, adverseEvents, liveAdverse, newsEvents, newsEmpty, reactionSignal, reactionText, reactionRows,
+        crossing, venueSpread,
         mergeDecisions,
         decisionText,
         liveExit,
@@ -555,6 +588,8 @@
       button.setAttribute('aria-pressed', String(active));
       if (C[d.layer]) button.style.setProperty('--swatch', C[d.layer]);
     }
+    el('venue-board').hidden = !layers.has('comparison');
+    paintVenues();
     try {
       localStorage.setItem(
         'hedge.layout.v1',
@@ -582,6 +617,51 @@
     timer,
     frame,
     generation = 0;
+  let venueDeadline = 0;
+  function paintVenues() {
+    if (!layers.has('comparison')) return;
+    const rows = el('venue-rows');
+    const unavailable = failed || performance.now() > venueDeadline;
+    const entries = unavailable ? [] : Object.entries(market?.venues || {});
+    text('venue-status', market?.demo ? 'Demo · public feeds off' : !market ? 'Connecting…' :
+      unavailable ? 'Stale · waiting for refresh' : '10s window · local receipt');
+    const fragment = document.createDocumentFragment();
+    const price = (n) => num(n, n < 1 ? 7 : n < 100 ? 4 : 2);
+    for (const [ticker, venues] of entries) {
+      const row = document.createElement('tr');
+      function cell(main, detail, tone) {
+        const td = document.createElement('td');
+        td.textContent = main;
+        if (tone > 0 || tone < 0) td.dataset.tone = tone > 0 ? 'up' : 'down';
+        if (detail) {
+          const small = document.createElement('small');
+          small.textContent = detail;
+          td.append(small);
+        }
+        row.append(td);
+        return td;
+      }
+      cell(ticker);
+      for (const key of Object.keys(venueNames)) {
+        const quote = venues[key];
+        const trade = quote?.trade;
+        const change = finite(quote?.move_bp) ? '  ' + signed(quote.move_bp, 2) : '';
+        const caption = trade ? trade.side + ' ' + trade.size + ' @ ' + price(trade.price) + ' · ' + num(trade.age_ms / 1000, 1) + 's' : '';
+        const label = !quote ? '—' : finite(quote.index) ? price(quote.index) + change : finite(quote.age_ms) ? 'Stale' : 'Waiting';
+        const td = cell(label, caption, quote?.move_bp);
+        if (finite(quote?.age_ms)) td.title = 'Index received ' + quote.age_ms + ' ms ago';
+      }
+      const spread = venueSpread(venues);
+      cell(signed(spread, 2), '', spread);
+      for (const key of ['up_ms', 'down_ms']) cell(...crossing(venues, key));
+      fragment.append(row);
+    }
+    rows.replaceChildren(fragment);
+  }
+  setInterval(() => {
+    if (performance.now() > venueDeadline && el('venue-rows').childElementCount) paintVenues();
+  }, 500);
+
   function draw() {
     if (frame) return;
     frame = requestAnimationFrame(() => {
@@ -687,8 +767,11 @@
           state.connection?.account === 'live' && state.connection?.activity === 'live' &&
           now >= row.trade_ms / 1000 && now - row.trade_ms / 1000 <= 5;
         reaction.hidden = false;
-        reaction.classList.toggle('risk', live && (row.against_initial_perp === true || row.against_initial_delta === true));
-        text('news-reaction', (live ? '' : 'Historical · ') + reactionText(label, row));
+        const signal = reactionSignal(latest.reaction.arrival, row, live);
+        reaction.dataset.tone = signal.tone;
+        text('reaction-label', signal.label);
+        el('reaction-extreme').hidden = !signal.extreme;
+        text('reaction-values', reactionText(label, row, signal.tone === 'historical' || signal.tone === 'neutral'));
       }
       if (wire.open) text('news-items', items.map(eventText).join('\n\n') || newsEmpty(status));
       rows.push(...items);
@@ -758,6 +841,7 @@
       }
       if (!data.tail) fullAt = started;
       market = next;
+      venueDeadline = started + 3000;
       adverse = market.authenticated && !market.demo
         ? adverseEvents(visibleFills(market, state, data.now - 172800, data.now + 1), history, data.now)
         : [];
@@ -768,6 +852,7 @@
     } finally {
       clearTimeout(timeout);
       if (seq === generation) {
+        paintVenues();
         draw();
         timer = setTimeout(
           load,
@@ -876,7 +961,7 @@
       text('fill-count', trades.length + ' fills' + note);
     }
     const priceValues = [...visible.flatMap((b) => [b.low, b.high]), ...trades.map((t) => t.price)];
-    for (const k of ['spot', 'perp']) if (enabled(k)) for (const b of visible) priceValues.push(b[k]);
+    for (const k of ['spot', 'perp', 'paradex']) if (enabled(k)) for (const b of visible) priceValues.push(b[k]);
     for (const k of ['mark', 'entry', 'index']) if (enabled(k)) for (const p of account) priceValues.push(p[k]);
     if (enabled('sigma')) for (const bar of visible) priceValues.push(bar.upper, bar.lower);
     const ranges = enabled('spotRange') ? market.spot_ranges : market.ranges;
@@ -1024,7 +1109,7 @@
       );
     }
     if (enabled('sigma')) for (const key of ['upper', 'lower']) series(visible, key, center, y, '#a596efa0', step);
-    for (const key of ['spot', 'perp']) if (enabled(key)) series(visible, key, center, y, C[key], step);
+    for (const key of ['spot', 'perp', 'paradex']) if (enabled(key)) series(visible, key, center, y, C[key], step);
     for (const key of ['index', 'mark', 'entry']) if (enabled(key)) series(account, key, x, y, C[key], 75);
     let labelY = -Infinity;
     for (const [key, segments] of traces) {
@@ -1222,7 +1307,7 @@
     const color = portfolio ? C[key] : name === 'z' ? C.delta : C.perp;
     const n = row?.[key];
     let title;
-    if (comparison) title = 'Spot ' + num(current?.spot) + '    Perp ' + num(current?.perp);
+    if (comparison) title = 'Spot ' + num(current?.spot) + '   Perp ' + num(current?.perp) + (right > 370 ? '   Paradex ' + num(current?.paradex) : '');
     else if (portfolio) title = el('metric-kind').selectedOptions[0].text + '    ' + num(n);
     else if (name === 'basis')
       title =
@@ -1232,7 +1317,7 @@
         (finite(n) ? (n > 0 ? '  ·  Contango' : n < 0 ? '  ·  Backwardation' : '  ·  Flat') : '');
     else title = el('z-kind').selectedOptions[0].text + ' Z    ' + num(n) + 'σ';
     label(title, 10, top + 14, comparison ? C.spot : color);
-    const values = comparison ? rows.flatMap((p) => [p.spot, p.perp]) : rows.map((p) => p[key]);
+    const values = comparison ? rows.flatMap((p) => [p.spot, p.perp, p.paradex]) : rows.map((p) => p[key]);
     if (!values.some(finite)) {
       label(
         portfolio
@@ -1254,6 +1339,7 @@
     if (comparison) {
       series(bars, 'spot', center, y, C.spot, step);
       series(bars, 'perp', center, y, C.perp, step);
+      series(bars, 'paradex', center, y, C.paradex, step);
     } else if (name === 'z') {
       for (const v of [-2, 0, 2]) line(0, y(v), right, y(v), v === 0 ? '#555555' : '#404040', [3, 4]);
       const width = Math.max(1, range.dx * 0.65);

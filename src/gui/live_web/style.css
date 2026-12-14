@@ -645,5 +645,29 @@ button[data-layer][aria-pressed=true]::before { background:var(--swatch,var(--bl
 #event-strip #news-wire { flex-basis:100%; max-width:100%; }
 #news-headline { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 #news-items { max-height:190px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; }
-#news-reaction { flex-basis:100%; border-left:3px solid var(--blue); padding:2px 6px; overflow-wrap:anywhere; }
-#news-reaction.risk { border-color:var(--amber); background:#392407; color:#ffd38c; }
+#reaction-legend { display:flex; flex-wrap:wrap; gap:4px 14px; margin:6px 0; }
+#reaction-legend span { color:var(--signal); }
+#reaction-legend span::before { content:"■ "; }
+#news-reaction { flex-basis:100%; padding:4px 7px; overflow-wrap:anywhere; border-left:3px solid var(--signal); background:var(--signal-bg); }
+#news-reaction, #reaction-legend { --signal:var(--muted); --signal-bg:#222; }
+:is(#news-reaction, #reaction-legend span)[data-tone="favorable"] { --signal:#53ef94; --signal-bg:#082c1b; }
+:is(#news-reaction, #reaction-legend span)[data-tone="hedge"] { --signal:#ffe35c; --signal-bg:#342d07; }
+:is(#news-reaction, #reaction-legend span)[data-tone="adverse"] { --signal:#ff7d83; --signal-bg:#440c13; }
+#news-reaction[data-tone="historical"] { color:var(--muted); }
+#reaction-label { color:var(--signal); margin-right:6px; }
+#reaction-legend [data-tone="extreme"] { --signal:#d3a4ff; }
+#reaction-extreme { margin-right:6px; background:#d3a4ff; color:#170529; padding:1px 5px; }
+
+#venue-board { border-block:1px solid var(--rule); background:var(--surface); }
+.venue-heading { display:flex; align-items:center; flex-wrap:wrap; gap:10px; padding:7px 12px; }
+.venue-heading span, #venue-board p, #venue-board small { color:var(--subtle); font-size:10px; }
+#venue-board p { padding:5px 12px; }
+.venue-scroll { overflow:auto; max-height:285px; }
+#venue-board td { white-space:nowrap; padding:5px 9px; height:41px; }
+#venue-board td:first-child { font-weight:bold; padding-left:12px; }
+#venue-board small { display:block; }
+#venue-board th:nth-child(2) { color:var(--blue); }
+#venue-board th:nth-child(3) { color:#34e6ce; }
+#venue-board th:nth-child(4) { color:#c392ff; }
+#venue-board [data-tone=up] { color:var(--mint); }
+#venue-board [data-tone=down] { color:var(--red); }
